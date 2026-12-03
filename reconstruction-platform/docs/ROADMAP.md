@@ -59,7 +59,8 @@
 - [x] Lecture directe des TypeTrees Mesh Unity pour les vertex/index buffers TypelessData, les descripteurs de canaux et les tables de sous-maillages ; export glTF 2.0 via `export-unity-meshes` pour les Mesh non compressés à vertex stream unique.
 - [x] Conversion des topologies quads et line strips en triangles/lignes, prise en charge des UV0 à UV7 et normalisation des données big-endian.
 - [x] Décodage des vertex streams multiples Unity : lecture des offsets/strides de chaque stream, affectation des channels à leur stream, vérification des plages et normalisation big-endian par stream.
-- [ ] Vertex streams externalisés, formats Mesh compressés, blend shapes, skinning/bones, bind poses, validation sur des jeux Unity réels et amélioration des métadonnées de matériaux.
+- [x] Lecture des vertex streams Unity externalisés via m_StreamData (chemins confinés à l'installation, offsets/taille validés, limite 512 Mio) et alimentation du décodeur Mesh multi-stream.
+- [ ] Formats Mesh compressés, blend shapes, skinning/bones, bind poses, validation sur des jeux Unity réels et amélioration des métadonnées de matériaux.
 - [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
 - [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
 - [x] Extraction des propriétés Material Unity (couleurs, floats, noms de slots), approximation PBR (base color, metallic, roughness, émission, alpha cutoff), conservation des propriétés originales et association des slots MeshRenderer/SkinnedMeshRenderer aux Materials.
