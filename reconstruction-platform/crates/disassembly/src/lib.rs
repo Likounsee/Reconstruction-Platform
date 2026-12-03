@@ -181,6 +181,7 @@ pub fn disassemble_binary_bytes(
     let instruction_limit = max_instructions.clamp(1, MAX_INSTRUCTIONS);
     let entry_point = file.entry();
     let mut code_sections = Vec::new();
+    let mut oversized_code_sections = Vec::new();
     for section in file.sections() {
         if section.kind() != SectionKind::Text {
             continue;
@@ -192,6 +193,7 @@ pub fn disassemble_binary_bytes(
             continue;
         }
         if data.len() > MAX_CODE_SECTION_SIZE {
+            oversized_code_sections.push(section.name().unwrap_or("<unnamed>").to_owned());
             continue;
         }
         code_sections.push((
@@ -206,6 +208,12 @@ pub fn disassemble_binary_bytes(
 
     let mut functions = Vec::new();
     let mut limitations = Vec::new();
+    if !oversized_code_sections.is_empty() {
+        limitations.push(format!(
+            "skipped code sections larger than {MAX_CODE_SECTION_SIZE} bytes: {}",
+            oversized_code_sections.join(", ")
+        ));
+    }
     let mut remaining_instructions = instruction_limit;
 
     for (section_name, section_address, section_data) in &code_sections {
@@ -276,6 +284,7 @@ pub fn disassemble_binary_bytes(
                 .declared_size
                 .and_then(|size| candidate.address.checked_add(size))
                 .unwrap_or(inferred_end)
+                .min(inferred_end)
                 .min(section_end);
             if end_address <= candidate.address {
                 continue;
