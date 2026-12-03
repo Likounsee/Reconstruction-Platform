@@ -216,6 +216,7 @@ fn parse_node(
     is_array_data_element: bool,
     properties: &mut Vec<UnityObjectProperty>,
     binary_properties: &mut Vec<UnityObjectBinaryProperty>,
+    capture_binary: bool,
 ) -> Result<usize, String> {
     if depth > MAX_TREE_DEPTH {
         return Err("TypeTree nesting exceeds the 256-level safety limit".into());
@@ -276,7 +277,7 @@ fn parse_node(
             } else {
                 format!("{path}[{element}]")
             };
-            parse_node(nodes, data_index, reader, references, &element_path, depth + 1, true, properties, binary_properties)?;
+            parse_node(nodes, data_index, reader, references, &element_path, depth + 1, true, properties, binary_properties, capture_binary)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -303,11 +304,15 @@ fn parse_node(
         if length < 0 || length as usize > MAX_OBJECT_PAYLOAD_BYTES {
             return Err(format!("TypelessData length {length} is outside the supported range"));
         }
-        if binary_properties.len() >= 64 {
-            return Err("object binary property count exceeds the 64-field safety limit".into());
+        if capture_binary {
+            if binary_properties.len() >= 64 {
+                return Err("object binary property count exceeds the 64-field safety limit".into());
+            }
+            let bytes = reader.take(length as usize)?.to_vec();
+            binary_properties.push(UnityObjectBinaryProperty { property_path: path, bytes });
+        } else {
+            reader.skip(length as usize)?;
         }
-        let bytes = reader.take(length as usize)?.to_vec();
-        binary_properties.push(UnityObjectBinaryProperty { property_path: path, bytes });
         apply_node_alignment(node, reader)?;
         return Ok(end);
     }
@@ -387,7 +392,7 @@ fn parse_node(
 
     if !children.is_empty() {
         for child in children {
-            parse_node(nodes, child, reader, references, &path, depth + 1, false, properties, binary_properties)?;
+            parse_node(nodes, child, reader, references, &path, depth + 1, false, properties, binary_properties, capture_binary)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -411,6 +416,7 @@ fn decode_object_references_with_binary(
     serialized_type: &UnitySerializedType,
     endianness: MetadataEndianness,
     binary_properties: &mut Vec<UnityObjectBinaryProperty>,
+    capture_binary: bool,
 ) -> Result<(Vec<UnityObjectReference>, Vec<UnityObjectProperty>, Vec<UnityObjectBinaryProperty>), String> {
     if payload.len() > MAX_OBJECT_PAYLOAD_BYTES {
         return Err("object payload exceeds the 256 MiB decoding limit".into());
@@ -439,6 +445,7 @@ fn decode_object_references_with_binary(
         false,
         &mut properties,
         binary_properties,
+        capture_binary,
     )?;
     if reader.position > payload.len() {
         return Err("TypeTree parser advanced beyond the object payload".into());
@@ -458,7 +465,7 @@ fn decode_object_references(
 ) -> Result<(Vec<UnityObjectReference>, Vec<UnityObjectProperty>), String> {
     let mut binary_properties = Vec::new();
     let (references, properties, _) =
-        decode_object_references_with_binary(payload, serialized_type, endianness, &mut binary_properties)?;
+        decode_object_references_with_binary(payload, serialized_type, endianness, &mut binary_properties, false)?;
     Ok((references, properties))
 }
 
@@ -498,7 +505,7 @@ pub fn read_unity_object_decoded_data(
         .map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?;
     let mut binary_properties = Vec::new();
     let (_references, properties, binary_properties) =
-        decode_object_references_with_binary(&payload, serialized_type, metadata.endianness, &mut binary_properties)
+        decode_object_references_with_binary(&payload, serialized_type, metadata.endianness, &mut binary_properties, true)
             .map_err(UnitySerializedFileError::InvalidFile)?;
     Ok(UnityObjectDecodedData { properties, binary_properties, endianness: metadata.endianness })
 }
@@ -596,7 +603,7 @@ pub fn scan_unity_object_references(
         })?;
 
         let mut binary_properties = Vec::new();
-        match decode_object_references_with_binary(&payload, serialized_type, endianness, &mut binary_properties) {
+        match decode_object_references_with_binary(&payload, serialized_type, endianness, &mut binary_properties, false) {
             Ok((mut references, mut properties, _binary_properties)) => {
                 let remaining_references = MAX_REFERENCES_PER_FILE.saturating_sub(total_references);
                 let references_truncated = references.len() > remaining_references;
@@ -894,7 +901,7 @@ mod tests {
         };
         let mut binaries = Vec::new();
         let (_, properties, binaries) = decode_object_references_with_binary(
-            &payload, &serialized_type, MetadataEndianness::Little, &mut binaries
+            &payload, &serialized_type, MetadataEndianness::Little, &mut binaries, true
         ).unwrap();
         assert!(properties.is_empty());
         assert_eq!(binaries.len(), 2);
