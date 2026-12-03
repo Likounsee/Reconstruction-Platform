@@ -1481,7 +1481,55 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"preserve");
         fs::remove_file(path).unwrap();
     }
-}
+    #[test]
+    fn writes_valid_rgba8_png_chunks_and_pixel_stream() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("reconstruction-texture-{nonce}.png"));
+        write_png(&path, 1, 1, &[1, 2, 3, 4]).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"\\x89PNG\\r\\n\\x1a\\n");
+        assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), 13);
+        assert_eq!(&bytes[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 1);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 1);
+        assert_eq!(&bytes[24..29], &[8, 6, 0, 0, 0]);
+
+        let mut offset = 8;
+        let mut chunks = Vec::new();
+        while offset < bytes.len() {
+            let length = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            let kind = &bytes[offset + 4..offset + 8];
+            let data_start = offset + 8;
+            let data_end = data_start + length;
+            let crc_end = data_end + 4;
+            let mut crc = 0xFFFF_FFFF_u32;
+            for byte in bytes[offset + 4..data_end].iter() {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            assert_eq!(u32::from_be_bytes(bytes[data_end..crc_end].try_into().unwrap()), !crc);
+            chunks.push((kind.to_vec(), bytes[data_start..data_end].to_vec()));
+            offset = crc_end;
+        }
+        assert_eq!(chunks.iter().map(|(kind, _)| kind.as_slice()).collect::<Vec<_>>(), vec![b"IHDR".as_slice(), b"IDAT".as_slice(), b"IEND".as_slice()]);
+        let idat = &chunks[1].1;
+        assert_eq!(&idat[..2], &[0x78, 0x01]);
+        assert_eq!(&idat[2..12], &[1, 5, 0, 250, 255, 0, 1, 2, 3, 4]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn png_writer_does_not_overwrite_existing_files() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("reconstruction-texture-existing-{nonce}.png"));
+        fs::write(&path, b"preserve").unwrap();
+        assert!(write_png(&path, 1, 1, &[1, 2, 3, 4]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"preserve");
+        fs::remove_file(path).unwrap();
+    }
+}\n}
 
 fn main() -> ExitCode {
     match run() {
