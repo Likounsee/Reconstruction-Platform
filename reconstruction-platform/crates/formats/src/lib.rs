@@ -305,18 +305,71 @@ fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<For
         });
     }
 
+    const MAX_UNITYFS_INFO_BYTES: u32 = 64 * 1024 * 1024;
+    if compressed_blocks_info_size > MAX_UNITYFS_INFO_BYTES
+        || uncompressed_blocks_info_size > MAX_UNITYFS_INFO_BYTES {
+        return Err(FormatError::InvalidHeader {
+            format: "UnityFS", reason: "block metadata exceeds the 64 MiB inspection limit".into(),
+        });
+    }
+
     let mut warnings = Vec::new();
     if declared_size != actual_size {
         warnings.push(format!("declared bundle size ({declared_size}) differs from actual size ({actual_size})"));
     }
-    if flags & 0x3f > 4 {
-        warnings.push(format!("unknown block-table compression mode {}", flags & 0x3f));
+    let compression = flags & 0x3f;
+    if compression > 4 {
+        warnings.push(format!("unknown block-table compression mode {compression}"));
     }
-    if flags & 0x200 != 0 || flags & 0x400 != 0 || flags & 0x1000 != 0 {
-        warnings.push("header advertises a flag associated with padding or encryption; no decryption is attempted".into());
+    let ambiguous_or_encrypted = flags & 0x200 != 0 || flags & 0x400 != 0 || flags & 0x1000 != 0;
+    if ambiguous_or_encrypted {
+        warnings.push("header advertises padding/encryption-related flags; block metadata was not decoded".into());
     }
-    if uncompressed_blocks_info_size > 64 * 1024 * 1024 {
-        warnings.push("declared uncompressed block-table size exceeds the 64 MiB inspection limit".into());
+
+    let mut data_hash = None;
+    let mut blocks = Vec::new();
+    let mut nodes = Vec::new();
+    let mut metadata_decoded = false;
+
+    if !ambiguous_or_encrypted && matches!(compression, 0 | 2 | 3) {
+        let mut compressed_info = vec![0_u8; compressed_blocks_info_size as usize];
+        file.seek(SeekFrom::Start(block_info_offset)).map_err(|e| io_error(path, e))?;
+        file.read_exact(&mut compressed_info).map_err(|e| io_error(path, e))?;
+
+        let decoded_info = match compression {
+            0 => {
+                if compressed_blocks_info_size != uncompressed_blocks_info_size {
+                    return Err(FormatError::InvalidHeader {
+                        format: "UnityFS",
+                        reason: "uncompressed block metadata has inconsistent compressed/uncompressed sizes".into(),
+                    });
+                }
+                compressed_info
+            }
+            2 | 3 => {
+                let mut output = vec![0_u8; uncompressed_blocks_info_size as usize];
+                let written = lz4_flex::block::decompress_into(&compressed_info, &mut output)
+                    .map_err(|error| FormatError::InvalidHeader {
+                        format: "UnityFS", reason: format!("invalid LZ4 block metadata: {error}"),
+                    })?;
+                if written != output.len() {
+                    return Err(FormatError::InvalidHeader {
+                        format: "UnityFS", reason: "LZ4 metadata output size does not match header".into(),
+                    });
+                }
+                output
+            }
+            _ => unreachable!("compression mode filtered above"),
+        };
+        let (hash, parsed_blocks, parsed_nodes) = parse_unityfs_block_info(&decoded_info)?;
+        data_hash = Some(hash);
+        blocks = parsed_blocks;
+        nodes = parsed_nodes;
+        metadata_decoded = true;
+    } else if !ambiguous_or_encrypted && compression == 1 {
+        warnings.push("LZMA-compressed UnityFS block metadata is recognized but not decoded yet".into());
+    } else if !ambiguous_or_encrypted && compression == 4 {
+        warnings.push("LZHAM-compressed UnityFS block metadata is recognized but not decoded yet".into());
     }
 
     Ok(FormatInspection::UnityFs(UnityFsHeader {
@@ -331,6 +384,10 @@ fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<For
         block_info_offset,
         aligned_header_end,
         block_info_at_end,
+        data_hash,
+        blocks,
+        nodes,
+        metadata_decoded,
         warnings,
     }))
 }
