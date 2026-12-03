@@ -313,6 +313,17 @@ pub fn scan_unity_object_references(
             continue;
         };
 
+        if serialized_type.type_tree_nodes.is_empty() {
+            let warning = format!("PathID {} has no inline TypeTree", object.path_id);
+            warnings.push(warning.clone());
+            objects.push(UnityObjectReferenceScan {
+                source_path_id: object.path_id,
+                references: Vec::new(),
+                warning: Some(warning),
+            });
+            continue;
+        }
+
         let payload_size = object.size as usize;
         if payload_size > MAX_OBJECT_PAYLOAD_BYTES {
             let warning = format!("PathID {} exceeds the 256 MiB payload decoding limit", object.path_id);
