@@ -521,7 +521,7 @@ pub fn disassemble_binary_bytes(
         return Err(DisassemblyError::NoCodeSections);
     }
 
-    let mut functions = Vec::new();
+    let mut functions: Vec<DisassembledFunction> = Vec::new();
     let mut limitations = Vec::new();
     let mut function_symbols = Vec::new();
     collect_function_symbols(
