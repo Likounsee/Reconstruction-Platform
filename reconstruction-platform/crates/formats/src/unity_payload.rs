@@ -52,6 +52,21 @@ pub struct UnityObjectProperty {
     pub value: UnityScalarValue,
 }
 
+/// Opaque byte payloads preserved from TypeTree TypelessData fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnityObjectBinaryProperty {
+    pub property_path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Scalar and opaque binary fields decoded from one serialized object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnityObjectDecodedData {
+    pub properties: Vec<UnityObjectProperty>,
+    pub binary_properties: Vec<UnityObjectBinaryProperty>,
+    pub endianness: MetadataEndianness,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnityObjectReferenceScan {
     pub source_path_id: i64,
@@ -200,6 +215,7 @@ fn parse_node(
     depth: usize,
     is_array_data_element: bool,
     properties: &mut Vec<UnityObjectProperty>,
+    binary_properties: &mut Vec<UnityObjectBinaryProperty>,
 ) -> Result<usize, String> {
     if depth > MAX_TREE_DEPTH {
         return Err("TypeTree nesting exceeds the 256-level safety limit".into());
@@ -260,7 +276,7 @@ fn parse_node(
             } else {
                 format!("{path}[{element}]")
             };
-            parse_node(nodes, data_index, reader, references, &element_path, depth + 1, true, properties)?;
+            parse_node(nodes, data_index, reader, references, &element_path, depth + 1, true, properties, binary_properties)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -284,10 +300,14 @@ fn parse_node(
 
     if type_name == "TypelessData" {
         let length = reader.read_i32()?;
-        if length < 0 || length as usize > MAX_STRING_OR_BLOB_BYTES {
+        if length < 0 || length as usize > MAX_OBJECT_PAYLOAD_BYTES {
             return Err(format!("TypelessData length {length} is outside the supported range"));
         }
-        reader.skip(length as usize)?;
+        if binary_properties.len() >= 64 {
+            return Err("object binary property count exceeds the 64-field safety limit".into());
+        }
+        let bytes = reader.take(length as usize)?.to_vec();
+        binary_properties.push(UnityObjectBinaryProperty { property_path: path, bytes });
         apply_node_alignment(node, reader)?;
         return Ok(end);
     }
@@ -367,7 +387,7 @@ fn parse_node(
 
     if !children.is_empty() {
         for child in children {
-            parse_node(nodes, child, reader, references, &path, depth + 1, false, properties)?;
+            parse_node(nodes, child, reader, references, &path, depth + 1, false, properties, binary_properties)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -417,16 +437,58 @@ fn decode_object_references(
         0,
         false,
         &mut properties,
+        binary_properties,
     )?;
     if reader.position > payload.len() {
         return Err("TypeTree parser advanced beyond the object payload".into());
     }
-    Ok((references, properties))
+    Ok((references, properties, std::mem::take(binary_properties)))
 }
 
 /// Extracts PPtr references from each object using its inline TypeTree.
 /// Unsupported or stripped object types are reported per object and do not
 /// prevent other objects in the same file from being scanned.
+/// Decode scalar properties and raw TypelessData fields for one selected object.
+/// This is intended for bounded format conversion (for example Mesh vertex/index buffers),
+/// not for executing or interpreting arbitrary game code.
+pub fn read_unity_object_decoded_data(
+    path: impl AsRef<Path>,
+    path_id: i64,
+) -> Result<UnityObjectDecodedData, UnityPayloadError> {
+    let path = path.as_ref();
+    let metadata = read_unity_serialized_objects(path)?;
+    let object = metadata.objects.iter().find(|object| object.path_id == path_id)
+        .ok_or_else(|| UnitySerializedFileError::InvalidData(format!("object PathID {path_id} was not found")))?;
+    let serialized_type = usize::try_from(object.type_index).ok()
+        .and_then(|index| metadata.types.get(index))
+        .ok_or_else(|| UnitySerializedFileError::InvalidData(format!("PathID {path_id} has an invalid TypeTree index")))?;
+    if serialized_type.type_tree_nodes.is_empty() {
+        return Err(UnitySerializedFileError::InvalidData(format!("PathID {path_id} has no inline TypeTree")).into());
+    }
+    let size = usize::try_from(object.size)
+        .map_err(|_| UnitySerializedFileError::InvalidData("object payload size does not fit this platform".into()))?;
+    if size > MAX_OBJECT_PAYLOAD_BYTES {
+        return Err(UnitySerializedFileError::InvalidData("object payload exceeds the 256 MiB decoding limit".into()).into());
+    }
+    let end = object.data_offset.checked_add(u64::from(object.size))
+        .ok_or_else(|| UnitySerializedFileError::InvalidData("object payload range overflow".into()))?;
+    let mut file = File::open(path).map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?;
+    let actual_size = file.metadata().map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?.len();
+    if end > actual_size {
+        return Err(UnitySerializedFileError::InvalidData("object payload range exceeds the current file size".into()).into());
+    }
+    file.seek(SeekFrom::Start(object.data_offset))
+        .map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?;
+    let mut payload = vec![0_u8; size];
+    file.read_exact(&mut payload)
+        .map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?;
+    let mut binary_properties = Vec::new();
+    let (_references, properties, binary_properties) =
+        decode_object_references(&payload, serialized_type, metadata.endianness, &mut binary_properties)
+            .map_err(|error| UnitySerializedFileError::InvalidData(error))?;
+    Ok(UnityObjectDecodedData { properties, binary_properties, endianness: metadata.endianness })
+}
+
 pub fn scan_unity_object_references(
     path: impl AsRef<Path>,
 ) -> Result<UnityReferenceScan, UnityPayloadError> {
@@ -519,8 +581,9 @@ pub fn scan_unity_object_references(
             source,
         })?;
 
-        match decode_object_references(&payload, serialized_type, endianness) {
-            Ok((mut references, mut properties)) => {
+        let mut binary_properties = Vec::new();
+        match decode_object_references(&payload, serialized_type, endianness, &mut binary_properties) {
+            Ok((mut references, mut properties, _binary_properties)) => {
                 let remaining_references = MAX_REFERENCES_PER_FILE.saturating_sub(total_references);
                 let references_truncated = references.len() > remaining_references;
                 if references_truncated {
