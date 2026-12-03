@@ -80,6 +80,13 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Convert uncompressed PCM Unity AudioClip external streams to WAV.
+    ConvertUnityAudio {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Discover locally installed games from supported platform manifests.
     Discover,
     /// Analyze a game directory, inventory its files and rank likely engine families.
@@ -523,6 +530,141 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 manifest_path.display()
             );
         }
+
+        Command::ConvertUnityAudio { path, output } => {
+            let inventory = scan_installation(
+                &path,
+                &ScanOptions { max_files: 1_000_000, max_depth: 64 },
+            )?;
+            let graph = build_unity_asset_graph(&inventory);
+            let root = fs::canonicalize(&inventory.root)?;
+            fs::create_dir_all(&output)?;
+            #[derive(serde::Serialize)]
+            struct AudioExport<'a> {
+                file_path: &'a str,
+                path_id: i64,
+                channels: Option<u32>,
+                sample_rate: Option<u32>,
+                bits_per_sample: Option<u16>,
+                compression_format: Option<i64>,
+                output_file: Option<String>,
+                error: Option<String>,
+            }
+            let mut manifest = Vec::new();
+            let mut total_stream_bytes = 0_u64;
+            const MAX_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+            const MAX_TOTAL_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+            for resource in &graph.resources {
+                if resource.kind != reconstruction_analysis::UnityResourceKind::AudioClip {
+                    continue;
+                }
+                let integer_property = |name: &str| resource.properties.iter()
+                    .find(|property| property.property_path == name)
+                    .and_then(|property| match &property.value {
+                        reconstruction_formats::UnityScalarValue::Signed(value) => Some(*value),
+                        reconstruction_formats::UnityScalarValue::Unsigned(value) => i64::try_from(*value).ok(),
+                        _ => None,
+                    });
+                let channels = integer_property("m_Channels").and_then(|v| u32::try_from(v).ok());
+                let sample_rate = integer_property("m_Frequency").and_then(|v| u32::try_from(v).ok());
+                let bits = integer_property("m_BitsPerSample").and_then(|v| u16::try_from(v).ok());
+                let compression = integer_property("m_CompressionFormat");
+                let (stream_path, offset, size) = unity_external_stream_metadata(resource);
+                let mut record = AudioExport {
+                    file_path: &resource.file_path,
+                    path_id: resource.path_id,
+                    channels,
+                    sample_rate,
+                    bits_per_sample: bits,
+                    compression_format: compression,
+                    output_file: None,
+                    error: None,
+                };
+                let (Some(channels), Some(sample_rate), Some(bits), Some(compression),
+                    Some(stream_path), Some(offset), Some(size)) =
+                    (channels, sample_rate, bits, compression, stream_path, offset, size)
+                else {
+                    record.error = Some("AudioClip metadata or external stream reference is incomplete".into());
+                    manifest.push(record);
+                    continue;
+                };
+                if compression != 0 {
+                    record.error = Some(format!("Unity AudioClip compression format {compression} is not PCM; no lossy or proprietary decoder is applied"));
+                    manifest.push(record);
+                    continue;
+                }
+                if size == 0 || size > MAX_STREAM_BYTES
+                    || total_stream_bytes.checked_add(size).is_none_or(|sum| sum > MAX_TOTAL_STREAM_BYTES)
+                {
+                    record.error = Some("audio stream is empty or exceeds conversion safety limits".into());
+                    manifest.push(record);
+                    continue;
+                }
+                let relative = Path::new(&stream_path);
+                if relative.is_absolute() || stream_path.contains(':')
+                    || relative.components().any(|component| !matches!(component, Component::Normal(_)))
+                {
+                    record.error = Some("external audio stream path is not a safe relative filesystem path".into());
+                    manifest.push(record);
+                    continue;
+                }
+                let asset_parent = Path::new(&resource.file_path).parent().unwrap_or(Path::new(""));
+                let candidates = [root.join(relative), root.join(asset_parent).join(relative)];
+                let mut source_path = None;
+                for candidate in candidates {
+                    let Ok(canonical) = fs::canonicalize(&candidate) else { continue };
+                    if canonical.starts_with(&root) && canonical.is_file() {
+                        source_path = Some(canonical);
+                        break;
+                    }
+                }
+                let Some(source_path) = source_path else {
+                    record.error = Some("external audio stream file was not found inside the game directory".into());
+                    manifest.push(record);
+                    continue;
+                };
+                let conversion = (|| -> Result<String, Box<dyn std::error::Error>> {
+                    let mut source = fs::File::open(&source_path)?;
+                    let end = offset.checked_add(size).ok_or("audio stream range overflow")?;
+                    if end > source.metadata()?.len() {
+                        return Err("audio stream range exceeds source file".into());
+                    }
+                    source.seek(SeekFrom::Start(offset))?;
+                    let mut limited = source.take(size);
+                    let mut pcm = Vec::with_capacity(usize::try_from(size)?);
+                    limited.read_to_end(&mut pcm)?;
+                    if pcm.len() as u64 != size {
+                        return Err("audio stream ended before the declared size".into());
+                    }
+                    let filename = format!(
+                        "{}-{}-{}ch-{}hz-{}bit.wav",
+                        resource.file_path.chars().map(|ch| if matches!(ch, '/' | '\\' | ':') { '_' } else { ch }).collect::<String>(),
+                        resource.path_id, channels, sample_rate, bits
+                    );
+                    write_pcm_wav(&output.join(&filename), &pcm, channels, sample_rate, bits)?;
+                    Ok(filename)
+                })();
+                match conversion {
+                    Ok(filename) => {
+                        total_stream_bytes += size;
+                        record.output_file = Some(filename);
+                    }
+                    Err(error) => record.error = Some(error.to_string()),
+                }
+                manifest.push(record);
+            }
+            let manifest_path = output.join("unity-audio-conversion.json");
+            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            let mut manifest_file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+            manifest_file.write_all(&bytes)?;
+            println!(
+                "converted {} PCM Unity AudioClips ({} source bytes); manifest: {}",
+                manifest.iter().filter(|entry| entry.output_file.is_some()).count(),
+                total_stream_bytes,
+                manifest_path.display()
+            );
+        }
         Command::Discover => {
             let candidates = discover_installations();
             print_json(&candidates)?;
@@ -581,6 +723,50 @@ fn unity_external_stream_metadata(
         integer_property(primary.1).or_else(|| integer_property(fallback.1)),
         integer_property(primary.2).or_else(|| integer_property(fallback.2)),
     )
+}
+
+
+fn write_pcm_wav(
+    path: &Path,
+    pcm: &[u8],
+    channels: u32,
+    sample_rate: u32,
+    bits_per_sample: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if channels == 0 || channels > 32 || sample_rate == 0 || sample_rate > 768_000
+        || !matches!(bits_per_sample, 8 | 16 | 24 | 32)
+    {
+        return Err("PCM channel count, sample rate, or bit depth is unsupported".into());
+    }
+    let bytes_per_sample = u32::from(bits_per_sample / 8);
+    let block_align = channels.checked_mul(bytes_per_sample).ok_or("WAV block alignment overflow")?;
+    if pcm.len() as u64 > u64::from(u32::MAX) - 36 {
+        return Err("PCM data exceeds the RIFF/WAV 32-bit size limit".into());
+    }
+    if pcm.len() % usize::try_from(block_align)? != 0 {
+        return Err("PCM data length is not aligned to a complete sample frame".into());
+    }
+    let byte_rate = sample_rate.checked_mul(block_align).ok_or("WAV byte rate overflow")?;
+    let data_size = u32::try_from(pcm.len())?;
+    let riff_size = 36_u32.checked_add(data_size).ok_or("WAV RIFF size overflow")?;
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&riff_size.to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16_u32.to_le_bytes());
+    header.extend_from_slice(&1_u16.to_le_bytes());
+    header.extend_from_slice(&u16::try_from(channels)?.to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&u16::try_from(block_align)?.to_le_bytes());
+    header.extend_from_slice(&bits_per_sample.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_size.to_le_bytes());
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(&header)?;
+    file.write_all(pcm)?;
+    file.flush()?;
+    Ok(())
 }
 
 fn write_tga(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
@@ -663,6 +849,32 @@ mod tests {
             unity_external_stream_metadata(&legacy),
             (Some("legacy.resource".into()), Some(64), Some(2048))
         );
+    }
+
+
+    #[test]
+    fn writes_pcm_wav_header_and_payload() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("reconstruction-audio-{nonce}.wav"));
+        write_pcm_wav(&path, &[1, 2, 3, 4], 2, 44_100, 16).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 40);
+        assert_eq!(&bytes[8..16], b"WAVEfmt ");
+        assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 44_100);
+        assert_eq!(u16::from_le_bytes(bytes[32..34].try_into().unwrap()), 4);
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(&bytes[44..], &[1, 2, 3, 4]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_incomplete_pcm_sample_frames() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("reconstruction-audio-invalid-{nonce}.wav"));
+        assert!(write_pcm_wav(&path, &[1, 2, 3], 2, 44_100, 16).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
