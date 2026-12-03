@@ -422,11 +422,31 @@ fn decode_aarch64_recursive(
             continue;
         };
         let mut reader = U8Reader::new(word_bytes);
-        let Ok(instruction) = decoder.decode(&mut reader) else {
-            continue;
+        let next_address = current_address.saturating_add(4);
+        let instruction = match decoder.decode(&mut reader) {
+            Ok(instruction) => instruction,
+            Err(_) => {
+                let raw_word = u32::from_le_bytes(word_bytes.try_into().expect("four-byte AArch64 instruction"));
+                decoded.insert(
+                    current_address,
+                    DisassembledInstruction {
+                        address: current_address,
+                        size: 4,
+                        bytes: word_bytes.iter().map(|byte| format!("{byte:02X}")).collect(),
+                        mnemonic: ".word".to_owned(),
+                        operands: format!("0x{raw_word:08X}"),
+                        flow: "Next".to_owned(),
+                        branch_target: None,
+                        valid: false,
+                    },
+                );
+                if next_address < code_end {
+                    pending.insert(next_address);
+                }
+                continue;
+            }
         };
 
-        let next_address = current_address.saturating_add(4);
         let text = instruction.to_string();
         let mut parts = text.splitn(2, char::is_whitespace);
         let mnemonic = parts.next().unwrap_or_default().to_owned();
@@ -915,6 +935,21 @@ mod tests {
         assert_eq!(callee.len(), 2);
         assert_eq!(callee[0].mnemonic, "mov");
         assert_eq!(callee[1].flow, "Return");
+    }
+
+    #[test]
+    fn aarch64_decoder_preserves_unknown_words_and_continues() {
+        let code = [
+            0xFF, 0xFF, 0xFF, 0xFF,
+            0xC0, 0x03, 0x5F, 0xD6,
+        ];
+        let (instructions, truncated, _) =
+            decode_aarch64_recursive(&code, 0x3000, 100);
+        assert!(!truncated);
+        assert_eq!(instructions.len(), 2);
+        assert_eq!(instructions[0].mnemonic, ".word");
+        assert!(!instructions[0].valid);
+        assert_eq!(instructions[1].flow, "Return");
     }
 
     #[test]
