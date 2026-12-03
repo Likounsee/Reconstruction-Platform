@@ -23,6 +23,7 @@ const MAX_TREE_DEPTH: usize = 256;
 const MAX_REFERENCES_PER_OBJECT: usize = 1_000_000;
 const MAX_REFERENCES_PER_FILE: usize = 2_000_000;
 const MAX_PROPERTIES_PER_OBJECT: usize = 100_000;
+const MAX_PROPERTIES_PER_FILE: usize = 2_000_000;
 const ALIGN_BYTES: i32 = 0x4000;
 const ANY_CHILD_USES_ALIGN_BYTES: i32 = 0x8000;
 
@@ -440,6 +441,7 @@ pub fn scan_unity_object_references(
     let mut warnings = Vec::new();
     let mut total_payload_bytes = 0_usize;
     let mut total_references = 0_usize;
+    let mut total_properties = 0_usize;
 
     for object in &metadata.objects {
         let Some(serialized_type) = usize::try_from(object.type_index)
@@ -518,17 +520,35 @@ pub fn scan_unity_object_references(
         })?;
 
         match decode_object_references(&payload, serialized_type, endianness) {
-            Ok((mut references, properties)) => {
-                let remaining = MAX_REFERENCES_PER_FILE.saturating_sub(total_references);
-                let truncated = references.len() > remaining;
-                if truncated {
-                    references.truncate(remaining);
+            Ok((mut references, mut properties)) => {
+                let remaining_references = MAX_REFERENCES_PER_FILE.saturating_sub(total_references);
+                let references_truncated = references.len() > remaining_references;
+                if references_truncated {
+                    references.truncate(remaining_references);
                 }
                 total_references = total_references.saturating_add(references.len());
-                let warning = truncated.then(|| format!(
-                    "per-file PPtr reference limit of {} was reached; later references were omitted",
-                    MAX_REFERENCES_PER_FILE
-                ));
+
+                let remaining_properties = MAX_PROPERTIES_PER_FILE.saturating_sub(total_properties);
+                let properties_truncated = properties.len() > remaining_properties;
+                if properties_truncated {
+                    properties.truncate(remaining_properties);
+                }
+                total_properties = total_properties.saturating_add(properties.len());
+
+                let mut object_warnings = Vec::new();
+                if references_truncated {
+                    object_warnings.push(format!(
+                        "per-file PPtr reference limit of {} was reached; later references were omitted",
+                        MAX_REFERENCES_PER_FILE
+                    ));
+                }
+                if properties_truncated {
+                    object_warnings.push(format!(
+                        "per-file decoded property limit of {} was reached; later properties were omitted",
+                        MAX_PROPERTIES_PER_FILE
+                    ));
+                }
+                let warning = (!object_warnings.is_empty()).then(|| object_warnings.join("; "));
                 if let Some(message) = &warning {
                     warnings.push(format!("PathID {}: {message}", object.path_id));
                 }
