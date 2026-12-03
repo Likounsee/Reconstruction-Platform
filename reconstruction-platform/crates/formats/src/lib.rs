@@ -1,6 +1,10 @@
 //! Bounded, read-only inspectors for game container headers.
 //! This crate never executes game data or attempts to defeat encryption/DRM.
 
+mod unity_serialized;
+pub use unity_serialized::{inspect_unity_serialized_file, MetadataEndianness, UnitySerializedFileError, UnitySerializedFileHeader};
+
+
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,

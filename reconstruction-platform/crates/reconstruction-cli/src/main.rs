@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_installation, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, ExtractionOptions, FormatInspection};
+use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, ExtractionOptions, FormatInspection};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, path::PathBuf, process::ExitCode};
 
@@ -20,6 +20,11 @@ enum Command {
     ValidatePlaybook { path: PathBuf },
     /// Inspect a supported game container header without extracting or decrypting it.
     InspectFormat {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Inspect a Unity SerializedFile header and metadata prefix.
+    InspectUnitySerialized {
         #[arg(long)]
         path: PathBuf,
     },
@@ -93,6 +98,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
+            print_json(&inspection)?;
+        }
+        Command::InspectUnitySerialized { path } => {
+            let inspection = inspect_unity_serialized_file(path)?;
             print_json(&inspection)?;
         }
         Command::ExtractFormat { path, output } => {

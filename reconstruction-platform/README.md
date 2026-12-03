@@ -30,3 +30,13 @@ Depuis ce dossier :
 - `cargo test --workspace` : tests du workspace.
 
 La découverte automatique n'est pas exhaustive. Les installations autonomes et les emplacements personnalisés peuvent être ajoutés en sélectionnant leur dossier. Le scanner ne suit pas les liens symboliques, lit les fichiers par blocs et signale les entrées illisibles. Il identifie aussi des signatures de conteneurs et de ressources depuis les premiers octets (UnityFS, Godot PCK, VPK, BSA/BA2, ZIP, 7z, WAD, DDS, PNG, etc.) sans se fier à l'extension. Le crate `reconstruction-formats` inspecte les en-têtes UnityFS et Godot PCK, et `reconstruction-analysis` réutilise ces métadonnées pour renseigner les versions exactes Unreal/Unity/Godot quand elles concordent. Il décompresse les tables UnityFS non chiffrées en LZ4/LZ4HC et lit leurs blocs et nœuds ; LZMA et LZHAM sont identifiés mais pas encore décodés. Pour les PCK v2 à v4 non chiffrés, il lit l’index puis peut extraire les fichiers en staging avec vérification MD5 et validation stricte des chemins. UnityFS peut aussi extraire les nœuds depuis des blocs bruts, LZMA, LZ4/LZ4HC, avec contrôle des tailles, des plages et des chemins ; LZHAM reste à prendre en charge. Les données chiffrées ne sont jamais déchiffrées. Les archives Unreal PAK nécessitent une analyse de leur footer et ne sont pas reconnues par cette seule détection d'en-tête.
+
+
+### Unity SerializedFile (initial inspection)
+
+The CLI provides `inspect-unity-serialized --path <file>` for classic Unity
+SerializedFile versions 9–21. It validates the 20-byte header, declared file
+and metadata ranges, metadata byte order, target platform, and serialized type
+count with bounded metadata limits. Version 22+ (extended 64-bit header) and
+version-dependent type-tree/object-table decoding are not supported yet.
+This is a first parsing stage, not a claim of full Unity asset compatibility.
