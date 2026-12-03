@@ -31,6 +31,7 @@
 - [x] Index des `PrefabInstance` (ClassID 1001) : prefab source, parent Transform, overrides de propriétés (cible, chemin de propriété, valeur et référence objet), objets/composants ajoutés ou supprimés et références non résolues.
 - [x] Catalogue typé des ressources Unity (Mesh, Texture2D, Material, Shader, AudioClip, Sprite, AnimationClip, Avatar, Font, TextAsset, VideoClip, ComputeShader) avec payloads et références.
 - [x] Export borné des payloads d'objets ressources Unity en fichiers bruts, avec manifeste JSON des dépendances et erreurs.
+- [x] Extraction bornée des plages externes `m_StreamData` pour Texture2D/AudioClip, avec confinement au dossier du jeu, validation offset/taille et manifeste JSON.
 - [ ] Décodage des liens de scène répartis entre fichiers et identification fiable des scènes multi-fichiers.
 - [ ] Interprétation complète des overrides de Prefab (valeurs, ajouts/suppressions de composants et GameObjects) et reconstruction des variantes.
 - [x] Index typé des composants attachés aux GameObjects (Transform, MeshRenderer, Camera, Light, AudioSource, Rigidbody, colliders, Animator, etc.), avec propriétés décodées et références d'assets résolues ou signalées.
@@ -39,7 +40,10 @@
 - [ ] Interface GhostEngine 2D et mesure du poids inférieur à 50 Mo.
 
 ## V2 — Reconstruction
-- [ ] Conversion KTX2/BC7 et glTF 2.0.
+- [ ] Décodage des flux Texture2D (formats RGB/RGBA, DXT/BCn, ETC/ASTC) et conversion PNG/KTX2.
+- [ ] Décodage des flux Mesh (vertex streams, index buffers, submeshes, normales, UV, compression) et conversion glTF 2.0.
+- [ ] Décodage des flux AudioClip et conversion vers des formats audio portables.
+- [ ] Conversion des Materials/Shaders et reconstruction des liaisons textures.
 - [ ] Conservation des textes, polices, marqueurs audio et animations.
 - [ ] Analyse comportementale reproductible.
 - [ ] Génération Rust assistée par IA locale, isolée et validée.
