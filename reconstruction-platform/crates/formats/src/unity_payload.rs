@@ -166,6 +166,7 @@ fn parse_node(
     references: &mut Vec<UnityObjectReference>,
     parent_path: &str,
     depth: usize,
+    is_array_data_element: bool,
 ) -> Result<usize, String> {
     if depth > MAX_TREE_DEPTH {
         return Err("TypeTree nesting exceeds the 256-level safety limit".into());
@@ -177,8 +178,8 @@ fn parse_node(
     // "Array" and its "data" child are serialization scaffolding, not
     // user-visible property names. Keep paths as field[index].subfield.
     let path = if index == 0
-        || type_name == "Array"
-        || (node.field_name.as_deref() == Some("data") && parent_path.ends_with(']'))
+        || is_array_data_element
+        || (type_name == "Array" && node.field_name.as_deref() == Some("Array"))
     {
         parent_path.to_owned()
     } else {
@@ -226,7 +227,7 @@ fn parse_node(
             } else {
                 format!("{path}[{element}]")
             };
-            parse_node(nodes, data_index, reader, references, &element_path, depth + 1)?;
+            parse_node(nodes, data_index, reader, references, &element_path, depth + 1, true)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -250,7 +251,7 @@ fn parse_node(
 
     if !children.is_empty() {
         for child in children {
-            parse_node(nodes, child, reader, references, &path, depth + 1)?;
+            parse_node(nodes, child, reader, references, &path, depth + 1, false)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -297,6 +298,7 @@ fn decode_object_references(
         &mut references,
         "",
         0,
+        false,
     )?;
     if reader.position > payload.len() {
         return Err("TypeTree parser advanced beyond the object payload".into());
