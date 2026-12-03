@@ -228,8 +228,8 @@ pub struct UnityAssetFileDependency {
     pub resolved_target: Option<String>,
 }
 
-/// Deterministic file/object index for Unity builds. This is a file dependency
-/// graph, not yet a complete object-level PPtr graph.
+/// Deterministic Unity file/object index with partial object-level PPtr edges.
+/// Unsupported or missing TypeTrees remain explicit warnings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnityAssetObjectDependency {
     pub source_file: String,
@@ -757,6 +757,7 @@ mod tests {
 
         assert_eq!(graph.files.len(), 2);
         assert_eq!(graph.dependencies.len(), 1);
+        assert!(graph.object_dependencies.is_empty());
         assert_eq!(graph.dependencies[0].source_file, "Data/main.assets");
         assert_eq!(
             graph.dependencies[0].resolved_target.as_deref(),
