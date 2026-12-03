@@ -2622,6 +2622,83 @@ mod tests {
     }
 
     #[test]
+    fn removes_prefab_game_object_transform_and_owned_components_from_snapshot() {
+        use reconstruction_analysis::{
+            UnityAssetObjectNode as ObjectNode, UnityAssetObjectReference as Ref,
+            UnityComponentNode as Component, UnityGameObjectHierarchyNode as GameObject,
+            UnityPrefabInstanceNode as Prefab, UnityPrefabObjectMapping as Mapping,
+        };
+        let source_file = "sharedassets0.assets";
+        let instance_file = "level0";
+        let prefab_ref = Ref { file_path: instance_file.into(), path_id: 99 };
+        let source_go_ref = Ref { file_path: source_file.into(), path_id: 1 };
+        let source_transform_ref = Ref { file_path: source_file.into(), path_id: 2 };
+        let source_component_ref = Ref { file_path: source_file.into(), path_id: 3 };
+        let instance_go_ref = Ref { file_path: instance_file.into(), path_id: 11 };
+        let instance_transform_ref = Ref { file_path: instance_file.into(), path_id: 12 };
+        let instance_component_ref = Ref { file_path: instance_file.into(), path_id: 13 };
+        let source_game_object = GameObject {
+            file_path: source_file.into(), path_id: 1,
+            transform: Some(source_transform_ref.clone()),
+            components: vec![source_component_ref.clone()],
+            parent: None, children: Vec::new(), name: Some("Source".into()),
+            layer: None, tag: None, active: Some(true), scene_file: None,
+            local_position: None, local_rotation: None, local_scale: None,
+        };
+        let instance_game_object = GameObject {
+            file_path: instance_file.into(), path_id: 11,
+            transform: Some(instance_transform_ref.clone()),
+            components: vec![instance_component_ref.clone()],
+            parent: None, children: Vec::new(), name: Some("Instance".into()),
+            layer: None, tag: None, active: Some(true), scene_file: Some("level0".into()),
+            local_position: None, local_rotation: None, local_scale: None,
+        };
+        let instance_component = Component {
+            file_path: instance_file.into(), path_id: 13,
+            owner: instance_go_ref.clone(), class_id: Some(23),
+            type_name: Some("MeshRenderer".into()), kind: "MeshRenderer".into(),
+            enabled: Some(true), properties: Vec::new(), references: Vec::new(),
+        };
+        let object_nodes = vec![
+            (11, 1, "GameObject"), (12, 4, "Transform"), (13, 23, "MeshRenderer"),
+        ].into_iter().map(|(path_id, class_id, type_name)| ObjectNode {
+            file_path: instance_file.into(), path_id, class_id: Some(class_id),
+            type_index: 0, type_name: Some(type_name.into()),
+            script_type_index: None, script_id: None, type_tree_format_version: None,
+            payload_offset: 0, payload_size: 0, properties: Vec::new(),
+        }).collect::<Vec<_>>();
+        let mappings = vec![
+            Mapping {
+                instance_object: instance_go_ref, source_object: source_go_ref.clone(),
+                prefab_instance: prefab_ref.clone(), class_id: Some(1),
+            },
+            Mapping {
+                instance_object: instance_transform_ref, source_object: source_transform_ref,
+                prefab_instance: prefab_ref.clone(), class_id: Some(4),
+            },
+            Mapping {
+                instance_object: instance_component_ref, source_object: source_component_ref,
+                prefab_instance: prefab_ref, class_id: Some(23),
+            },
+        ];
+        let prefab = Prefab {
+            file_path: instance_file.into(), path_id: 99,
+            source_prefab: None, transform_parent: None, modifications: Vec::new(),
+            added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: vec![source_go_ref],
+            unresolved_references: Vec::new(),
+        };
+        let exported = build_unity_prefab_instance_export(
+            &prefab, &[instance_component], &[source_game_object, instance_game_object],
+            &object_nodes, &mappings,
+        );
+        assert_eq!(exported["instance_snapshot"]["objects"].as_array().unwrap().len(), 0);
+        assert_eq!(exported["instance_snapshot"]["removed_game_objects"][0]["resolved"], true);
+        assert_eq!(exported["instance_snapshot"]["operations_resolved"], true);
+        assert_eq!(exported["instance_snapshot"]["fully_materialized"], false);
+    }
+
+    #[test]
     fn keeps_unmaterialized_prefab_override_explicitly_unapplied() {
         let prefab = reconstruction_analysis::UnityPrefabInstanceNode {
             file_path: "level0".into(), path_id: 901,
