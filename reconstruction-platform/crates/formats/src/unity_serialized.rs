@@ -720,3 +720,97 @@ pub fn read_unity_serialized_objects(
         objects,
     })
 }
+
+
+#[cfg(test)]
+mod object_table_tests {
+    use super::*;
+    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+    fn little_u32(value: u32, out: &mut Vec<u8>) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn little_i32(value: i32, out: &mut Vec<u8>) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn fixture() -> Vec<u8> {
+        let mut metadata = b"2022.3.1f1\0".to_vec();
+        little_i32(13, &mut metadata); // Standalone target platform
+        metadata.push(1); // EnableTypeTree
+        little_i32(1, &mut metadata); // one serialized type
+
+        little_i32(1, &mut metadata); // persistent class ID
+        metadata.push(0); // not stripped
+        metadata.extend_from_slice(&(-1_i16).to_le_bytes()); // no script type
+        metadata.extend_from_slice(&[0; 16]); // old type hash
+        little_u32(0, &mut metadata); // zero TypeTree nodes
+        little_u32(0, &mut metadata); // zero TypeTree string bytes
+        little_i32(0, &mut metadata); // no type dependencies
+
+        little_i32(1, &mut metadata); // one object
+        while metadata.len() % 4 != 0 {
+            metadata.push(0);
+        }
+        metadata.extend_from_slice(&123_i64.to_le_bytes()); // PathID
+        metadata.extend_from_slice(&0_u64.to_le_bytes()); // relative payload offset
+        little_u32(4, &mut metadata); // payload size
+        little_i32(0, &mut metadata); // type index
+
+        while metadata.len() < 96 {
+            metadata.push(0);
+        }
+        assert_eq!(metadata.len(), 96);
+
+        let data_offset = 48_u64 + metadata.len() as u64;
+        let file_size = data_offset + 4;
+        let mut bytes = vec![0_u8; 48];
+        bytes[8..12].copy_from_slice(&22_u32.to_be_bytes());
+        bytes[16..24].copy_from_slice(&(metadata.len() as u64).to_be_bytes());
+        bytes[24..32].copy_from_slice(&file_size.to_be_bytes());
+        bytes[32..40].copy_from_slice(&data_offset.to_be_bytes());
+        bytes[40] = 0; // little-endian metadata and object data
+        bytes.extend_from_slice(&metadata);
+        bytes.extend_from_slice(b"DATA");
+        bytes
+    }
+
+    #[test]
+    fn reads_type_table_and_resolves_object_payload_location() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("unity-object-table-{nonce}.assets"));
+        fs::write(&path, fixture()).unwrap();
+
+        let parsed = read_unity_serialized_objects(&path).unwrap();
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(parsed.unity_version, "2022.3.1f1");
+        assert_eq!(parsed.target_platform, 13);
+        assert!(parsed.enable_type_tree);
+        assert_eq!(parsed.types.len(), 1);
+        assert_eq!(parsed.types[0].class_id, 1);
+        assert_eq!(parsed.objects.len(), 1);
+        assert_eq!(parsed.objects[0].path_id, 123);
+        assert_eq!(parsed.objects[0].data_offset, 144);
+        assert_eq!(parsed.objects[0].size, 4);
+        assert_eq!(parsed.objects[0].type_index, 0);
+        assert_eq!(parsed.objects[0].class_id, Some(1));
+    }
+
+    #[test]
+    fn rejects_object_payloads_outside_the_data_section() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("unity-object-table-bad-{nonce}.assets"));
+        let mut bytes = fixture();
+        // The object byteStart is at file offset 48 + 60 + 8 (PathID).
+        bytes[116..124].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        assert!(matches!(
+            read_unity_serialized_objects(&path),
+            Err(UnitySerializedFileError::InvalidFile(_))
+        ));
+        fs::remove_file(path).unwrap();
+    }
+}
