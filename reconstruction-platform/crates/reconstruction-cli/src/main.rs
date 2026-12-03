@@ -587,6 +587,37 @@ fn write_tga(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Bo
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn writes_top_left_tga_with_bgra_pixels() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("reconstruction-texture-{nonce}.tga"));
+        write_tga(&path, 1, 1, &[1, 2, 3, 4]).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 22);
+        assert_eq!(bytes[2], 2);
+        assert_eq!(&bytes[12..16], &[1, 0, 1, 0]);
+        assert_eq!(bytes[16], 32);
+        assert_eq!(bytes[17], 0x28);
+        assert_eq!(&bytes[18..22], &[3, 2, 1, 4]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tga_writer_does_not_overwrite_existing_files() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("reconstruction-texture-existing-{nonce}.tga"));
+        fs::write(&path, b"preserve").unwrap();
+        assert!(write_tga(&path, 1, 1, &[1, 2, 3, 4]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"preserve");
+        fs::remove_file(path).unwrap();
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
