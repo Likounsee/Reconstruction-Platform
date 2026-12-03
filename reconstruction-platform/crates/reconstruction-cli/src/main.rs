@@ -268,22 +268,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ) {
                     continue;
                 }
-                let string_property = |name: &str| resource.properties.iter()
-                    .find(|property| property.property_path == name)
-                    .and_then(|property| match &property.value {
-                        reconstruction_formats::UnityScalarValue::String(value) => Some(value.clone()),
-                        _ => None,
-                    });
-                let integer_property = |name: &str| resource.properties.iter()
-                    .find(|property| property.property_path == name)
-                     .and_then(|property| match &property.value {
-                        reconstruction_formats::UnityScalarValue::Signed(value) if *value >= 0 => Some(*value as u64),
-                        reconstruction_formats::UnityScalarValue::Unsigned(value) => Some(*value),
-                        _ => None,
-                    });
-                let stream_path = string_property("m_StreamData.path");
-                let offset = integer_property("m_StreamData.offset");
-                let size = integer_property("m_StreamData.size");
+                let (stream_path, offset, size) = unity_external_stream_metadata(resource);
                 let (Some(stream_path_value), Some(offset_value), Some(size_value)) =
                     (stream_path.as_deref(), offset, size)
                 else {
@@ -564,6 +549,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 
+
+/// Unity Texture2D commonly stores external data in m_StreamData, while AudioClip
+/// uses the AudioResource fields m_Source/m_Offset/m_Size in many serialized versions.
+/// Keep the legacy stream fields as a fallback for version-specific layouts.
+fn unity_external_stream_metadata(
+    resource: &UnityResourceNode,
+) -> (Option<String>, Option<u64>, Option<u64>) {
+    let string_property = |name: &str| resource.properties.iter()
+        .find(|property| property.property_path == name)
+        .and_then(|property| match &property.value {
+            reconstruction_formats::UnityScalarValue::String(value) if !value.is_empty() => Some(value.clone()),
+            _ => None,
+        });
+    let integer_property = |name: &str| resource.properties.iter()
+        .find(|property| property.property_path == name)
+        .and_then(|property| match &property.value {
+            reconstruction_formats::UnityScalarValue::Signed(value) if *value >= 0 => Some(*value as u64),
+            reconstruction_formats::UnityScalarValue::Unsigned(value) => Some(*value),
+            _ => None,
+        });
+
+    let primary = if resource.kind == reconstruction_analysis::UnityResourceKind::AudioClip {
+        ("m_Resource.m_Source", "m_Resource.m_Offset", "m_Resource.m_Size")
+    } else {
+        ("m_StreamData.path", "m_StreamData.offset", "m_StreamData.size")
+    };
+    let fallback = ("m_StreamData.path", "m_StreamData.offset", "m_StreamData.size");
+    (
+        string_property(primary.0).or_else(|| string_property(fallback.0)),
+        integer_property(primary.1).or_else(|| integer_property(fallback.1)),
+        integer_property(primary.2).or_else(|| integer_property(fallback.2)),
+    )
+}
+
 fn write_tga(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     let expected = usize::try_from(u64::from(width) * u64::from(height) * 4)?;
     if rgba.len() != expected {
@@ -592,6 +611,59 @@ fn write_tga(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Bo
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+
+    #[test]
+    fn resolves_audio_resource_stream_metadata_and_legacy_fallback() {
+        let resource = |properties| UnityResourceNode {
+            file_path: "Data/sharedassets0.assets".into(),
+            path_id: 7,
+            class_id: 83,
+            kind: reconstruction_analysis::UnityResourceKind::AudioClip,
+            type_name: Some("AudioClip".into()),
+            payload_offset: 0,
+            payload_size: 0,
+            properties,
+            references: Vec::new(),
+        };
+        let modern = resource(vec![
+            reconstruction_formats::UnityObjectProperty {
+                property_path: "m_Resource.m_Source".into(),
+                value: reconstruction_formats::UnityScalarValue::String("sharedassets0.resource".into()),
+            },
+            reconstruction_formats::UnityObjectProperty {
+                property_path: "m_Resource.m_Offset".into(),
+                value: reconstruction_formats::UnityScalarValue::Unsigned(128),
+            },
+            reconstruction_formats::UnityObjectProperty {
+                property_path: "m_Resource.m_Size".into(),
+                value: reconstruction_formats::UnityScalarValue::Unsigned(4096),
+            },
+        ]);
+        assert_eq!(
+            unity_external_stream_metadata(&modern),
+            (Some("sharedassets0.resource".into()), Some(128), Some(4096))
+        );
+
+        let legacy = resource(vec![
+            reconstruction_formats::UnityObjectProperty {
+                property_path: "m_StreamData.path".into(),
+                value: reconstruction_formats::UnityScalarValue::String("legacy.resource".into()),
+            },
+            reconstruction_formats::UnityObjectProperty {
+                property_path: "m_StreamData.offset".into(),
+                value: reconstruction_formats::UnityScalarValue::Signed(64),
+            },
+            reconstruction_formats::UnityObjectProperty {
+                property_path: "m_StreamData.size".into(),
+                value: reconstruction_formats::UnityScalarValue::Signed(2048),
+            },
+        ]);
+        assert_eq!(
+            unity_external_stream_metadata(&legacy),
+            (Some("legacy.resource".into()), Some(64), Some(2048))
+        );
+    }
 
     #[test]
     fn writes_top_left_tga_with_bgra_pixels() {
