@@ -63,7 +63,7 @@ reconstructed, and objects stored in `levelN` files are associated with that
 scene file. The graph also indexes typed component attachments, retaining their
 scalar properties and resolved/unresolved asset references. Unity `SceneRoots`
 objects (ClassID 1660057539) provide explicit root Transform and GameObject
-references when their targets are present. The graph also records `PrefabInstance` objects (ClassID 1001), their source prefab, transform parent, modification target references, and unresolved targets. This is a relationship index only: prefab property overrides, added/removed objects and variant composition are not yet applied to produce an instantiated prefab hierarchy. This is not a full scene serializer:
+references when their targets are present. The graph also records `PrefabInstance` objects (ClassID 1001), their source prefab, transform parent, decoded property override targets/paths/values/object references, and added/removed GameObject/component references. These records are not yet applied to instantiate a final prefab hierarchy. A typed resource catalog covers common Mesh, Texture2D, Material, Shader, AudioClip, Sprite, AnimationClip, Avatar, Font, TextAsset, VideoClip and ComputeShader objects. `export-unity-resources --path <game-directory> --output <directory>` writes their raw serialized object payloads and a JSON dependency manifest; it does not convert them into portable meshes, images, materials or audio. This is not a full scene serializer:
 external shared TypeTrees, complete SerializeReference registry decoding,
 all component schemas, resource conversion, gameplay reconstruction, and
 playable game output remain future work. This is still a partial parser, not full Unity asset compatibility.
