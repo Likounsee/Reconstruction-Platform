@@ -1206,10 +1206,12 @@ pub fn encode_unity_mesh_gltf_with_skin(
     document["nodes"] = json!(nodes);
     document["scenes"][0]["nodes"] = json!(scene_roots);
     let mut skin_document = json!({
-        "name":skin.name,
         "joints":(0..skin.joints.len()).map(|index| first_joint_node + index).collect::<Vec<_>>(),
         "inverseBindMatrices":matrix_accessor
     });
+    if let Some(name) = &skin.name {
+        skin_document["name"] = json!(name);
+    }
     if roots.len() == 1 {
         skin_document["skeleton"] = json!(first_joint_node + roots[0]);
     }
