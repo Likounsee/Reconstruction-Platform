@@ -123,6 +123,7 @@ pub fn scan_installation(root: impl AsRef<Path>, options: &ScanOptions) -> Resul
 
     let mut report = InventoryReport { root: root.clone(), files_scanned: 0, total_bytes: 0, entries: Vec::new(), warnings: Vec::new() };
     let mut pending = vec![(root.clone(), 0_usize)];
+    let mut files_seen = 0_usize;
     while let Some((directory, depth)) = pending.pop() {
         let read_dir = match fs::read_dir(&directory) {
             Ok(entries) => entries,
