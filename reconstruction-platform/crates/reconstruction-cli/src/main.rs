@@ -2748,7 +2748,7 @@ mod tests {
         assert_eq!(output["bones"][0]["index"], 0);
         assert_eq!(output["bones"][0]["game_object_resolution"], "unique");
         assert_eq!(output["bones"][1]["resolved"], false);
-        assert_eq!(output["bones"][1]["game_object_resolution"], "not_found");
+        assert_eq!(output["bones"][1]["game_object_resolution"], "unresolved");
         assert_eq!(output["mesh"]["path_id"], 90);
     }
 
