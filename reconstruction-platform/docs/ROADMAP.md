@@ -48,7 +48,8 @@
 - [ ] Vertex streams multiples et externalisés, formats Mesh compressés, blend shapes, skinning/bones, bind poses, validation sur des jeux Unity réels et amélioration des métadonnées de matériaux.
 - [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
 - [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
-- [ ] Conversion des Materials/Shaders et reconstruction des liaisons textures.
+- [x] Extraction des propriétés Material Unity (couleurs, floats, noms de slots), approximation PBR (base color, metallic, roughness, émission, alpha cutoff), conservation des propriétés originales et association des slots MeshRenderer/SkinnedMeshRenderer aux Materials.
+- [ ] Traduction des shaders Unity (ShaderLab/HLSL) et intégration des textures converties dans des matériaux glTF complets.
 - [ ] Conservation des textes, polices, marqueurs audio et animations.
 - [ ] Analyse comportementale reproductible.
 - [ ] Génération Rust assistée par IA locale, isolée et validée.
