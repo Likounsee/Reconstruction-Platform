@@ -20,6 +20,8 @@ jobs:
         package: [reconstruction-footprints, reconstruction-save-crypto, reconstruction-cli]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
       - uses: dtolnay/rust-toolchain@1.85.1
         with:
           targets: x86_64-pc-windows-msvc
