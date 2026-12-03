@@ -23,6 +23,7 @@ Depuis ce dossier :
 
 - `cargo run -p reconstruction-cli -- discover` : découverte locale best-effort des installations Steam, Epic et de certains emplacements GOG.
 - `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu"` : inventaire JSON avec empreinte SHA-256 de chaque fichier.
+- `cargo run -p reconstruction-cli -- analyze --path "/chemin/vers/le/jeu"` : inventaire et détection heuristique des moteurs avec preuves classées.
 - `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu" --max-files 500000 --max-depth 48` : limites de parcours personnalisées.
 - `cargo test --workspace` : tests du workspace.
 
