@@ -176,7 +176,8 @@ fn parse_node(
     let type_name = node.type_name.as_deref().unwrap_or("");
     // "Array" and its "data" child are serialization scaffolding, not
     // user-visible property names. Keep paths as field[index].subfield.
-    let path = if type_name == "Array"
+    let path = if index == 0
+        || type_name == "Array"
         || (node.field_name.as_deref() == Some("data") && parent_path.ends_with(']'))
     {
         parent_path.to_owned()
