@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfSkin};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -2182,17 +2182,45 @@ fn build_unity_gltf_skin_for_renderer(
         let translation = vector3(&transform["local_position"], &format!("bone {index} local position"))?;
         let rotation = vector4(&transform["local_rotation"], &format!("bone {index} local rotation"))?;
         let scale = vector3(&transform["local_scale"], &format!("bone {index} local scale"))?;
-        let parent = if let (Some(file), Some(path_id)) = (
-            transform["parent"]["file_path"].as_str(),
-            transform["parent"]["path_id"].as_i64(),
-        ) {
-            let parent_key = (normalized(file), path_id);
-            Some(*bone_indices.get(&parent_key).ok_or_else(|| {
-                format!("bone {index} has a parent Transform outside m_Bones; refusing to emit an incorrect local hierarchy")
-            })?)
-        } else {
-            None
-        };
+        let mut parent = None;
+        let mut intermediates = Vec::new();
+        let mut cursor = transform["parent"].as_object().map(|_| &transform["parent"]);
+        let mut visited = std::collections::BTreeSet::<(String, i64)>::new();
+        while let Some(reference) = cursor {
+            let file = reference["file_path"].as_str()
+                .ok_or_else(|| format!("bone {index} ancestor has no file path"))?;
+            let path_id = reference["path_id"].as_i64()
+                .ok_or_else(|| format!("bone {index} ancestor has no valid PathID"))?;
+            let key = (normalized(file), path_id);
+            if !visited.insert(key.clone()) {
+                return Err(format!("bone {index} Transform ancestry contains a cycle"));
+            }
+            if let Some(ancestor_joint) = bone_indices.get(&key) {
+                parent = Some(*ancestor_joint);
+                break;
+            }
+            let matches = game_objects.iter().filter(|game_object| {
+                normalized(game_object["transform"]["file_path"].as_str().unwrap_or("")) == key.0
+                    && game_object["transform"]["path_id"].as_i64() == Some(path_id)
+            }).collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(format!(
+                    "bone {index} intermediate Transform {path_id} resolution is {}",
+                    if matches.is_empty() { "missing" } else { "ambiguous" }
+                ));
+            }
+            let ancestor = matches[0];
+            let ancestor_transform = &ancestor["transform"];
+            intermediates.push(UnityGltfNodeTransform {
+                name: ancestor["name"].as_str().filter(|name| !name.is_empty())
+                    .map(str::to_owned).unwrap_or_else(|| format!("transform_{path_id}")),
+                translation: vector3(&ancestor_transform["local_position"], &format!("bone {index} ancestor {path_id} local position"))?,
+                rotation: vector4(&ancestor_transform["local_rotation"], &format!("bone {index} ancestor {path_id} local rotation"))?,
+                scale: vector3(&ancestor_transform["local_scale"], &format!("bone {index} ancestor {path_id} local scale"))?,
+            });
+            cursor = ancestor_transform["parent"].as_object().map(|_| &ancestor_transform["parent"]);
+        }
+        intermediates.reverse();
         joints.push(UnityGltfJoint {
             name: owner["name"].as_str().filter(|name| !name.is_empty())
                 .map(str::to_owned).unwrap_or_else(|| format!("bone_{index}")),
@@ -2200,6 +2228,7 @@ fn build_unity_gltf_skin_for_renderer(
             rotation,
             scale,
             parent,
+            intermediates,
         });
     }
     let renderer_name = component["kind"].as_str().unwrap_or("UnitySkin");
