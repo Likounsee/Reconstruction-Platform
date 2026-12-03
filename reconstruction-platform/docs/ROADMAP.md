@@ -66,7 +66,7 @@
 - [x] Encodeur glTF de skin au niveau bibliothèque : hiérarchie de joints, normalisation des quaternions, validation des indices JOINTS_0, contrôle des cycles et export MAT4 inverseBindMatrices avec conversion row-major Unity vers column-major glTF.
 - [x] Résolution scène→squelette pour les SkinnedMeshRenderer et raccordement au CLI `export-unity-meshes` : ordre `m_Bones` conservé, propriétaires Transform résolus depuis la scène finale (après overlays Prefab), matrices `m_BindPose` associées ; les références non résolues ou ambiguës restent explicites.
 - [x] Export glTF distinct par SkinnedMeshRenderer lorsque plusieurs renderers partagent un Mesh, avec squelette et matrices bind-pose propres à chaque instance ; noms de dossiers différenciés par fichier et PathID du renderer.
-- [ ] Prise en charge des Transform intermédiaires absents de `m_Bones` sans perte de leur transformation (conservation des transformations des ancêtres entre deux joints).
+- [x] Conservation des Transform intermédiaires absents de `m_Bones` comme nœuds glTF ordinaires entre les joints, avec TRS, chaînes multi-niveaux, branches indépendantes et rejet des ancêtres manquants/ambigus ou cycliques.
 - [ ] Influences supplémentaires, blend shapes, formats Mesh compressés et validation sur des jeux Unity réels.
 - [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
 - [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
