@@ -6,7 +6,7 @@
 
 use object::{Object, ObjectSection, ObjectSymbol};
 use serde::Serialize;
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
 use thiserror::Error;
 
 pub const MAX_BINARY_SIZE: u64 = 512 * 1024 * 1024;
@@ -147,7 +147,15 @@ pub fn inspect_binary(path: impl AsRef<Path>) -> Result<BinaryInspection, Binary
             actual: metadata.len(),
         });
     }
-    let bytes = fs::read(path)?;
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BINARY_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BINARY_SIZE {
+        return Err(BinaryInspectionError::TooLarge {
+            limit: MAX_BINARY_SIZE,
+            actual: bytes.len() as u64,
+        });
+    }
     inspect_binary_bytes(path.display().to_string(), &bytes)
 }
 
@@ -187,14 +195,18 @@ pub fn inspect_binary_bytes(
     });
     symbols.dedup();
 
-    let imports = file.imports().unwrap_or_default().into_iter()
+    let imports_result = file.imports();
+    let imports_failed = imports_result.is_err();
+    let imports = imports_result.unwrap_or_default().into_iter()
         .take(MAX_SYMBOLS)
         .map(|import| BinaryImport {
             library: String::from_utf8_lossy(import.library()).into_owned(),
             symbol: String::from_utf8_lossy(import.name()).into_owned(),
         })
         .collect::<Vec<_>>();
-    let exports = file.exports().unwrap_or_default().into_iter()
+    let exports_result = file.exports();
+    let exports_failed = exports_result.is_err();
+    let exports = exports_result.unwrap_or_default().into_iter()
         .take(MAX_SYMBOLS)
         .map(|export| BinaryExport {
             name: String::from_utf8_lossy(export.name()).into_owned(),
@@ -271,6 +283,12 @@ pub fn inspect_binary_bytes(
     if exports.len() == MAX_SYMBOLS {
         limitations.push(format!("export output capped at {MAX_SYMBOLS} entries"));
     }
+    if imports_failed {
+        limitations.push("the object parser could not fully decode the import table".into());
+    }
+    if exports_failed {
+        limitations.push("the object parser could not fully decode the export table".into());
+    }
     if technology_evidence.is_empty() {
         limitations.push("no known engine/runtime/API marker found in the executable bytes; absence is not proof of incompatibility".into());
     }
@@ -343,5 +361,20 @@ mod tests {
         let report = inspect_binary_bytes("plain.elf", &minimal_elf64()).unwrap();
         assert!(report.technology_evidence.is_empty());
         assert!(report.limitations.iter().any(|item| item.contains("no known")));
+    }
+
+    #[test]
+    fn rejects_oversized_sparse_files_before_reading_them() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("reconstruction-binary-limit-{nonce}"));
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_BINARY_SIZE + 1).unwrap();
+        drop(file);
+
+        let error = inspect_binary(&path).unwrap_err();
+        fs::remove_file(path).unwrap();
+        assert!(matches!(error, BinaryInspectionError::TooLarge { .. }));
     }
 }
