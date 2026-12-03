@@ -608,6 +608,7 @@ fn collect_indirect_control_flow_sites(
         .flat_map(|function| {
             function.instructions.iter().filter_map(move |instruction| {
                 let kind = match instruction.flow.as_str() {
+                    "IndirectCall" => "indirect_call",
                     "Call" if instruction.branch_target.is_none() => "indirect_call",
                     "IndirectBranch" => "indirect_branch",
                     _ => return None,
@@ -1138,7 +1139,7 @@ mod tests {
         assert!(!truncated);
         assert!(callees.is_empty());
         assert_eq!(instructions.len(), 2);
-        assert_eq!(instructions[0].flow, "Call");
+        assert_eq!(instructions[0].flow, "IndirectCall");
         assert_eq!(instructions[0].branch_target, None);
         assert_eq!(instructions[0].memory_reference_address, Some(0x4008));
 
