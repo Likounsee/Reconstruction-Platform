@@ -1,0 +1,262 @@
+//! Evidence-based, best-effort engine identification from a local file inventory.
+//! This crate never executes game files or assumes a format from an extension alone.
+
+use reconstruction_scanner::{FileKind, InventoryEntry, InventoryReport};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineFamily {
+    Unreal,
+    Unity,
+    Godot,
+    Source,
+    CryEngine,
+    GameMaker,
+    RpgMaker,
+    IdTech,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineEvidence {
+    pub path: String,
+    pub reason: String,
+    pub weight: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineMatch {
+    pub family: EngineFamily,
+    /// Heuristic confidence, not a compatibility guarantee.
+    pub confidence: u8,
+    pub evidence: Vec<EngineEvidence>,
+    /// Deliberately empty until a version is established from validated metadata.
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisReport {
+    pub files_analyzed: usize,
+    pub engines: Vec<EngineMatch>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Default)]
+struct Candidate {
+    score: u16,
+    evidence: Vec<EngineEvidence>,
+}
+
+impl Candidate {
+    fn add(&mut self, path: &str, reason: &str, weight: u8) {
+        if self.evidence.iter().any(|e| e.path == path && e.reason == reason) {
+            return;
+        }
+        self.score = self.score.saturating_add(u16::from(weight));
+        self.evidence.push(EngineEvidence {
+            path: path.to_string(),
+            reason: reason.to_string(),
+            weight,
+        });
+    }
+
+    fn finish(self, family: EngineFamily) -> Option<EngineMatch> {
+        if self.evidence.is_empty() {
+            return None;
+        }
+        // Saturating, diminishing score prevents dozens of weak archive matches
+        // from outweighing one strong engine-specific marker.
+        let confidence = self.score.min(100) as u8;
+        Some(EngineMatch {
+            family,
+            confidence,
+            evidence: self.evidence,
+            version: None,
+        })
+    }
+}
+
+fn lower(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn is_under_data_dir(path: &str, marker: &str) -> bool {
+    path.split('/').any(|part| part.ends_with(marker))
+}
+
+fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
+    let mut unreal = Candidate::default();
+    let mut unity = Candidate::default();
+    let mut godot = Candidate::default();
+    let mut source = Candidate::default();
+    let mut cryengine = Candidate::default();
+    let mut gamemaker = Candidate::default();
+    let mut rpgmaker = Candidate::default();
+    let mut idtech = Candidate::default();
+
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let path = lower(&entry.relative_path);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or(&path);
+
+        // Unreal Engine: explicit engine build/runtime markers are strong;
+        // package containers alone are only supporting evidence.
+        if path.ends_with("engine/build/build.version") {
+            unreal.add(&entry.relative_path, "Unreal Engine build metadata path", 75);
+        }
+        if path.contains("engine/binaries/") && (name.ends_with(".dll") || name.ends_with(".so")) {
+            unreal.add(&entry.relative_path, "Unreal Engine runtime binary location", 65);
+        }
+        if matches!(name.rsplit('.').next(), Some("ucas" | "utoc")) {
+            unreal.add(&entry.relative_path, "Unreal IoStore container", 25);
+        }
+
+        // Unity: UnityPlayer and the *_Data/ layout are strong markers.
+        if name == "unityplayer.dll" || name == "libunity.so" || name == "libunity.dylib" {
+            unity.add(&entry.relative_path, "Unity player runtime library", 80);
+        }
+        if name == "globalgamemanagers" || path.ends_with("/globalgamemanagers") {
+            unity.add(&entry.relative_path, "Unity global game manager data", 75);
+        }
+        if is_under_data_dir(&path, "_data") {
+            unity.add(&entry.relative_path, "Unity-style *_Data directory", 30);
+        }
+        if name == "gameassembly.dll" {
+            unity.add(&entry.relative_path, "Unity IL2CPP native assembly marker", 45);
+        }
+
+        // Godot: project metadata is stronger than a standalone PCK archive.
+        if name == "project.godot" {
+            godot.add(&entry.relative_path, "Godot project descriptor", 85);
+        }
+        if name.ends_with(".pck") {
+            godot.add(&entry.relative_path, "Godot package candidate (not unique to Godot)", 15);
+        }
+
+        if name == "gameinfo.txt" {
+            source.add(&entry.relative_path, "Source engine gameinfo descriptor", 90);
+        }
+        if name == "crysystem.dll" || name == "crysystem.so" {
+            cryengine.add(&entry.relative_path, "CryEngine system runtime", 85);
+        }
+        if name == "data.win" {
+            gamemaker.add(&entry.relative_path, "GameMaker data.win container", 85);
+        }
+        if path.ends_with("/www/data/system.json") {
+            rpgmaker.add(&entry.relative_path, "RPG Maker MV/MZ data layout", 70);
+        }
+        if path.ends_with("/www/js/rpg_core.js") {
+            rpgmaker.add(&entry.relative_path, "RPG Maker JavaScript runtime", 75);
+        }
+        if name.ends_with(".pk4") {
+            idtech.add(&entry.relative_path, "id Tech PK4 package candidate", 55);
+        }
+
+        // Extension-only matches are deliberately weak.
+        if entry.kind == FileKind::Archive && matches!(name.rsplit('.').next(), Some("pak" | "vpk")) {
+            if path.contains("content/") || path.contains("paks/") {
+                unreal.add(&entry.relative_path, "game content archive in common Unreal layout", 10);
+            }
+        }
+    }
+
+    let mut matches = [
+        unreal.finish(EngineFamily::Unreal),
+        unity.finish(EngineFamily::Unity),
+        godot.finish(EngineFamily::Godot),
+        source.finish(EngineFamily::Source),
+        cryengine.finish(EngineFamily::CryEngine),
+        gamemaker.finish(EngineFamily::GameMaker),
+        rpgmaker.finish(EngineFamily::RpgMaker),
+        idtech.finish(EngineFamily::IdTech),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+
+    matches.sort_by(|a, b| {
+        b.confidence
+            .cmp(&a.confidence)
+            .then_with(|| format!("{:?}", a.family).cmp(&format!("{:?}", b.family)))
+    });
+    matches
+}
+
+/// Analyze an inventory. Results are ranked heuristics and must be corroborated
+/// with engine-specific metadata before claiming exact compatibility.
+pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
+    let engines = detect(&inventory.entries);
+    let limitations = if engines.is_empty() {
+        vec![
+            "No known engine marker was found; the game may use a proprietary or unsupported engine."
+                .to_string(),
+            "No game files were executed and no binary content was reverse engineered.".to_string(),
+        ]
+    } else {
+        vec![
+            "Engine identification is heuristic and does not establish game compatibility."
+                .to_string(),
+            "Engine version is not inferred unless validated version metadata is added."
+                .to_string(),
+        ]
+    };
+    AnalysisReport {
+        files_analyzed: inventory.entries.len(),
+        engines,
+        limitations,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reconstruction_scanner::{FileKind, InventoryEntry};
+
+    fn entry(path: &str, kind: FileKind) -> InventoryEntry {
+        InventoryEntry {
+            relative_path: path.to_string(),
+            size_bytes: 1,
+            sha256: "0".repeat(64),
+            kind,
+        }
+    }
+
+    fn inventory(entries: Vec<InventoryEntry>) -> InventoryReport {
+        InventoryReport {
+            root: ".".into(),
+            files_scanned: entries.len(),
+            total_bytes: entries.len() as u64,
+            entries,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recognizes_unity_from_runtime_markers() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("Game/UnityPlayer.dll", FileKind::Executable),
+            entry("Game/Game_Data/globalgamemanagers", FileKind::Unknown),
+        ]));
+        assert_eq!(report.engines[0].family, EngineFamily::Unity);
+        assert!(report.engines[0].confidence >= 80);
+    }
+
+    #[test]
+    fn does_not_claim_godot_from_pck_alone_with_high_confidence() {
+        let report = analyze_inventory(&inventory(vec![entry("game.pck", FileKind::Archive)]));
+        assert_eq!(report.engines[0].family, EngineFamily::Godot);
+        assert!(report.engines[0].confidence < 50);
+    }
+
+    #[test]
+    fn unknown_engine_is_explicit() {
+        let report = analyze_inventory(&inventory(vec![entry("readme.txt", FileKind::Unknown)]));
+        assert!(report.engines.is_empty());
+        assert!(!report.limitations.is_empty());
+    }
+}
