@@ -2,7 +2,7 @@
 //!
 //! This crate intentionally contains no filesystem, network, database, or UI code.
 
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use std::{fmt, str::FromStr};
 use thiserror::Error;
 
@@ -20,7 +20,7 @@ pub enum DomainError {
 
 macro_rules! identifier {
     ($name:ident, $label:literal) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
 
@@ -35,6 +35,16 @@ macro_rules! identifier {
 
             pub fn as_str(&self) -> &str {
                 &self.0
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let value = String::deserialize(deserializer)?;
+                Self::new(value).map_err(D::Error::custom)
             }
         }
 
@@ -61,7 +71,7 @@ identifier!(InstanceId, "instance id");
 identifier!(BuildJobId, "build job id");
 
 /// A normalized path relative to the root of a game installation.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct RelativePath(String);
 
@@ -95,6 +105,16 @@ impl RelativePath {
     }
 }
 
+impl<'de> Deserialize<'de> for RelativePath {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(D::Error::custom)
+    }
+}
+
 impl fmt::Display for RelativePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -102,7 +122,7 @@ impl fmt::Display for RelativePath {
 }
 
 /// A content fingerprint. The digest is SHA-256 in lowercase hexadecimal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileFingerprint {
     pub sha256: String,
     pub size_bytes: u64,
@@ -118,6 +138,22 @@ impl FileFingerprint {
             sha256: sha256.to_ascii_lowercase(),
             size_bytes,
         })
+    }
+}
+
+impl<'de> Deserialize<'de> for FileFingerprint {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawFingerprint {
+            sha256: String,
+            size_bytes: u64,
+        }
+
+        let raw = RawFingerprint::deserialize(deserializer)?;
+        Self::new(raw.sha256, raw.size_bytes).map_err(D::Error::custom)
     }
 }
 
@@ -221,6 +257,7 @@ impl BuildState {
                 | (Validating, Staging)
                 | (Staging, Activating)
                 | (Activating, Completed)
+                | (Activating, Failed)
                 | (Failed, Recovering)
                 | (Recovering, Queued)
                 | (Recovering, Failed)
@@ -270,11 +307,17 @@ mod tests {
 
     #[test]
     fn relative_path_rejects_traversal_and_absolute_paths() {
-        for path in ["../secret", "assets/../../secret", "/etc/passwd", r"C:\\Windows\\x", "assets/./x"] {
+        for path in [
+            "../secret",
+            "assets/../../secret",
+            "/etc/passwd",
+            r"C:\Windows\x",
+            "assets/./x",
+        ] {
             assert!(RelativePath::new(path).is_err(), "accepted {path}");
         }
         assert_eq!(
-            RelativePath::new(r"Data\\Meshes\\tree.nif").unwrap().as_str(),
+            RelativePath::new(r"Data\Meshes\tree.nif").unwrap().as_str(),
             "Data/Meshes/tree.nif"
         );
     }
@@ -292,6 +335,7 @@ mod tests {
         assert!(!BuildState::Queued.can_transition_to(BuildState::Reconstructing));
         assert!(BuildState::Queued.can_transition_to(BuildState::Discovering));
         assert!(BuildState::Validating.can_transition_to(BuildState::Staging));
+        assert!(BuildState::Activating.can_transition_to(BuildState::Failed));
         assert!(!BuildState::Completed.can_transition_to(BuildState::Failed));
     }
 
