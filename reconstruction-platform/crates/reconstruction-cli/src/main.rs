@@ -1930,6 +1930,76 @@ fn reconcile_unity_scene_transform_hierarchy(
     })
 }
 
+
+/// Export the exact bone Transform references from a SkinnedMeshRenderer.
+/// A bone is associated with a scene GameObject only when its Transform PPtr
+/// matches exactly one indexed GameObject; unresolved and ambiguous targets stay explicit.
+fn build_unity_skinned_mesh_bindings(
+    component: &reconstruction_analysis::UnityComponentNode,
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+) -> serde_json::Value {
+    let normalized = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
+    let reference = |edge: &reconstruction_analysis::UnityAssetObjectDependency| {
+        let target_file = edge.target_file_path.as_deref();
+        let owners = target_file.map(|file| {
+            game_objects.iter().filter(|game_object| {
+                game_object.transform.as_ref().is_some_and(|transform| {
+                    normalized(&transform.file_path) == normalized(file)
+                        && transform.path_id == edge.target_path_id
+                })
+            }).collect::<Vec<_>>()
+        }).unwrap_or_default();
+        let owner = if owners.len() == 1 {
+            let value = owners[0];
+            serde_json::json!({
+                "file_path": value.file_path,
+                "path_id": value.path_id,
+                "name": value.name
+            })
+        } else {
+            serde_json::Value::Null
+        };
+        serde_json::json!({
+            "transform": {
+                "file_path": target_file,
+                "path_id": edge.target_path_id
+            },
+            "resolved": edge.target_resolved,
+            "game_object": owner,
+            "game_object_resolution": match owners.len() {
+                1 => "unique",
+                0 => "not_found",
+                _ => "ambiguous",
+            }
+        })
+    };
+    let root_bone = component.references.iter()
+        .find(|edge| edge.property_path == "m_RootBone")
+        .map(reference);
+    let mut bones = component.references.iter()
+        .filter(|edge| edge.property_path.starts_with("m_Bones"))
+        .map(|edge| {
+            let index = edge.property_path.split("data[").nth(1)
+                .and_then(|value| value.split(']').next())
+                .and_then(|value| value.parse::<usize>().ok());
+            let mut value = reference(edge);
+            value["index"] = serde_json::json!(index);
+            value
+        })
+        .collect::<Vec<_>>();
+    bones.sort_by_key(|bone| bone["index"].as_u64().unwrap_or(u64::MAX));
+    let mesh = component.references.iter()
+        .find(|edge| edge.property_path == "m_Mesh")
+        .map(reference);
+    serde_json::json!({
+        "renderer_file": component.file_path,
+        "renderer_path_id": component.path_id,
+        "mesh": mesh,
+        "root_bone": root_bone,
+        "bones": bones
+    })
+}
+
 fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
     let mut scene_files = BTreeSet::new();
@@ -2042,6 +2112,14 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                             })
                         })
                 }).collect::<Vec<_>>();
+                let skinning = graph.components.iter()
+                    .filter(|component| component.kind == "SkinnedMeshRenderer"
+                        && component.owner.path_id == game_object.path_id
+                        && component.owner.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                            &game_object.file_path.replace('\\', "/")
+                        ))
+                    .map(|component| build_unity_skinned_mesh_bindings(component, &graph.game_objects))
+                    .collect::<Vec<_>>();
                 serde_json::json!({
                     "file_path": game_object.file_path,
                     "path_id": game_object.path_id,
@@ -2059,7 +2137,8 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     },
                     "components": components,
                     "mesh_links": mesh_links,
-                    "material_slots": material_slots
+                    "material_slots": material_slots,
+                    "skinning": skinning
                 })
             }).collect::<Vec<_>>();
 
@@ -2603,6 +2682,65 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+
+    #[test]
+    fn exports_skinned_mesh_bone_references_without_guessing_owners() {
+        use reconstruction_analysis::{
+            UnityAssetObjectDependency as Edge,
+            UnityAssetObjectReference as Reference,
+            UnityComponentNode as Component,
+            UnityGameObjectHierarchyNode as GameObject,
+        };
+        let edge = |property_path: &str, path_id: i64, resolved: bool| Edge {
+            source_file: "level0".into(),
+            source_path_id: 50,
+            property_path: property_path.into(),
+            target_file_id: 0,
+            target_file_path: Some("level0".into()),
+            target_path_id: path_id,
+            target_resolved: resolved,
+        };
+        let component = Component {
+            file_path: "level0".into(),
+            path_id: 50,
+            owner: Reference { file_path: "level0".into(), path_id: 1 },
+            class_id: Some(137),
+            type_name: Some("SkinnedMeshRenderer".into()),
+            kind: "SkinnedMeshRenderer".into(),
+            enabled: Some(true),
+            properties: Vec::new(),
+            references: vec![
+                edge("m_RootBone", 20, true),
+                edge("m_Bones.Array.data[0]", 20, true),
+                edge("m_Bones.Array.data[1]", 99, false),
+                edge("m_Mesh", 90, true),
+            ],
+        };
+        let game_object = |path_id: i64, transform_id: i64, name: &str| GameObject {
+            file_path: "level0".into(),
+            path_id,
+            transform: Some(Reference { file_path: "level0".into(), path_id: transform_id }),
+            components: Vec::new(),
+            parent: None,
+            children: Vec::new(),
+            name: Some(name.into()),
+            layer: None,
+            tag: None,
+            active: Some(true),
+            scene_file: Some("level0".into()),
+            local_position: None,
+            local_rotation: None,
+            local_scale: None,
+        };
+        let game_objects = vec![game_object(2, 20, "RootBone")];
+        let output = build_unity_skinned_mesh_bindings(&component, &game_objects);
+        assert_eq!(output["root_bone"]["game_object"]["path_id"], 2);
+        assert_eq!(output["bones"][0]["index"], 0);
+        assert_eq!(output["bones"][0]["game_object_resolution"], "unique");
+        assert_eq!(output["bones"][1]["resolved"], false);
+        assert_eq!(output["bones"][1]["game_object_resolution"], "not_found");
+        assert_eq!(output["mesh"]["transform"]["path_id"], 90);
+    }
 
     #[test]
     fn reconciles_prefab_transform_parent_child_links_and_detects_cycles() {
