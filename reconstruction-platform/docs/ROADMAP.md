@@ -28,7 +28,7 @@
 - [x] Décodage des propriétés scalaires des composants et des Transform/RectTransform (position, rotation, échelle locales) avec limites mémoire.
 - [x] Association des GameObjects aux fichiers de scène `levelN` qui les contiennent.
 - [x] Lecture des objets `SceneRoots` (ClassID 1660057539) et résolution des Transform/GameObjects racines quand leurs références sont présentes.
-- [x] Index initial des `PrefabInstance` (ClassID 1001) : prefab source, parent Transform, cibles des modifications et références non résolues.
+- [x] Index des `PrefabInstance` (ClassID 1001) : prefab source, parent Transform, overrides de propriétés (cible, chemin de propriété, valeur et référence objet), objets/composants ajoutés ou supprimés et références non résolues.
 - [ ] Décodage des liens de scène répartis entre fichiers et identification fiable des scènes multi-fichiers.
 - [ ] Interprétation complète des overrides de Prefab (valeurs, ajouts/suppressions de composants et GameObjects) et reconstruction des variantes.
 - [x] Index typé des composants attachés aux GameObjects (Transform, MeshRenderer, Camera, Light, AudioSource, Rigidbody, colliders, Animator, etc.), avec propriétés décodées et références d'assets résolues ou signalées.
