@@ -16,6 +16,7 @@ use std::{
 use thiserror::Error;
 
 const MAX_OBJECT_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+const MAX_TOTAL_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 const MAX_STRING_OR_BLOB_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ARRAY_ELEMENTS: usize = 1_000_000;
 const MAX_TREE_DEPTH: usize = 256;
@@ -142,7 +143,7 @@ fn append_path(parent: &str, field: Option<&str>) -> String {
 fn primitive_size(type_name: &str) -> Option<usize> {
     match type_name {
         "bool" | "char" | "SInt8" | "UInt8" => Some(1),
-        "short" | "SInt16" | "UInt16" => Some(2),
+        "short" | "SInt16" | "UInt16" | "unsigned short" => Some(2),
         "int" | "SInt32" | "UInt32" | "unsigned int" | "float" => Some(4),
         "long long" | "SInt64" | "UInt64" | "unsigned long long" | "double" | "FileSize" => Some(8),
         "Hash128" => Some(16),
@@ -297,6 +298,7 @@ pub fn scan_unity_object_references(
     let endianness = crate::inspect_unity_serialized_file(path)?.endianness;
     let mut objects = Vec::with_capacity(metadata.objects.len());
     let mut warnings = Vec::new();
+    let mut total_payload_bytes = 0_usize;
 
     for object in &metadata.objects {
         let Some(serialized_type) = usize::try_from(object.type_index)
@@ -335,6 +337,30 @@ pub fn scan_unity_object_references(
             });
             continue;
         }
+        let Some(next_total) = total_payload_bytes.checked_add(payload_size) else {
+            let warning = "aggregate object payload byte count overflowed".to_string();
+            warnings.push(warning.clone());
+            objects.push(UnityObjectReferenceScan {
+                source_path_id: object.path_id,
+                references: Vec::new(),
+                warning: Some(warning),
+            });
+            continue;
+        };
+        if next_total > MAX_TOTAL_PAYLOAD_BYTES {
+            let warning = format!(
+                "aggregate TypeTree decoding budget reached {} MiB; remaining object payloads were skipped",
+                MAX_TOTAL_PAYLOAD_BYTES / (1024 * 1024)
+            );
+            warnings.push(warning.clone());
+            objects.push(UnityObjectReferenceScan {
+                source_path_id: object.path_id,
+                references: Vec::new(),
+                warning: Some(warning),
+            });
+            continue;
+        }
+        total_payload_bytes = next_total;
 
         let mut payload = vec![0_u8; payload_size];
         file.seek(SeekFrom::Start(object.data_offset)).map_err(|source| {
