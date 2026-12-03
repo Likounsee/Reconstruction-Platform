@@ -1225,6 +1225,17 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
     let component_index = graph.components.iter()
         .map(|component| ((component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id), component))
         .collect::<BTreeMap<_, _>>();
+    // PrefabInstance records can live in sharedassets files. Attribute them to a
+    // scene through m_TransformParent when the owning Transform is unambiguous.
+    let mut transform_scenes = BTreeMap::<(String, i64), BTreeSet<String>>::new();
+    for game_object in &graph.game_objects {
+        if let (Some(scene), Some(transform)) = (&game_object.scene_file, &game_object.transform) {
+            transform_scenes.entry((
+                transform.file_path.replace('\\', "/").to_ascii_lowercase(),
+                transform.path_id,
+            )).or_default().insert(scene.clone());
+        }
+    }
     let scenes = scene_files.iter().map(|scene_file| {
         let game_objects = graph.game_objects.iter()
             .filter(|game_object| game_object.scene_file.as_deref() == Some(scene_file.as_str()))
@@ -1287,7 +1298,19 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             .map(|roots| serde_json::to_value(roots).unwrap_or(serde_json::Value::Null))
             .collect::<Vec<_>>();
         let prefabs = graph.prefab_instances.iter()
-            .filter(|prefab| prefab.file_path == *scene_file)
+            .filter(|prefab| {
+                if prefab.file_path == *scene_file {
+                    return true;
+                }
+                let Some(parent) = &prefab.transform_parent else { return false };
+                let key = (
+                    parent.file_path.replace('\\', "/").to_ascii_lowercase(),
+                    parent.path_id,
+                );
+                transform_scenes.get(&key).is_some_and(|owners| {
+                    owners.len() == 1 && owners.contains(scene_file)
+                })
+            })
             .map(|prefab| serde_json::to_value(prefab).unwrap_or(serde_json::Value::Null))
             .collect::<Vec<_>>();
         serde_json::json!({
@@ -1755,6 +1778,72 @@ mod tests {
         assert_eq!(exported["scenes"][0]["roots"].as_array().unwrap().len(), 1);
         assert_eq!(exported["scenes"][0]["game_objects"][0]["name"], "Root");
         assert_eq!(exported["game_object_count"], 1);
+    }
+
+    #[test]
+    fn attributes_shared_asset_prefab_to_scene_by_transform_parent() {
+        let transform = reconstruction_analysis::UnityAssetObjectReference {
+            file_path: "sharedassets0.assets".into(),
+            path_id: 501,
+        };
+        let graph = reconstruction_analysis::UnityAssetGraph {
+            files: Vec::new(), objects: Vec::new(), dependencies: Vec::new(),
+            object_dependencies: Vec::new(),
+            game_objects: vec![reconstruction_analysis::UnityGameObjectHierarchyNode {
+                file_path: "sharedassets0.assets".into(), path_id: 500,
+                transform: Some(transform.clone()), components: Vec::new(),
+                parent: None, children: Vec::new(), name: Some("PrefabOwner".into()),
+                layer: None, tag: None, active: Some(true), scene_file: Some("level2".into()),
+                local_position: None, local_rotation: None, local_scale: None,
+            }],
+            components: Vec::new(), scene_roots: Vec::new(),
+            prefab_instances: vec![reconstruction_analysis::UnityPrefabInstanceNode {
+                file_path: "sharedassets0.assets".into(), path_id: 900,
+                source_prefab: None, transform_parent: Some(transform),
+                modifications: Vec::new(), added_components: Vec::new(),
+                added_game_objects: Vec::new(), removed_components: Vec::new(),
+                removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+            }],
+            resources: Vec::new(), hierarchy_warnings: Vec::new(), warnings: Vec::new(),
+        };
+        let exported = build_unity_scene_export(&graph);
+        assert_eq!(exported["scenes"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["scenes"][0]["file_path"], "level2");
+        assert_eq!(exported["scenes"][0]["prefab_instances"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["scenes"][0]["prefab_instances"][0]["path_id"], 900);
+        assert_eq!(exported["game_object_count"], 1);
+    }
+
+    #[test]
+    fn does_not_guess_scene_for_shared_prefab_with_ambiguous_parent() {
+        let transform = reconstruction_analysis::UnityAssetObjectReference {
+            file_path: "sharedassets0.assets".into(), path_id: 501,
+        };
+        let make_object = |path_id, scene: &str| reconstruction_analysis::UnityGameObjectHierarchyNode {
+            file_path: "sharedassets0.assets".into(), path_id,
+            transform: Some(transform.clone()), components: Vec::new(),
+            parent: None, children: Vec::new(), name: None, layer: None,
+            tag: None, active: None, scene_file: Some(scene.into()),
+            local_position: None, local_rotation: None, local_scale: None,
+        };
+        let graph = reconstruction_analysis::UnityAssetGraph {
+            files: Vec::new(), objects: Vec::new(), dependencies: Vec::new(),
+            object_dependencies: Vec::new(),
+            game_objects: vec![make_object(500, "level1"), make_object(502, "level2")],
+            components: Vec::new(), scene_roots: Vec::new(),
+            prefab_instances: vec![reconstruction_analysis::UnityPrefabInstanceNode {
+                file_path: "sharedassets0.assets".into(), path_id: 900,
+                source_prefab: None, transform_parent: Some(transform),
+                modifications: Vec::new(), added_components: Vec::new(),
+                added_game_objects: Vec::new(), removed_components: Vec::new(),
+                removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+            }],
+            resources: Vec::new(), hierarchy_warnings: Vec::new(), warnings: Vec::new(),
+        };
+        let exported = build_unity_scene_export(&graph);
+        assert_eq!(exported["scenes"].as_array().unwrap().len(), 2);
+        assert!(exported["scenes"].as_array().unwrap().iter()
+            .all(|scene| scene["prefab_instances"].as_array().unwrap().is_empty()));
     }
 
     #[test]
