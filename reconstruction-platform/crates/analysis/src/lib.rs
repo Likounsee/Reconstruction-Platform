@@ -289,6 +289,19 @@ pub struct UnityComponentNode {
     pub references: Vec<UnityAssetObjectDependency>,
 }
 
+/// A serialized PrefabInstance and the references needed to reconnect it to its source.
+/// Modification targets are preserved as references; their property overrides are not
+/// interpreted as executable behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityPrefabInstanceNode {
+    pub file_path: String,
+    pub path_id: i64,
+    pub source_prefab: Option<UnityAssetObjectReference>,
+    pub transform_parent: Option<UnityAssetObjectReference>,
+    pub modification_targets: Vec<UnityAssetObjectReference>,
+    pub unresolved_references: Vec<UnityAssetObjectDependency>,
+}
+
 /// Explicit scene roots read from Unity's SceneRoots serialized object (ClassID 1660057539).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitySceneRootNode {
@@ -310,6 +323,7 @@ pub struct UnityAssetGraph {
     pub game_objects: Vec<UnityGameObjectHierarchyNode>,
     pub components: Vec<UnityComponentNode>,
     pub scene_roots: Vec<UnitySceneRootNode>,
+    pub prefab_instances: Vec<UnityPrefabInstanceNode>,
     pub hierarchy_warnings: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -817,6 +831,65 @@ fn build_unity_scene_roots(
     scenes
 }
 
+fn build_unity_prefab_instances(
+    objects: &[UnityAssetObjectNode],
+    dependencies: &[UnityAssetObjectDependency],
+) -> Vec<UnityPrefabInstanceNode> {
+    const PREFAB_INSTANCE_CLASS_ID: i32 = 1001;
+    let mut by_source = BTreeMap::<(String, i64), Vec<&UnityAssetObjectDependency>>::new();
+    for edge in dependencies {
+        by_source.entry((normalize_asset_path(&edge.source_file), edge.source_path_id))
+            .or_default().push(edge);
+    }
+
+    let mut result = Vec::new();
+    for object in objects.iter().filter(|object| object.class_id == Some(PREFAB_INSTANCE_CLASS_ID)) {
+        let key = (normalize_asset_path(&object.file_path), object.path_id);
+        let edges = by_source.get(&key).cloned().unwrap_or_default();
+        let mut source_prefab = None;
+        let mut transform_parent = None;
+        let mut modification_targets = Vec::new();
+        let mut unresolved_references = Vec::new();
+        for edge in edges {
+            let target = edge.target_file_path.as_ref().map(|file_path| UnityAssetObjectReference {
+                file_path: file_path.clone(),
+                path_id: edge.target_path_id,
+            });
+            match edge.property_path.as_str() {
+                "m_SourcePrefab" => {
+                    if edge.target_resolved { source_prefab = target; }
+                    else { unresolved_references.push((*edge).clone()); }
+                }
+                "m_TransformParent" => {
+                    if edge.target_resolved { transform_parent = target; }
+                    else { unresolved_references.push((*edge).clone()); }
+                }
+                path if path.starts_with("m_Modification.m_Modifications[") && path.ends_with("].target") => {
+                    if edge.target_resolved {
+                        if let Some(target) = target { modification_targets.push(target); }
+                    } else { unresolved_references.push((*edge).clone()); }
+                }
+                _ => {}
+            }
+        }
+        modification_targets.sort();
+        modification_targets.dedup();
+        unresolved_references.sort_by(|a, b| a.property_path.cmp(&b.property_path)
+            .then_with(|| a.target_path_id.cmp(&b.target_path_id)));
+        result.push(UnityPrefabInstanceNode {
+            file_path: object.file_path.clone(),
+            path_id: object.path_id,
+            source_prefab,
+            transform_parent,
+            modification_targets,
+            unresolved_references,
+        });
+    }
+    result.sort_by(|a, b| normalize_asset_path(&a.file_path).cmp(&normalize_asset_path(&b.file_path))
+        .then_with(|| a.path_id.cmp(&b.path_id)));
+    result
+}
+
 pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     let mut files = Vec::new();
     let mut objects = Vec::new();
@@ -1006,6 +1079,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         build_unity_game_object_hierarchy(&objects, &object_dependencies);
     let components = build_unity_component_nodes(&objects, &object_dependencies);
     let scene_roots = build_unity_scene_roots(&objects, &object_dependencies);
+    let prefab_instances = build_unity_prefab_instances(&objects, &object_dependencies);
 
     warnings.sort();
 
@@ -1017,6 +1091,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         game_objects,
         components,
         scene_roots,
+        prefab_instances,
         hierarchy_warnings,
         warnings,
     }
@@ -1462,6 +1537,34 @@ mod tests {
         assert_eq!(components[0].properties.len(), 2);
         assert_eq!(components[0].references.len(), 1);
         assert!(!components[0].references[0].target_resolved);
+    }
+
+    #[test]
+    fn indexes_prefab_instances_source_parent_and_modification_targets() {
+        let object = UnityAssetObjectNode {
+            file_path: "Data/level0".into(), path_id: 50, class_id: Some(1001),
+            type_index: 0, type_name: Some("PrefabInstance".into()), script_type_index: None,
+            script_id: None, type_tree_format_version: None, payload_offset: 0,
+            payload_size: 0, properties: Vec::new(),
+        };
+        let edge = |property_path: &str, target_path_id: i64| UnityAssetObjectDependency {
+            source_file: "Data/level0".into(), source_path_id: 50,
+            property_path: property_path.into(), target_file_id: 1,
+            target_file_path: Some("Data/sharedassets0.assets".into()), target_path_id,
+            target_resolved: true,
+        };
+        let dependencies = vec![
+            edge("m_SourcePrefab", 900),
+            edge("m_TransformParent", 901),
+            edge("m_Modification.m_Modifications[0].target", 902),
+            edge("m_Modification.m_Modifications[1].target", 903),
+        ];
+        let prefabs = build_unity_prefab_instances(&[object], &dependencies);
+        assert_eq!(prefabs.len(), 1);
+        assert_eq!(prefabs[0].source_prefab.as_ref().unwrap().path_id, 900);
+        assert_eq!(prefabs[0].transform_parent.as_ref().unwrap().path_id, 901);
+        assert_eq!(prefabs[0].modification_targets.iter().map(|target| target.path_id).collect::<Vec<_>>(), vec![902, 903]);
+        assert!(prefabs[0].unresolved_references.is_empty());
     }
 
     #[test]
