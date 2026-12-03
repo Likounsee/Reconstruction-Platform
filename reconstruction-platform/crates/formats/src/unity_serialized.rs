@@ -1193,7 +1193,7 @@ mod object_table_tests {
         little_i32(0, &mut blob);
         little_i32(0, &mut blob);
         blob.extend_from_slice(&0_u64.to_le_bytes());
-        blob.extend_from_slice(b"int\0m_X\0\0\0");
+        blob.extend_from_slice(b"int\0m_X\0");
 
         let (version, nodes, strings) =
             parse_type_tree_blob(&blob, MetadataEndianness::Little, false).unwrap();
@@ -1201,7 +1201,7 @@ mod object_table_tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].type_name.as_deref(), Some("int"));
         assert_eq!(nodes[0].field_name.as_deref(), Some("m_X"));
-        assert_eq!(strings.len(), 12);
+        assert_eq!(strings.len(), 8);
     }
 
     #[test]
