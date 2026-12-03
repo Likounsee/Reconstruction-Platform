@@ -887,6 +887,64 @@ mod tests {
     }
 
     #[test]
+    fn aarch64_recursive_decoder_follows_direct_calls_and_returns() {
+        // bl +0x10; ret; two unreachable NOPs; movz x0, #1; ret
+        let code = [
+            0x04, 0x00, 0x00, 0x94,
+            0xC0, 0x03, 0x5F, 0xD6,
+            0x1F, 0x20, 0x03, 0xD5,
+            0x1F, 0x20, 0x03, 0xD5,
+            0x20, 0x00, 0x80, 0xD2,
+            0xC0, 0x03, 0x5F, 0xD6,
+        ];
+
+        let (caller, truncated, callees) = decode_aarch64_recursive(&code, 0x1000, 100);
+        assert!(!truncated);
+        assert_eq!(
+            caller.iter().map(|instruction| instruction.address).collect::<Vec<_>>(),
+            vec![0x1000, 0x1004]
+        );
+        assert_eq!(caller[0].mnemonic, "bl");
+        assert_eq!(caller[0].branch_target, Some(0x1010));
+        assert_eq!(callees, vec![0x1010]);
+
+        let (callee, callee_truncated, nested) =
+            decode_aarch64_recursive(&code[0x10..], 0x1010, 100);
+        assert!(!callee_truncated);
+        assert!(nested.is_empty());
+        assert_eq!(callee.len(), 2);
+        assert_eq!(callee[0].mnemonic, "movz");
+        assert_eq!(callee[1].flow, "Return");
+    }
+
+    #[test]
+    fn aarch64_recursive_decoder_follows_conditional_branch_paths() {
+        // b.eq +8; ret; ret
+        let code = [
+            0x40, 0x00, 0x00, 0x54,
+            0xC0, 0x03, 0x5F, 0xD6,
+            0xC0, 0x03, 0x5F, 0xD6,
+        ];
+        let (instructions, truncated, _) =
+            decode_aarch64_recursive(&code, 0x2000, 100);
+        assert!(!truncated);
+        assert_eq!(
+            instructions.iter().map(|instruction| instruction.address).collect::<Vec<_>>(),
+            vec![0x2000, 0x2004, 0x2008]
+        );
+        assert_eq!(instructions[0].flow, "ConditionalBranch");
+        assert_eq!(instructions[0].branch_target, Some(0x2008));
+        let blocks = build_control_flow(&instructions);
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks[0].successors.iter().any(|edge| {
+            edge.kind == "conditional" && edge.target_block == Some(0x2008)
+        }));
+        assert!(blocks[0].successors.iter().any(|edge| {
+            edge.kind == "fallthrough" && edge.target_block == Some(0x2004)
+        }));
+    }
+
+    #[test]
     fn decodes_32_bit_x86_and_respects_instruction_budget() {
         let code = [0x90, 0x90, 0xC3];
         let (instructions, truncated) = decode_x86(32, &code, 0x1000, 2);
