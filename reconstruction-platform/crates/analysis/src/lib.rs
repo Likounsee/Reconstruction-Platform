@@ -1140,7 +1140,7 @@ mod tests {
             },
             UnityAssetObjectNode {
                 file_path: "Data/level0".into(), path_id: 5, class_id: Some(23),
-                type_index: 0, type_name: None, script_type_index: None, script_id: None,
+                type_index: 0, type_name: Some("MeshRenderer".into()), script_type_index: None, script_id: None,
                 type_tree_format_version: None, payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
         ];
