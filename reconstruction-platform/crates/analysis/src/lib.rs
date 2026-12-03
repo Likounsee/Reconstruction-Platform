@@ -1096,7 +1096,8 @@ mod tests {
         let objects = vec![
             UnityAssetObjectNode {
                 file_path: "Data/level0".into(), path_id: 1, class_id: Some(1),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, type_name: Some("GameObject".into()), script_type_index: None, script_id: None,
+                type_tree_format_version: None, payload_offset: 0, payload_size: 0,
                 properties: vec![
                     UnityObjectProperty { property_path: "m_Name".into(), value: UnityScalarValue::String("Root".into()) },
                     UnityObjectProperty { property_path: "m_Layer".into(), value: UnityScalarValue::Signed(3) },
@@ -1106,7 +1107,8 @@ mod tests {
             },
             UnityAssetObjectNode {
                 file_path: "Data/level0".into(), path_id: 2, class_id: Some(4),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, type_name: Some("Transform".into()), script_type_index: None, script_id: None,
+                type_tree_format_version: None, payload_offset: 0, payload_size: 0,
                 properties: vec![
                     UnityObjectProperty { property_path: "m_LocalPosition.x".into(), value: UnityScalarValue::Float(1.0) },
                     UnityObjectProperty { property_path: "m_LocalPosition.y".into(), value: UnityScalarValue::Float(2.0) },
@@ -1118,7 +1120,8 @@ mod tests {
             },
             UnityAssetObjectNode {
                 file_path: "Data/level0".into(), path_id: 3, class_id: Some(1),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, type_name: Some("GameObject".into()), script_type_index: None, script_id: None,
+                type_tree_format_version: None, payload_offset: 0, payload_size: 0,
                 properties: vec![
                     UnityObjectProperty { property_path: "m_Name".into(), value: UnityScalarValue::String("Child".into()) },
                     UnityObjectProperty { property_path: "m_IsActive".into(), value: UnityScalarValue::Bool(false) },
@@ -1126,7 +1129,8 @@ mod tests {
             },
             UnityAssetObjectNode {
                 file_path: "Data/level0".into(), path_id: 4, class_id: Some(224),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, type_name: Some("RectTransform".into()), script_type_index: None, script_id: None,
+                type_tree_format_version: None, payload_offset: 0, payload_size: 0,
                 properties: vec![
                     UnityObjectProperty { property_path: "m_LocalRotation.x".into(), value: UnityScalarValue::Float(0.0) },
                     UnityObjectProperty { property_path: "m_LocalRotation.y".into(), value: UnityScalarValue::Float(0.0) },
@@ -1167,6 +1171,9 @@ mod tests {
         assert_eq!(hierarchy[0].transform.as_ref().unwrap().path_id, 2);
         assert_eq!(hierarchy[0].components.len(), 2);
         assert_eq!(hierarchy[0].name.as_deref(), Some("Root"));
+        assert_eq!(objects[0].type_name.as_deref(), Some("GameObject"));
+        assert_eq!(objects[1].type_name.as_deref(), Some("Transform"));
+        assert_eq!(objects[4].type_name.as_deref(), Some("MeshRenderer"));
         assert_eq!(hierarchy[0].layer, Some(3));
         assert_eq!(hierarchy[0].tag.as_deref(), Some("Player"));
         assert_eq!(hierarchy[0].active, Some(true));
