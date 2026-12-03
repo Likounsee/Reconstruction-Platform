@@ -655,7 +655,7 @@ mod tests {
         assert!(blocks[0].successors.iter().any(|edge| {
             edge.kind == "fallthrough" && edge.target_block == Some(0x1001)
         }));
-        assert!(blocks[2].successors.iter().any(|edge| {
+        assert!(blocks[1].successors.iter().any(|edge| {
             edge.kind == "unconditional" && edge.target_block == Some(0x1004)
         }));
         assert!(blocks[3].successors.is_empty());
