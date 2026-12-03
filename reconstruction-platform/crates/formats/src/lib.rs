@@ -35,7 +35,26 @@ pub struct UnityFsHeader {
     pub block_info_offset: u64,
     pub aligned_header_end: u64,
     pub block_info_at_end: bool,
+    pub data_hash: Option<String>,
+    pub blocks: Vec<UnityFsBlock>,
+    pub nodes: Vec<UnityFsNode>,
+    pub metadata_decoded: bool,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnityFsBlock {
+    pub uncompressed_size: u32,
+    pub compressed_size: u32,
+    pub flags: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnityFsNode {
+    pub offset: u64,
+    pub size: u64,
+    pub flags: u32,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,6 +139,119 @@ fn read_cstring(file: &mut File, path: &Path, format: &'static str) -> Result<St
         format,
         reason: format!("NUL-terminated string exceeds {MAX_STRING_BYTES} bytes"),
     })
+}
+
+struct TableReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> TableReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self { Self { bytes, position: 0 } }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], FormatError> {
+        let end = self.position.checked_add(length).ok_or_else(|| FormatError::InvalidHeader {
+            format: "UnityFS", reason: "metadata cursor overflow".into(),
+        })?;
+        let slice = self.bytes.get(self.position..end).ok_or_else(|| FormatError::InvalidHeader {
+            format: "UnityFS", reason: "truncated block metadata".into(),
+        })?;
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn u16_be(&mut self) -> Result<u16, FormatError> {
+        Ok(u16::from_be_bytes(self.take(2)?.try_into().expect("fixed slice length")))
+    }
+
+    fn u32_be(&mut self) -> Result<u32, FormatError> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().expect("fixed slice length")))
+    }
+
+    fn u64_be(&mut self) -> Result<u64, FormatError> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().expect("fixed slice length")))
+    }
+
+    fn cstring(&mut self, max_length: usize) -> Result<String, FormatError> {
+        let remaining = &self.bytes[self.position..];
+        let length = remaining.iter().take(max_length + 1).position(|byte| *byte == 0)
+            .ok_or_else(|| FormatError::InvalidHeader {
+                format: "UnityFS", reason: "unterminated or oversized node path".into(),
+            })?;
+        if length == 0 || length > max_length {
+            return Err(FormatError::InvalidHeader {
+                format: "UnityFS", reason: "empty or oversized node path".into(),
+            });
+        }
+        let bytes = self.take(length)?;
+        self.take(1)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| FormatError::InvalidHeader {
+            format: "UnityFS", reason: "node path is not valid UTF-8".into(),
+        })
+    }
+}
+
+fn parse_unityfs_block_info(bytes: &[u8]) -> Result<(String, Vec<UnityFsBlock>, Vec<UnityFsNode>), FormatError> {
+    const MAX_BLOCKS: u32 = 1_000_000;
+    const MAX_NODES: u32 = 1_000_000;
+    const MAX_NODE_PATH_BYTES: usize = 16 * 1024;
+
+    let mut reader = TableReader::new(bytes);
+    let mut hash = String::with_capacity(32);
+    for byte in reader.take(16)? {
+        use std::fmt::Write as _;
+        let _ = write!(hash, "{byte:02x}");
+    }
+
+    let block_count = reader.u32_be()?;
+    if block_count > MAX_BLOCKS {
+        return Err(FormatError::InvalidHeader {
+            format: "UnityFS", reason: format!("block count {block_count} exceeds safety limit {MAX_BLOCKS}"),
+        });
+    }
+    let mut blocks = Vec::new();
+    blocks.try_reserve(block_count as usize).map_err(|_| FormatError::InvalidHeader {
+        format: "UnityFS", reason: "unable to reserve block table storage".into(),
+    })?;
+    let mut total_uncompressed_size = 0_u64;
+    for _ in 0..block_count {
+        let uncompressed_size = reader.u32_be()?;
+        let compressed_size = reader.u32_be()?;
+        let flags = reader.u16_be()?;
+        total_uncompressed_size = total_uncompressed_size.checked_add(u64::from(uncompressed_size))
+            .ok_or_else(|| FormatError::InvalidHeader {
+                format: "UnityFS", reason: "total uncompressed block size overflow".into(),
+            })?;
+        blocks.push(UnityFsBlock { uncompressed_size, compressed_size, flags });
+    }
+
+    let node_count = reader.u32_be()?;
+    if node_count > MAX_NODES {
+        return Err(FormatError::InvalidHeader {
+            format: "UnityFS", reason: format!("node count {node_count} exceeds safety limit {MAX_NODES}"),
+        });
+    }
+    let mut nodes = Vec::new();
+    nodes.try_reserve(node_count as usize).map_err(|_| FormatError::InvalidHeader {
+        format: "UnityFS", reason: "unable to reserve node table storage".into(),
+    })?;
+    for _ in 0..node_count {
+        let offset = reader.u64_be()?;
+        let size = reader.u64_be()?;
+        let flags = reader.u32_be()?;
+        let path = reader.cstring(MAX_NODE_PATH_BYTES)?;
+        let end = offset.checked_add(size).ok_or_else(|| FormatError::InvalidHeader {
+            format: "UnityFS", reason: "node offset/size overflow".into(),
+        })?;
+        if end > total_uncompressed_size {
+            return Err(FormatError::InvalidHeader {
+                format: "UnityFS", reason: format!("node {path:?} extends beyond uncompressed block data"),
+            });
+        }
+        nodes.push(UnityFsNode { offset, size, flags, path });
+    }
+
+    Ok((hash, blocks, nodes))
 }
 
 fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<FormatInspection, FormatError> {
