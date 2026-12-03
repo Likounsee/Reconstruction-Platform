@@ -237,10 +237,14 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
     let mut entries = Vec::new();
 
     let directory_position = if let Some(offset) = directory_offset {
-        if offset >= actual_size {
+        let minimum_directory_offset = file.stream_position().map_err(|e| io_error(path, e))?
+            .checked_add(64).ok_or_else(|| FormatError::InvalidHeader {
+                format: "Godot PCK", reason: "minimum directory offset overflow".into(),
+            })?;
+        if offset < minimum_directory_offset || offset >= actual_size {
             return Err(FormatError::InvalidHeader {
                 format: "Godot PCK",
-                reason: "directory offset points beyond the file".into(),
+                reason: "directory offset overlaps the header or points beyond the file".into(),
             });
         }
         offset
@@ -270,7 +274,7 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
                 reason: format!("directory entry count {file_count} exceeds safety limit {MAX_PCK_ENTRIES}"),
             });
         }
-        entries.try_reserve(file_count.min(100_000) as usize).map_err(|_| FormatError::InvalidHeader {
+        entries.try_reserve(file_count as usize).map_err(|_| FormatError::InvalidHeader {
             format: "Godot PCK", reason: "unable to reserve bounded directory storage".into(),
         })?;
         let mut directory_bytes = 4_u64;
@@ -330,7 +334,7 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
                     format: "Godot PCK",
                     reason: format!("entry {index} file range overflow"),
                 })?;
-                if end > actual_size {
+                if end > directory_position {
                     return Err(FormatError::InvalidHeader {
                         format: "Godot PCK",
                         reason: format!("entry {index} file range extends beyond the pack"),
@@ -511,6 +515,30 @@ mod tests {
         assert_eq!(header.entries[0].absolute_offset, Some(104));
         assert_eq!(header.entries[0].size, 4);
         assert_eq!(header.entries[0].md5, "ab".repeat(16));
+    }
+
+    #[test]
+    fn rejects_godot_entry_ranges_that_overlap_directory() {
+        let mut bytes = vec![0_u8; 256];
+        bytes[0..4].copy_from_slice(b"GDPC");
+        bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&4_u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&104_u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&128_u64.to_le_bytes());
+        bytes[128..132].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[132..136].copy_from_slice(&16_u32.to_le_bytes());
+        bytes[136..149].copy_from_slice(b"res://main.gd");
+        bytes[152..160].copy_from_slice(&24_u64.to_le_bytes());
+        bytes[160..168].copy_from_slice(&8_u64.to_le_bytes());
+        bytes[168..184].copy_from_slice(&[0; 16]);
+        bytes[184..188].copy_from_slice(&0_u32.to_le_bytes());
+
+        let path = temp_file("godot-overlap", &bytes);
+        assert!(matches!(inspect_container(&path), Err(FormatError::InvalidHeader { .. })));
+        fs::remove_file(path).unwrap();
     }
 
     fn reports_encrypted_godot_directory_without_decrypting() {
