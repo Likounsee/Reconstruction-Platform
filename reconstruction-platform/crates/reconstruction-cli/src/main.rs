@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
+use reconstruction_analysis::{analyze_inventory, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_scanner::{discover_installations, scan_installation, ScanOptions};
+use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
@@ -18,6 +19,18 @@ enum Command {
     ValidatePlaybook { path: PathBuf },
     /// Discover locally installed games from supported platform manifests.
     Discover,
+    /// Analyze a game directory, inventory its files and rank likely engine families.
+    Analyze {
+        /// Root directory of the original game installation.
+        #[arg(long)]
+        path: PathBuf,
+        /// Maximum number of files to hash (safety limit).
+        #[arg(long, default_value_t = 1_000_000)]
+        max_files: usize,
+        /// Maximum directory traversal depth (safety limit).
+        #[arg(long, default_value_t = 64)]
+        max_depth: usize,
+    },
     /// Scan a game directory and emit a deterministic SHA-256 inventory as JSON.
     Scan {
         /// Root directory of the original game installation.
@@ -30,6 +43,12 @@ enum Command {
         #[arg(long, default_value_t = 64)]
         max_depth: usize,
     },
+}
+
+#[derive(serde::Serialize)]
+struct InstallationAnalysis {
+    inventory: InventoryReport,
+    analysis: AnalysisReport,
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::Error>> {
@@ -62,6 +81,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Discover => {
             let candidates = discover_installations();
             print_json(&candidates)?;
+        }
+        Command::Analyze { path, max_files, max_depth } => {
+            let inventory = scan_installation(path, &ScanOptions { max_files, max_depth })?;
+            let analysis = analyze_inventory(&inventory);
+            print_json(&InstallationAnalysis { inventory, analysis })?;
         }
         Command::Scan {
             path,
