@@ -120,7 +120,7 @@ fn read_component(bytes: &[u8], format: UnityVertexFormat) -> Result<f32, UnityM
     Ok(value)
 }
 
-fn channel_values(input: &UnityMeshDecodeInput<'_>, channel_index: u8, min_dim: u8, max_dim: u8) -> Result<Option<Vec<Vec<f32>>>, UnityMeshError> {
+fn channel_values(input: &UnityMeshDecodeInput<'_>, channel_index: u8, min_dim: u8, max_dim: u8) -> Result<Option<(u8, Vec<f32>)>, UnityMeshError> {
     let Some(channel) = input.channels.iter().find(|c| c.channel == channel_index && c.dimension > 0) else { return Ok(None) };
     if channel.dimension < min_dim || channel.dimension > max_dim {
         return Err(UnityMeshError::InvalidLayout(format!("channel {channel_index} dimension {} is invalid", channel.dimension)));
@@ -136,8 +136,10 @@ fn channel_values(input: &UnityMeshDecodeInput<'_>, channel_index: u8, min_dim: 
     if end_in_stride > stream.stride as usize {
         return Err(UnityMeshError::InvalidLayout(format!("channel {channel_index} exceeds stream stride")));
     }
+    let capacity = (input.vertex_count as usize).checked_mul(usize::from(channel.dimension))
+        .ok_or_else(|| UnityMeshError::LimitExceeded("attribute component count overflow".into()))?;
     let mut values = Vec::new();
-    values.try_reserve_exact(input.vertex_count as usize)
+    values.try_reserve_exact(capacity)
         .map_err(|_| UnityMeshError::LimitExceeded("vertex attribute allocation failed".into()))?;
     for vertex in 0..input.vertex_count as usize {
         let start = (stream.offset as usize).checked_add(vertex.checked_mul(stream.stride as usize)
@@ -148,13 +150,11 @@ fn channel_values(input: &UnityMeshDecodeInput<'_>, channel_index: u8, min_dim: 
             .ok_or_else(|| UnityMeshError::LimitExceeded("vertex range overflow".into()))?;
         let bytes = input.vertex_data.get(start..end)
             .ok_or_else(|| UnityMeshError::Truncated(format!("channel {channel_index}, vertex {vertex}")))?;
-        let mut components = Vec::with_capacity(usize::from(channel.dimension));
         for component in 0..usize::from(channel.dimension) {
-            components.push(read_component(&bytes[component * component_size..], channel.format)?);
+            values.push(read_component(&bytes[component * component_size..], channel.format)?);
         }
-        values.push(components);
     }
-    Ok(Some(values))
+    Ok(Some((channel.dimension, values)))
 }
 
 fn decode_indices(input: &UnityMeshDecodeInput<'_>) -> Result<Vec<UnityMeshPrimitive>, UnityMeshError> {
@@ -217,13 +217,24 @@ pub fn decode_unity_mesh(input: UnityMeshDecodeInput<'_>) -> Result<UnityDecoded
         return Err(UnityMeshError::LimitExceeded(format!("vertex count must be in 1..={MAX_VERTICES}")));
     }
     if input.submeshes.len() > MAX_SUBMESHES { return Err(UnityMeshError::LimitExceeded("submesh count exceeds limit".into())); }
-    let positions = channel_values(&input, 0, 3, 4)?
-        .ok_or_else(|| UnityMeshError::InvalidLayout("position channel is missing".into()))?
-        .into_iter().map(|v| [v[0], v[1], v[2]]).collect();
-    let normals = channel_values(&input, 1, 3, 3)?.map(|v| v.into_iter().map(|x| [x[0],x[1],x[2]]).collect());
-    let tangents = channel_values(&input, 2, 4, 4)?.map(|v| v.into_iter().map(|x| [x[0],x[1],x[2],x[3]]).collect());
-    let texcoord0 = channel_values(&input, 4, 2, 4)?.map(|v| v.into_iter().map(|x| [x[0],x[1]]).collect());
-    let colors0 = channel_values(&input, 3, 3, 4)?.map(|v| v.into_iter().map(|x| if x.len() == 3 {[x[0],x[1],x[2],1.0]} else {[x[0],x[1],x[2],x[3]]}).collect());
+    let (position_dim, position_values) = channel_values(&input, 0, 3, 4)?
+        .ok_or_else(|| UnityMeshError::InvalidLayout("position channel is missing".into()))?;
+    let positions = position_values.chunks_exact(usize::from(position_dim))
+        .map(|v| [v[0], v[1], v[2]]).collect();
+    let normals = channel_values(&input, 1, 3, 3)?.map(|(_, v)| {
+        v.chunks_exact(3).map(|x| [x[0], x[1], x[2]]).collect()
+    });
+    let tangents = channel_values(&input, 2, 4, 4)?.map(|(_, v)| {
+        v.chunks_exact(4).map(|x| [x[0], x[1], x[2], x[3]]).collect()
+    });
+    let texcoord0 = channel_values(&input, 4, 2, 4)?.map(|(dim, v)| {
+        v.chunks_exact(usize::from(dim)).map(|x| [x[0], x[1]]).collect()
+    });
+    let colors0 = channel_values(&input, 3, 3, 4)?.map(|(dim, v)| {
+        v.chunks_exact(usize::from(dim)).map(|x| {
+            if dim == 3 { [x[0], x[1], x[2], 1.0] } else { [x[0], x[1], x[2], x[3]] }
+        }).collect()
+    });
     let primitives = decode_indices(&input)?;
     if primitives.is_empty() { return Err(UnityMeshError::InvalidLayout("no supported non-empty submeshes".into())); }
     Ok(UnityDecodedMesh { positions, normals, tangents, texcoord0, colors0, primitives })
