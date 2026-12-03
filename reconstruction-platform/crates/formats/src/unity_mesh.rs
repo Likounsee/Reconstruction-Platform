@@ -602,7 +602,7 @@ mod tests {
         let(v,_,c,s,m)=fixture(); let bad=[0_u16,1,9].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
         assert!(matches!(decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&bad,vertex_count:3,index_format:0,channels:&c,streams:&s,submeshes:&m}),Err(UnityMeshError::InvalidLayout(_))));
     }
-    #[test] fn exports_glTF_2_with_companion_binary(){
+    #[test] fn exports_gltf_2_with_companion_binary(){
         let(v,i,c,s,m)=fixture(); let d=decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&i,vertex_count:3,index_format:0,channels:&c,streams:&s,submeshes:&m}).unwrap();
         let asset=encode_unity_mesh_gltf(&d).unwrap(); let doc:Value=serde_json::from_str(&asset.json).unwrap();
         assert_eq!(doc["asset"]["version"],"2.0"); assert_eq!(doc["accessors"][0]["count"],3);
