@@ -31,7 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: reconstruction-platform
-      - run: cargo install cargo-xwin --locked
+      - run: cargo install cargo-xwin --version 0.19.2 --locked
       - working-directory: reconstruction-platform
         run: cargo fmt --all
       - working-directory: reconstruction-platform
