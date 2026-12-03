@@ -11,7 +11,9 @@
 - [ ] Détection multi-fichiers des versions de moteurs et des backends réellement utilisés, avec preuves croisées.
 - [ ] Analyse des architectures fat/universal Mach-O et des exécutables multi-architecture.
 - [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.
-- [ ] Décodeurs ARM/ARM64/MIPS et autres architectures ; analyse multi-architecture des exécutables Mach-O universels.
+- [x] Premier décodeur AArch64 little-endian avec parcours récursif des branches directes, appels BL, retours et CFG.
+- [ ] ARM32/Thumb, NEON, SVE/SVE2, références indirectes et tables de saut ; prise en charge complète des architectures Mach-O universelles.
+- [ ] Décodeurs MIPS et autres architectures ; validation différentielle sur corpus réels.
 - [x] Construction des premiers blocs de base et arêtes du graphe de flot de contrôle x86/x86-64 (branchements conditionnels/inconditionnels, retours et chemins de continuation).
 - [x] Parcours récursif x86/x86-64 depuis les entrées de fonctions : suivi des branches directes atteignables, arrêt aux retours et récupération de cibles d'appels directs même sans symboles.
 - [ ] Récupération des fonctions sans point d'entrée/symboles via unwind/debug info, tables de saut et analyse des références indirectes.
