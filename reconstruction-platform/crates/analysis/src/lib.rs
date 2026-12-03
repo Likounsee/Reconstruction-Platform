@@ -298,6 +298,49 @@ pub struct UnityPrefabModification {
     pub object_reference: Option<UnityAssetObjectReference>,
 }
 
+/// Resource classes that can be exported as serialized Unity object payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnityResourceKind {
+    Mesh, Texture2D, Material, Shader, AudioClip, Sprite, AnimationClip,
+    Avatar, Font, TextAsset, VideoClip, ComputeShader, Unknown,
+}
+
+/// A resource object and the references needed to locate its dependent data.
+/// The payload remains Unity-serialized and is not yet a portable interchange format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnityResourceNode {
+    pub file_path: String,
+    pub path_id: i64,
+    pub class_id: i32,
+    pub kind: UnityResourceKind,
+    pub type_name: Option<String>,
+    pub payload_offset: u64,
+    pub payload_size: u32,
+    pub properties: Vec<UnityObjectProperty>,
+    pub references: Vec<UnityAssetObjectDependency>,
+}
+
+fn unity_resource_kind(class_id: i32) -> Option<UnityResourceKind> {
+    Some(match class_id {
+        21 => UnityResourceKind::Material,
+        28 => UnityResourceKind::Texture2D,
+        43 => UnityResourceKind::Mesh,
+        48 => UnityResourceKind::Shader,
+        49 => UnityResourceKind::TextAsset,
+        83 => UnityResourceKind::AudioClip,
+        90 => UnityResourceKind::Avatar,
+         FontClass if FontClass == 128 => UnityResourceKind::Font,
+        74 => UnityResourceKind::AnimationClip,
+        213 => UnityResourceKind::Sprite,
+        329 => UnityResourceKind::VideoClip,
+         compute_shader_class if compute_shader_class == _compute_shader_class_id() => UnityResourceKind::ComputeShader,
+        _ => return None,
+    })
+}
+
+fn _compute_shader_class_id() -> i32 { 48_000_000 }
+
 /// A serialized PrefabInstance and the references needed to reconnect it to its source.
 /// This captures serialized override data; applying it to instantiate a prefab hierarchy
 /// is a separate reconstruction stage.
@@ -337,6 +380,7 @@ pub struct UnityAssetGraph {
     pub components: Vec<UnityComponentNode>,
     pub scene_roots: Vec<UnitySceneRootNode>,
     pub prefab_instances: Vec<UnityPrefabInstanceNode>,
+    pub resources: Vec<UnityResourceNode>,
     pub hierarchy_warnings: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -844,6 +888,31 @@ fn build_unity_scene_roots(
     scenes
 }
 
+fn build_unity_resource_nodes(
+    objects: &[UnityAssetObjectNode],
+    dependencies: &[UnityAssetObjectDependency],
+) -> Vec<UnityResourceNode> {
+    let mut references = BTreeMap::<(String, i64), Vec<UnityAssetObjectDependency>>::new();
+    for edge in dependencies {
+        references.entry((normalize_asset_path(&edge.source_file), edge.source_path_id))
+            .or_default().push(edge.clone());
+    }
+    let mut result = objects.iter().filter_map(|object| {
+        let class_id = object.class_id?;
+        let kind = unity_resource_kind(class_id)?;
+        Some(UnityResourceNode {
+            file_path: object.file_path.clone(), path_id: object.path_id, class_id, kind,
+            type_name: object.type_name.clone(), payload_offset: object.payload_offset,
+            payload_size: object.payload_size, properties: object.properties.clone(),
+            references: references.get(&(normalize_asset_path(&object.file_path), object.path_id))
+                .cloned().unwrap_or_default(),
+        })
+    }).collect::<Vec<_>>();
+    result.sort_by(|a, b| normalize_asset_path(&a.file_path).cmp(&normalize_asset_path(&b.file_path))
+        .then_with(|| a.path_id.cmp(&b.path_id)));
+    result
+}
+
 fn prefab_array_index(path: &str, prefix: &str, suffix: &str) -> Option<usize> {
     let index = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
     if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
@@ -1145,6 +1214,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     let components = build_unity_component_nodes(&objects, &object_dependencies);
     let scene_roots = build_unity_scene_roots(&objects, &object_dependencies);
     let prefab_instances = build_unity_prefab_instances(&objects, &object_dependencies);
+    let resources = build_unity_resource_nodes(&objects, &object_dependencies);
 
     warnings.sort();
 
@@ -1157,6 +1227,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         components,
         scene_roots,
         prefab_instances,
+        resources,
         hierarchy_warnings,
         warnings,
     }
@@ -1602,6 +1673,30 @@ mod tests {
         assert_eq!(components[0].properties.len(), 2);
         assert_eq!(components[0].references.len(), 1);
         assert!(!components[0].references[0].target_resolved);
+    }
+
+    #[test]
+    fn classifies_unity_reconstruction_resources_and_keeps_references() {
+        let objects = vec![
+            UnityAssetObjectNode { file_path: "Data/sharedassets0.assets".into(), path_id: 7,
+                class_id: Some(43), type_index: 0, type_name: Some("Mesh".into()),
+                script_type_index: None, script_id: None, type_tree_format_version: None,
+                payload_offset: 128, payload_size: 4096, properties: Vec::new() },
+            UnityAssetObjectNode { file_path: "Data/sharedassets0.assets".into(), path_id: 8,
+                class_id: Some(1), type_index: 0, type_name: Some("GameObject".into()),
+                script_type_index: None, script_id: None, type_tree_format_version: None,
+                payload_offset: 0, payload_size: 8, properties: Vec::new() },
+        ];
+        let edge = UnityAssetObjectDependency { source_file: "Data/sharedassets0.assets".into(),
+            source_path_id: 7, property_path: "m_Materials[0]".into(), target_file_id: 0,
+            target_file_path: Some("Data/sharedassets0.assets".into()), target_path_id: 99,
+            target_resolved: false };
+        let resources = build_unity_resource_nodes(&objects, &[edge]);
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].kind, UnityResourceKind::Mesh);
+        assert_eq!(resources[0].payload_size, 4096);
+        assert_eq!(resources[0].references.len(), 1);
+        assert!(!resources[0].references[0].target_resolved);
     }
 
     #[test]
