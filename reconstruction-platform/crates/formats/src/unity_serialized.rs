@@ -471,13 +471,45 @@ mod tests {
 
 const MAX_SERIALIZED_TYPES: usize = 100_000;
 const MAX_SERIALIZED_OBJECTS: usize = 1_000_000;
+const MAX_SCRIPT_TYPES: usize = 100_000;
+const MAX_EXTERNAL_REFERENCES: usize = 100_000;
 const MAX_TYPE_TREE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TYPE_TREE_NODES: usize = 500_000;
+const TYPE_TREE_BLOB_MAGIC: u32 = 0x7474_686d;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityTypeTreeNode {
+    pub version: u16,
+    pub level: u8,
+    pub type_flags: u8,
+    pub type_name_offset: u32,
+    pub field_name_offset: u32,
+    pub byte_size: i32,
+    pub index: i32,
+    pub meta_flags: i32,
+    pub ref_type_hash: u64,
+    /// Resolved from the inline string buffer when this is not a common-string offset.
+    pub type_name: Option<String>,
+    /// Resolved from the inline string buffer when this is not a common-string offset.
+    pub field_name: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitySerializedType {
     pub class_id: i32,
     pub is_stripped: bool,
     pub script_type_index: i16,
+    pub script_id: Option<String>,
+    pub old_type_hash: String,
+    pub type_tree_content_hash: Option<String>,
+    pub type_tree_format_version: Option<u32>,
+    pub inline_type_tree: bool,
+    pub type_tree_nodes: Vec<UnityTypeTreeNode>,
+    pub type_tree_strings: Vec<u8>,
+    pub type_dependencies: Vec<i32>,
+    pub class_name: Option<String>,
+    pub namespace: Option<String>,
+    pub assembly_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,12 +524,39 @@ pub struct UnitySerializedObject {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityScriptTypeReference {
+    /// 0 refers to this SerializedFile; positive values index external references (1-based).
+    pub file_id: i32,
+    pub path_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityExternalReference {
+    pub guid: String,
+    pub reference_type: i32,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitySharedTypeTree {
+    pub content_hash: String,
+    /// Zero means the blob is stored in an external TypeTree archive.
+    pub serialized_size: u32,
+    pub inline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitySerializedFileObjects {
     pub unity_version: String,
     pub target_platform: i32,
     pub enable_type_tree: bool,
     pub types: Vec<UnitySerializedType>,
     pub objects: Vec<UnitySerializedObject>,
+    pub script_types: Vec<UnityScriptTypeReference>,
+    pub external_references: Vec<UnityExternalReference>,
+    pub reference_types: Vec<UnitySerializedType>,
+    pub shared_type_trees: Vec<UnitySharedTypeTree>,
+    pub metadata_bytes_consumed: usize,
 }
 
 struct MetadataReader<'a> {
@@ -509,6 +568,14 @@ struct MetadataReader<'a> {
 impl<'a> MetadataReader<'a> {
     fn new(bytes: &'a [u8], endianness: MetadataEndianness) -> Self {
         Self { bytes, position: 0, endianness }
+    }
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.position)
     }
 
     fn take(&mut self, length: usize) -> Result<&'a [u8], UnitySerializedFileError> {
@@ -536,6 +603,10 @@ impl<'a> MetadataReader<'a> {
         })
     }
 
+    fn read_u16(&mut self) -> Result<u16, UnitySerializedFileError> {
+        Ok(self.read_i16()? as u16)
+    }
+
     fn read_i32(&mut self) -> Result<i32, UnitySerializedFileError> {
         let bytes: [u8; 4] = self.take(4)?.try_into().expect("four-byte slice");
         Ok(match self.endianness {
@@ -560,7 +631,7 @@ impl<'a> MetadataReader<'a> {
         Ok(self.read_u64()? as i64)
     }
 
-    fn read_cstring(&mut self, max_bytes: usize) -> Result<String, UnitySerializedFileError> {
+    fn read_cstring(&mut self, max_bytes: usize, allow_empty: bool) -> Result<String, UnitySerializedFileError> {
         let mut value = Vec::new();
         loop {
             if value.len() >= max_bytes {
@@ -572,21 +643,223 @@ impl<'a> MetadataReader<'a> {
             }
             value.push(byte);
         }
-        if value.is_empty() {
+        if value.is_empty() && !allow_empty {
             return Err(invalid("metadata contains an empty required string"));
         }
         String::from_utf8(value).map_err(|_| invalid("metadata string is not valid UTF-8"))
     }
 
     fn align_to_4(&mut self) -> Result<(), UnitySerializedFileError> {
+        // SerializedFile aligns against the start of the metadata stream, not
+        // against the absolute file offset.
         let padding = (4 - (self.position & 3)) & 3;
         self.skip(padding)
     }
 }
 
-/// Parses Unity's version 19–26 metadata type table and object index.
-/// TypeTree blobs are bounded and skipped rather than interpreted; object
-/// payloads remain untouched and are addressed by their absolute file offsets.
+fn hash128_hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn local_type_tree_string(buffer: &[u8], offset: u32) -> Option<String> {
+    // The high bit selects Unity's global common-string table. Keep its raw
+    // offset available to callers; only local strings are resolved here.
+    if offset & 0x8000_0000 != 0 {
+        return None;
+    }
+    let start = offset as usize;
+    let tail = buffer.get(start..)?;
+    let end = tail.iter().position(|byte| *byte == 0)?;
+    std::str::from_utf8(&tail[..end]).ok().map(str::to_owned)
+}
+
+fn parse_type_tree_blob(
+    bytes: &[u8],
+    endianness: MetadataEndianness,
+    has_blob_prefix: bool,
+) -> Result<(Option<u32>, Vec<UnityTypeTreeNode>, Vec<u8>), UnitySerializedFileError> {
+    let mut reader = MetadataReader::new(bytes, endianness);
+    let format_version = if has_blob_prefix {
+        let magic = reader.read_u32()?;
+        if magic != TYPE_TREE_BLOB_MAGIC {
+            return Err(invalid("TypeTree blob has an invalid magic value"));
+        }
+        Some(reader.read_u32()?)
+    } else {
+        None
+    };
+
+    let node_count = reader.read_u32()? as usize;
+    let string_size = reader.read_u32()? as usize;
+    if node_count > MAX_TYPE_TREE_NODES {
+        return Err(invalid("TypeTree node count exceeds the safety limit"));
+    }
+    let node_bytes = node_count.checked_mul(32)
+        .ok_or_else(|| invalid("TypeTree node byte count overflow"))?;
+    let expected = node_bytes.checked_add(string_size)
+        .ok_or_else(|| invalid("TypeTree blob size overflow"))?;
+    if expected > MAX_TYPE_TREE_BYTES || expected > reader.remaining() {
+        return Err(invalid("TypeTree node and string data exceed the bounded blob"));
+    }
+
+    let mut raw_nodes = Vec::with_capacity(node_count);
+    for _ in 0..node_count {
+        raw_nodes.push((
+            reader.read_u16()?,
+            reader.read_u8()?,
+            reader.read_u8()?,
+            reader.read_u32()?,
+            reader.read_u32()?,
+            reader.read_i32()?,
+            reader.read_i32()?,
+            reader.read_i32()?,
+            reader.read_u64()?,
+        ));
+    }
+    let strings = reader.take(string_size)?.to_vec();
+    let nodes = raw_nodes.into_iter().map(
+        |(version, level, type_flags, type_name_offset, field_name_offset, byte_size, index, meta_flags, ref_type_hash)| {
+            UnityTypeTreeNode {
+                version,
+                level,
+                type_flags,
+                type_name_offset,
+                field_name_offset,
+                byte_size,
+                index,
+                meta_flags,
+                ref_type_hash,
+                type_name: local_type_tree_string(&strings, type_name_offset),
+                field_name: local_type_tree_string(&strings, field_name_offset),
+            }
+        }
+    ).collect();
+
+    if reader.remaining() != 0 {
+        return Err(invalid("TypeTree blob contains unexpected trailing bytes"));
+    }
+    Ok((format_version, nodes, strings))
+}
+
+fn read_serialized_type(
+    reader: &mut MetadataReader<'_>,
+    version: u32,
+    enable_type_tree: bool,
+    is_reference_type: bool,
+) -> Result<UnitySerializedType, UnitySerializedFileError> {
+    let class_id = reader.read_i32()?;
+    let stripped = reader.read_u8()?;
+    if stripped > 1 {
+        return Err(invalid("serialized type has an invalid stripped-type flag"));
+    }
+    let script_type_index = reader.read_i16()?;
+
+    let script_id = if class_id == -1 || class_id == 114 || script_type_index >= 0 {
+        Some(hash128_hex(reader.take(16)?))
+    } else {
+        None
+    };
+    let old_type_hash = hash128_hex(reader.take(16)?);
+
+    let mut type_tree_content_hash = None;
+    let mut type_tree_format_version = None;
+    let mut inline_type_tree = false;
+    let mut type_tree_nodes = Vec::new();
+    let mut type_tree_strings = Vec::new();
+
+    if enable_type_tree {
+        if version >= 23 {
+            type_tree_content_hash = Some(hash128_hex(reader.take(16)?));
+            let blob_size = reader.read_u32()? as usize;
+            if blob_size > MAX_TYPE_TREE_BYTES {
+                return Err(invalid("inline TypeTree blob exceeds the 16 MiB safety limit"));
+            }
+            if blob_size > 0 {
+                let blob = reader.take(blob_size)?;
+                let (format_version, nodes, strings) =
+                    parse_type_tree_blob(blob, reader.endianness, true)?;
+                type_tree_format_version = format_version;
+                type_tree_nodes = nodes;
+                type_tree_strings = strings;
+                inline_type_tree = true;
+            }
+        } else {
+            let node_count = reader.read_u32()? as usize;
+            let string_size = reader.read_u32()? as usize;
+            if node_count > MAX_TYPE_TREE_NODES {
+                return Err(invalid("TypeTree node count exceeds the safety limit"));
+            }
+            let node_bytes = node_count.checked_mul(32)
+                .ok_or_else(|| invalid("TypeTree node byte count overflow"))?;
+            let blob_size = node_bytes.checked_add(string_size)
+                .ok_or_else(|| invalid("TypeTree blob size overflow"))?;
+            if blob_size > MAX_TYPE_TREE_BYTES {
+                return Err(invalid("TypeTree blob exceeds the 16 MiB safety limit"));
+            }
+            let mut blob = Vec::with_capacity(blob_size + 8);
+            blob.extend_from_slice(&(node_count as u32).to_le_bytes());
+            blob.extend_from_slice(&(string_size as u32).to_le_bytes());
+            blob.extend_from_slice(reader.take(blob_size)?);
+            let (_, nodes, strings) = parse_type_tree_blob(&blob, reader.endianness, false)?;
+            type_tree_nodes = nodes;
+            type_tree_strings = strings;
+            inline_type_tree = true;
+        }
+    }
+
+    let mut type_dependencies = Vec::new();
+    let mut class_name = None;
+    let mut namespace = None;
+    let mut assembly_name = None;
+    if version >= 21 {
+        if is_reference_type {
+            class_name = Some(reader.read_cstring(4096, false)?);
+            namespace = Some(reader.read_cstring(4096, true)?);
+            assembly_name = Some(reader.read_cstring(4096, false)?);
+        } else {
+            let dependency_count = reader.read_i32()?;
+            if dependency_count < 0 || dependency_count as usize > MAX_SERIALIZED_TYPES {
+                return Err(invalid(format!("invalid type dependency count {dependency_count}")));
+            }
+            let dependency_bytes = (dependency_count as usize).checked_mul(4)
+                .ok_or_else(|| invalid("type dependency byte count overflow"))?;
+            if dependency_bytes > reader.remaining() {
+                return Err(invalid("type dependency list exceeds metadata bounds"));
+            }
+            type_dependencies.reserve(dependency_count as usize);
+            for _ in 0..dependency_count {
+                type_dependencies.push(reader.read_i32()?);
+            }
+        }
+    }
+
+    Ok(UnitySerializedType {
+        class_id,
+        is_stripped: stripped != 0,
+        script_type_index,
+        script_id,
+        old_type_hash,
+        type_tree_content_hash,
+        type_tree_format_version,
+        inline_type_tree,
+        type_tree_nodes,
+        type_tree_strings,
+        type_dependencies,
+        class_name,
+        namespace,
+        assembly_name,
+    })
+}
+
+/// Parses Unity SerializedFile metadata for format versions 19–26:
+/// regular types, TypeTrees, objects, MonoScript references, external files,
+/// SerializeReference types, and Unity 6.7 shared TypeTree entries.
+/// Object payloads are not decoded yet; their bounded byte ranges are returned.
 pub fn read_unity_serialized_objects(
     path: impl AsRef<Path>,
 ) -> Result<UnitySerializedFileObjects, UnitySerializedFileError> {
@@ -611,7 +884,7 @@ pub fn read_unity_serialized_objects(
     })?;
 
     let mut reader = MetadataReader::new(&metadata, header.endianness);
-    let unity_version = reader.read_cstring(MAX_UNITY_VERSION_BYTES)?;
+    let unity_version = reader.read_cstring(MAX_UNITY_VERSION_BYTES, false)?;
     let target_platform = reader.read_i32()?;
     let enable_type_tree = match reader.read_u8()? {
         0 => false,
@@ -620,64 +893,23 @@ pub fn read_unity_serialized_objects(
     };
 
     let type_count = reader.read_i32()?;
-    if type_count < 0 || type_count as usize > MAX_SERIALIZED_TYPES {
+    if type_count < 0 || type_count as usize > MAX_SERIALIZED_TYPES
+        || (type_count as usize).saturating_mul(23) > reader.remaining()
+    {
         return Err(invalid(format!("invalid serialized type count {type_count}")));
     }
     let mut types = Vec::with_capacity(type_count as usize);
-
     for _ in 0..type_count {
-        let class_id = reader.read_i32()?;
-        let is_stripped = reader.read_u8()? != 0;
-        let script_type_index = reader.read_i16()?;
-
-        // Script identity is present for MonoBehaviours, unknown classes,
-        // and entries that refer to a MonoScript.
-        if class_id == -1 || class_id == 114 || script_type_index >= 0 {
-            reader.skip(16)?;
-        }
-        reader.skip(16)?; // oldTypeHash
-
-        if enable_type_tree {
-            if header.version >= 23 {
-                reader.skip(16)?; // typeTreeContentHash
-                let blob_size = reader.read_u32()? as usize;
-                if blob_size > MAX_TYPE_TREE_BYTES {
-                    return Err(invalid("inline TypeTree blob exceeds the 16 MiB safety limit"));
-                }
-                reader.skip(blob_size)?;
-            } else {
-                let node_count = reader.read_u32()? as usize;
-                let string_bytes = reader.read_u32()? as usize;
-                let node_bytes = node_count.checked_mul(32)
-                    .ok_or_else(|| invalid("TypeTree node byte count overflow"))?;
-                let blob_size = node_bytes.checked_add(string_bytes)
-                    .ok_or_else(|| invalid("TypeTree blob size overflow"))?;
-                if blob_size > MAX_TYPE_TREE_BYTES {
-                    return Err(invalid("TypeTree blob exceeds the 16 MiB safety limit"));
-                }
-                reader.skip(blob_size)?;
-            }
-        }
-
-        if header.version >= 21 {
-            let dependency_count = reader.read_i32()?;
-            if dependency_count < 0 || dependency_count as usize > MAX_SERIALIZED_TYPES {
-                return Err(invalid(format!("invalid type dependency count {dependency_count}")));
-            }
-            let dependency_bytes = (dependency_count as usize).checked_mul(4)
-                .ok_or_else(|| invalid("type dependency byte count overflow"))?;
-            reader.skip(dependency_bytes)?;
-        }
-
-        types.push(UnitySerializedType { class_id, is_stripped, script_type_index });
+        types.push(read_serialized_type(&mut reader, header.version, enable_type_tree, false)?);
     }
 
     let object_count = reader.read_i32()?;
-    if object_count < 0 || object_count as usize > MAX_SERIALIZED_OBJECTS {
+    if object_count < 0 || object_count as usize > MAX_SERIALIZED_OBJECTS
+        || (object_count as usize).saturating_mul(20) > reader.remaining()
+    {
         return Err(invalid(format!("invalid serialized object count {object_count}")));
     }
     let mut objects = Vec::with_capacity(object_count as usize);
-
     for _ in 0..object_count {
         reader.align_to_4()?;
         let path_id = reader.read_i64()?;
@@ -698,11 +930,9 @@ pub fn read_unity_serialized_objects(
                 "object {path_id} payload range is outside the data section"
             )));
         }
-
         let class_id = usize::try_from(type_index).ok()
             .and_then(|index| types.get(index))
             .map(|entry| entry.class_id);
-
         objects.push(UnitySerializedObject {
             path_id,
             data_offset: absolute_offset,
@@ -712,15 +942,91 @@ pub fn read_unity_serialized_objects(
         });
     }
 
+    // Every supported metadata version (19–26) stores the script table.
+    let script_count = reader.read_i32()?;
+    if script_count < 0 || script_count as usize > MAX_SCRIPT_TYPES
+        || (script_count as usize).saturating_mul(12) > reader.remaining()
+    {
+        return Err(invalid(format!("invalid MonoScript reference count {script_count}")));
+    }
+    let mut script_types = Vec::with_capacity(script_count as usize);
+    for _ in 0..script_count {
+        let file_id = reader.read_i32()?;
+        reader.align_to_4()?;
+        let path_id = reader.read_i64()?;
+        script_types.push(UnityScriptTypeReference { file_id, path_id });
+    }
+
+    let external_count = reader.read_i32()?;
+    if external_count < 0 || external_count as usize > MAX_EXTERNAL_REFERENCES {
+        return Err(invalid(format!("invalid external reference count {external_count}")));
+    }
+    let mut external_references = Vec::with_capacity(external_count as usize);
+    for _ in 0..external_count {
+        // Unity writes an empty reserved string before the GUID.
+        let _reserved = reader.read_cstring(4096, true)?;
+        let guid = hash128_hex(reader.take(16)?);
+        let reference_type = reader.read_i32()?;
+        let external_path = reader.read_cstring(16 * 1024, false)?;
+        external_references.push(UnityExternalReference {
+            guid,
+            reference_type,
+            path: external_path,
+        });
+    }
+
+    let mut reference_types = Vec::new();
+    if header.version >= 20 {
+        let reference_type_count = reader.read_i32()?;
+        if reference_type_count < 0 || reference_type_count as usize > MAX_SERIALIZED_TYPES {
+            return Err(invalid(format!("invalid SerializeReference type count {reference_type_count}")));
+        }
+        reference_types.reserve(reference_type_count as usize);
+        for _ in 0..reference_type_count {
+            reference_types.push(read_serialized_type(
+                &mut reader,
+                header.version,
+                enable_type_tree,
+                true,
+            )?);
+        }
+    }
+
+    let mut shared_type_trees = Vec::new();
+    if header.version >= 26 {
+        let shared_count = reader.read_i32()?;
+        if shared_count < 0 || shared_count as usize > MAX_SERIALIZED_TYPES {
+            return Err(invalid(format!("invalid shared TypeTree count {shared_count}")));
+        }
+        shared_type_trees.reserve(shared_count as usize);
+        for _ in 0..shared_count {
+            let content_hash = hash128_hex(reader.take(16)?);
+            let serialized_size = reader.read_u32()?;
+            if serialized_size as usize > MAX_TYPE_TREE_BYTES {
+                return Err(invalid("shared TypeTree blob exceeds the 16 MiB safety limit"));
+            }
+            reader.skip(serialized_size as usize)?;
+            shared_type_trees.push(UnitySharedTypeTree {
+                content_hash,
+                serialized_size,
+                inline: serialized_size > 0,
+            });
+        }
+    }
+
     Ok(UnitySerializedFileObjects {
         unity_version,
         target_platform,
         enable_type_tree,
         types,
         objects,
+        script_types,
+        external_references,
+        reference_types,
+        shared_type_trees,
+        metadata_bytes_consumed: reader.position(),
     })
 }
-
 
 #[cfg(test)]
 mod object_table_tests {
@@ -737,26 +1043,31 @@ mod object_table_tests {
 
     fn fixture() -> Vec<u8> {
         let mut metadata = b"2022.3.1f1\0".to_vec();
-        little_i32(13, &mut metadata); // Standalone target platform
-        metadata.push(1); // EnableTypeTree
-        little_i32(1, &mut metadata); // one serialized type
+        little_i32(13, &mut metadata);
+        metadata.push(1);
+        little_i32(1, &mut metadata);
 
-        little_i32(1, &mut metadata); // persistent class ID
-        metadata.push(0); // not stripped
-        metadata.extend_from_slice(&(-1_i16).to_le_bytes()); // no script type
-        metadata.extend_from_slice(&[0; 16]); // old type hash
-        little_u32(0, &mut metadata); // zero TypeTree nodes
-        little_u32(0, &mut metadata); // zero TypeTree string bytes
-        little_i32(0, &mut metadata); // no type dependencies
+        little_i32(1, &mut metadata);
+        metadata.push(0);
+        metadata.extend_from_slice(&(-1_i16).to_le_bytes());
+        metadata.extend_from_slice(&[0; 16]);
+        little_u32(0, &mut metadata);
+        little_u32(0, &mut metadata);
+        little_i32(0, &mut metadata);
 
-        little_i32(1, &mut metadata); // one object
+        little_i32(1, &mut metadata);
         while metadata.len() % 4 != 0 {
             metadata.push(0);
         }
-        metadata.extend_from_slice(&123_i64.to_le_bytes()); // PathID
-        metadata.extend_from_slice(&0_u64.to_le_bytes()); // relative payload offset
-        little_u32(4, &mut metadata); // payload size
-        little_i32(0, &mut metadata); // type index
+        metadata.extend_from_slice(&123_i64.to_le_bytes());
+        metadata.extend_from_slice(&0_u64.to_le_bytes());
+        little_u32(4, &mut metadata);
+        little_i32(0, &mut metadata);
+
+        // MonoScript references, external references, and SerializeReference types.
+        little_i32(0, &mut metadata);
+        little_i32(0, &mut metadata);
+        little_i32(0, &mut metadata);
 
         while metadata.len() < 96 {
             metadata.push(0);
@@ -770,18 +1081,22 @@ mod object_table_tests {
         bytes[16..24].copy_from_slice(&(metadata.len() as u64).to_be_bytes());
         bytes[24..32].copy_from_slice(&file_size.to_be_bytes());
         bytes[32..40].copy_from_slice(&data_offset.to_be_bytes());
-        bytes[40] = 0; // little-endian metadata and object data
+        bytes[40] = 0;
         bytes.extend_from_slice(&metadata);
         bytes.extend_from_slice(b"DATA");
         bytes
     }
 
+    fn temp_file(bytes: &[u8], label: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("unity-{label}-{nonce}.assets"));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
     #[test]
     fn reads_type_table_and_resolves_object_payload_location() {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("unity-object-table-{nonce}.assets"));
-        fs::write(&path, fixture()).unwrap();
-
+        let path = temp_file(&fixture(), "object-table");
         let parsed = read_unity_serialized_objects(&path).unwrap();
         fs::remove_file(path).unwrap();
 
@@ -796,21 +1111,112 @@ mod object_table_tests {
         assert_eq!(parsed.objects[0].size, 4);
         assert_eq!(parsed.objects[0].type_index, 0);
         assert_eq!(parsed.objects[0].class_id, Some(1));
+        assert!(parsed.script_types.is_empty());
+        assert!(parsed.external_references.is_empty());
+        assert!(parsed.reference_types.is_empty());
+    }
+
+    #[test]
+    fn parses_external_references_and_script_type_links() {
+        let mut bytes = fixture();
+        let metadata_start = 48;
+        // Rebuild metadata by inserting one script reference and one external
+        // reference immediately before the SerializeReference count.
+        let metadata_size = u64::from_be_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let data_offset = u64::from_be_bytes(bytes[32..40].try_into().unwrap()) as usize;
+        let mut metadata = bytes[metadata_start..data_offset].to_vec();
+        // Existing tail after object record: script_count=0, external_count=0, ref_count=0.
+        let tail = metadata.len() - 12;
+        metadata.truncate(tail);
+        little_i32(1, &mut metadata); // one MonoScript reference
+        little_i32(1, &mut metadata); // fileID points to external ref 1
+        while metadata.len() % 4 != 0 { metadata.push(0); }
+        metadata.extend_from_slice(&77_i64.to_le_bytes());
+        little_i32(1, &mut metadata); // one external reference
+        metadata.push(0); // empty temp string
+        metadata.extend_from_slice(&[0xAB; 16]);
+        little_i32(2, &mut metadata);
+        metadata.extend_from_slice(b"sharedassets0.assets\0");
+        little_i32(0, &mut metadata); // no SerializeReference types
+        while metadata.len() % 4 != 0 { metadata.push(0); }
+        let new_data_offset = metadata_start + metadata.len();
+        let file_size = new_data_offset + 4;
+        bytes.truncate(metadata_start);
+        bytes.extend_from_slice(&metadata);
+        bytes.extend_from_slice(b"DATA");
+        bytes[16..24].copy_from_slice(&(metadata.len() as u64).to_be_bytes());
+        bytes[24..32].copy_from_slice(&(file_size as u64).to_be_bytes());
+        bytes[32..40].copy_from_slice(&(new_data_offset as u64).to_be_bytes());
+        let _ = metadata_size;
+
+        let path = temp_file(&bytes, "externals");
+        let parsed = read_unity_serialized_objects(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(parsed.script_types, vec![UnityScriptTypeReference { file_id: 1, path_id: 77 }]);
+        assert_eq!(parsed.external_references.len(), 1);
+        assert_eq!(parsed.external_references[0].guid, "ab".repeat(16));
+        assert_eq!(parsed.external_references[0].reference_type, 2);
+        assert_eq!(parsed.external_references[0].path, "sharedassets0.assets");
     }
 
     #[test]
     fn rejects_object_payloads_outside_the_data_section() {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("unity-object-table-bad-{nonce}.assets"));
         let mut bytes = fixture();
-        // The object byteStart is at file offset 48 + 60 + 8 (PathID).
         bytes[116..124].copy_from_slice(&u64::MAX.to_le_bytes());
-        fs::write(&path, bytes).unwrap();
-
+        let path = temp_file(&bytes, "bad-object");
         assert!(matches!(
             read_unity_serialized_objects(&path),
             Err(UnitySerializedFileError::InvalidFile(_))
         ));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parses_inline_type_tree_nodes() {
+        let mut blob = Vec::new();
+        little_u32(1, &mut blob);
+        little_u32(12, &mut blob);
+        blob.extend_from_slice(&1_u16.to_le_bytes());
+        blob.push(0);
+        blob.push(0);
+        little_u32(0, &mut blob);
+        little_u32(5, &mut blob);
+        little_i32(-1, &mut blob);
+        little_i32(0, &mut blob);
+        little_i32(0, &mut blob);
+        blob.extend_from_slice(&0_u64.to_le_bytes());
+        blob.extend_from_slice(b"int\0m_X\0\0\0");
+
+        let (version, nodes, strings) =
+            parse_type_tree_blob(&blob, MetadataEndianness::Little, false).unwrap();
+        assert_eq!(version, None);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].type_name.as_deref(), Some("int"));
+        assert_eq!(nodes[0].field_name.as_deref(), Some("m_X"));
+        assert_eq!(strings.len(), 12);
+    }
+
+    #[test]
+    fn parses_versioned_type_tree_blob_prefix() {
+        let mut blob = Vec::new();
+        little_u32(TYPE_TREE_BLOB_MAGIC, &mut blob);
+        little_u32(32, &mut blob);
+        little_u32(0, &mut blob);
+        little_u32(0, &mut blob);
+        let (version, nodes, strings) =
+            parse_type_tree_blob(&blob, MetadataEndianness::Little, true).unwrap();
+        assert_eq!(version, Some(32));
+        assert!(nodes.is_empty());
+        assert!(strings.is_empty());
+    }
+
+    #[test]
+    fn rejects_type_tree_blob_with_invalid_magic() {
+        let mut blob = Vec::new();
+        little_u32(0, &mut blob);
+        little_u32(32, &mut blob);
+        little_u32(0, &mut blob);
+        little_u32(0, &mut blob);
+        assert!(parse_type_tree_blob(&blob, MetadataEndianness::Little, true).is_err());
     }
 }
