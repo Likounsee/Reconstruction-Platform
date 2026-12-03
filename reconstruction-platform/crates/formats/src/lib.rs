@@ -63,13 +63,13 @@ fn io_error(path: &Path, source: io::Error) -> FormatError {
     FormatError::Io { path: path.to_path_buf(), source }
 }
 
-fn read_u32_be(file: &mut File, path: &Path, format: &'static str) -> Result<u32, FormatError> {
+fn read_u32_be(file: &mut File, path: &Path) -> Result<u32, FormatError> {
     let mut bytes = [0; 4];
     file.read_exact(&mut bytes).map_err(|e| io_error(path, e))?;
     Ok(u32::from_be_bytes(bytes))
 }
 
-fn read_u64_be(file: &mut File, path: &Path, format: &'static str) -> Result<u64, FormatError> {
+fn read_u64_be(file: &mut File, path: &Path) -> Result<u64, FormatError> {
     let mut bytes = [0; 8];
     file.read_exact(&mut bytes).map_err(|e| io_error(path, e))?;
     Ok(u64::from_be_bytes(bytes))
@@ -112,14 +112,14 @@ fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<For
         return Err(FormatError::UnknownFormat);
     }
 
-    let format_version = read_u32_be(&mut file, path, "UnityFS")?;
+    let format_version = read_u32_be(&mut file, path)?;
     if !(6..=8).contains(&format_version) {
         return Err(FormatError::UnsupportedVersion { format: "UnityFS", version: format_version });
     }
 
     let player_version = read_cstring(&mut file, path, "UnityFS")?;
     let engine_version = read_cstring(&mut file, path, "UnityFS")?;
-    let declared_size = read_u64_be(&mut file, path, "UnityFS")?;
+    let declared_size = read_u64_be(&mut file, path)?;
     let compressed_blocks_info_size = read_u32_be(&mut file, path, "UnityFS")?;
     let uncompressed_blocks_info_size = read_u32_be(&mut file, path, "UnityFS")?;
     let flags = read_u32_be(&mut file, path, "UnityFS")?;
@@ -151,9 +151,9 @@ fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<For
     let block_info_end = block_info_offset.checked_add(compressed_len).ok_or_else(|| {
         FormatError::InvalidHeader { format: "UnityFS", reason: "block table offset overflow".into() }
     })?;
-    if block_info_end > actual_size {
+    if block_info_offset < aligned_header_end || block_info_end > actual_size {
         return Err(FormatError::InvalidHeader {
-            format: "UnityFS", reason: "block table range extends beyond end of file".into(),
+            format: "UnityFS", reason: "block table overlaps the header or extends beyond end of file".into(),
         });
     }
 
