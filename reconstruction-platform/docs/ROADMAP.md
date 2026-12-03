@@ -7,10 +7,14 @@
 - [x] Format GhostSave v1 et chiffrement authentifié.
 - [x] Jeton de migration à usage unique dans le processus courant.
 - [x] CLI de validation et workflows GitHub Actions initiaux.
-- [ ] Scanner Steam, Epic, GOG et chemins locaux.
-- [ ] Snapshot SHA-256 et mise à jour différentielle.
-- [ ] Filtrage DRM/anti-cheat sans contournement.
-- [ ] Extracteurs streaming BSA, BA2, PAK, VPK et Unity bundles.
+- [x] Découverte best-effort des installations Steam, Epic et de certains emplacements GOG ; sélection manuelle disponible via les chemins CLI.
+- [x] Inventaire initial avec empreintes SHA-256, parcours streaming, limites de profondeur/nombre de fichiers et signalement des erreurs.
+- [x] Inspection et extraction bornées des Godot PCK v2-v4 non chiffrés avec vérification MD5.
+- [x] Inspection et extraction UnityFS non chiffrés (blocs bruts, LZMA, LZ4/LZ4HC) avec validation des chemins et limites de ressources.
+- [ ] Snapshot différentiel et détection fiable des changements entre analyses.
+- [ ] Éligibilité DRM/anti-cheat explicite et documentée, sans contournement.
+- [ ] Extracteurs BSA, BA2, Unreal PAK et VPK.
+- [ ] Analyse Unity SerializedFile : inspection bornée des en-têtes classiques v9-v21 et modernes v22+ ; décodage versionné des TypeTrees, objets et références à faire.
 - [ ] Gestionnaire d'outils avec allowlist, hash/signature et sandbox.
 - [ ] Interface GhostEngine 2D et mesure du poids inférieur à 50 Mo.
 
