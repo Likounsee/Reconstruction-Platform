@@ -463,6 +463,7 @@ pub fn scan_unity_object_references(
             objects.push(UnityObjectReferenceScan {
                 source_path_id: object.path_id,
                 references: Vec::new(),
+                properties: Vec::new(),
                 warning: Some(warning),
             });
             continue;
@@ -475,6 +476,7 @@ pub fn scan_unity_object_references(
             objects.push(UnityObjectReferenceScan {
                 source_path_id: object.path_id,
                 references: Vec::new(),
+                properties: Vec::new(),
                 warning: Some(warning),
             });
             continue;
@@ -485,6 +487,7 @@ pub fn scan_unity_object_references(
             objects.push(UnityObjectReferenceScan {
                 source_path_id: object.path_id,
                 references: Vec::new(),
+                properties: Vec::new(),
                 warning: Some(warning),
             });
             continue;
@@ -498,6 +501,7 @@ pub fn scan_unity_object_references(
             objects.push(UnityObjectReferenceScan {
                 source_path_id: object.path_id,
                 references: Vec::new(),
+                properties: Vec::new(),
                 warning: Some(warning),
             });
             continue;
