@@ -19,9 +19,10 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout trusted base revision
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch || github.event.pull_request.base.ref }}
+          ref: ${{ github.event.repository.default_branch || github.event.pull_request.base.ref || 'main' }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -32,20 +33,10 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: gh api "repos/$REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" > "$RUNNER_TEMP/pr-files.json"
       - run: python reconstruction-platform/scripts/validate_contribution.py "$RUNNER_TEMP/pr-files.json"
-      - run: |
+      - name: Validate trusted example Footprints
+        run: |
           cargo run --manifest-path reconstruction-platform/Cargo.toml -p reconstruction-cli -- validate-footprint reconstruction-platform/crates/footprints/examples/skyrim.toml
           cargo run --locked --manifest-path reconstruction-platform/Cargo.toml -p reconstruction-cli -- validate-footprint reconstruction-platform/crates/footprints/examples/ue5_runtime.toml
-  enable-auto-merge:
-    needs: validate
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: gh pr merge "$PR_NUMBER" --auto --squash
-# Fork PRs are validated but never auto-merged. Configure branch protection and required checks.
+
+# Official certification and merging always require human approval.
+# This workflow validates contributions only; it never enables auto-merge.
