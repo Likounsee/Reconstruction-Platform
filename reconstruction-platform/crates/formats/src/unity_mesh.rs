@@ -1159,13 +1159,12 @@ pub fn encode_unity_mesh_gltf_with_skin(
     let first_joint_node = 1_usize;
     let mut nodes = vec![json!({"mesh":0,"skin":0})];
     for (index, joint) in skin.joints.iter().enumerate() {
+        let rotation_norm = joint.rotation.iter().map(|value| value * value).sum::<f32>().sqrt();
+        let normalized_rotation = joint.rotation.map(|value| value / rotation_norm);
         let mut node = json!({
             "name": joint.name,
             "translation": joint.translation,
-            "rotation": {
-                let norm = joint.rotation.iter().map(|value| value * value).sum::<f32>().sqrt();
-                joint.rotation.map(|value| value / norm)
-            },
+            "rotation": normalized_rotation,
             "scale": joint.scale
         });
         let children = skin.joints.iter().enumerate()
