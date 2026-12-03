@@ -24,7 +24,10 @@
 - [x] Extraction des références PPtr depuis les payloads avec TypeTree inline : primitives usuelles, structures, tableaux, chaînes et données typeless, limites de profondeur/taille et avertissements par objet.
 - [x] Graphe objet-à-objet : fileID/pathID, chemins de propriétés, résolution des fichiers externes et validation de l'existence des objets cibles.
 - [x] Reconstruction structurelle des GameObjects Unity via m_Component, m_GameObject, m_Father et m_Children (Transform/RectTransform).
-- [ ] Décodage des noms GameObject, appartenance exacte aux scènes et payloads complets des composants.
+- [x] Décodage des propriétés scalaires GameObject (nom, layer, tag, active) quand le TypeTree est disponible.
+- [x] Décodage des propriétés scalaires des composants et des Transform/RectTransform (position, rotation, échelle locales) avec limites mémoire.
+- [x] Association des GameObjects aux fichiers de scène `levelN` qui les contiennent.
+- [ ] Décodage des racines de scène et des liens de scène répartis entre fichiers.
 - [ ] Couverture complète des formes de payload (map, SerializeReference registry Unity 6.7, types inconnus) et interprétation des blobs de sous-arbres partagés externalisés.
 - [ ] Gestionnaire d'outils avec allowlist, hash/signature et sandbox.
 - [ ] Interface GhostEngine 2D et mesure du poids inférieur à 50 Mo.
