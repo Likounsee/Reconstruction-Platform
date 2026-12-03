@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -270,6 +270,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &ScanOptions { max_files: 1_000_000, max_depth: 64 },
             )?;
             let graph = build_unity_asset_graph(&inventory);
+            let scene_export = build_unity_scene_export(&graph);
             let root = fs::canonicalize(&inventory.root)?;
             fs::create_dir_all(&output)?;
             #[derive(serde::Serialize)]
@@ -282,6 +283,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 has_skinning_attributes: Option<bool>,
                 skinned_vertex_count: Option<usize>,
                 bind_pose_count: Option<usize>,
+                skin_exported: bool,
+                skinning_error: Option<String>,
+                renderer_path_id: Option<i64>,
                 error: Option<String>,
             }
             let mut manifest = Vec::new();
@@ -298,6 +302,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     has_skinning_attributes: None,
                     skinned_vertex_count: None,
                     bind_pose_count: None,
+                    skin_exported: false,
+                    skinning_error: None,
+                    renderer_path_id: None,
                     error: None,
                 };
                 let source = root.join(&resource.file_path);
@@ -338,12 +345,78 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 };
-                let asset = match encode_unity_mesh_gltf(&decoded) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        record.error = Some(error.to_string());
-                        manifest.push(record);
-                        continue;
+                // A Mesh may be referenced by several renderers. A single glTF
+                // skin cannot represent different rigs, so only bind an unambiguous
+                // scene renderer; never select one arbitrarily.
+                let mut renderer_matches = Vec::<(serde_json::Value, Vec<serde_json::Value>)>::new();
+                for scene in scene_export["scenes"].as_array().into_iter().flatten() {
+                    let scene_objects = scene["game_objects"].as_array().cloned().unwrap_or_default();
+                    for game_object in &scene_objects {
+                        for component in game_object["components"].as_array().into_iter().flatten() {
+                            if component["kind"] != "SkinnedMeshRenderer" { continue; }
+                            let references = component["references"].as_array().into_iter().flatten();
+                            let references_mesh = references.into_iter().any(|edge| {
+                                edge["property_path"] == "m_Mesh"
+                                    && edge["target_path_id"].as_i64() == Some(resource.path_id)
+                                    && edge["target_file_path"].as_str().is_some_and(|file| {
+                                        file.replace('\\', "/").eq_ignore_ascii_case(&resource.file_path.replace('\\', "/"))
+                                    })
+                            });
+                            if references_mesh {
+                                renderer_matches.push((component.clone(), scene_objects.clone()));
+                            }
+                        }
+                    }
+                }
+                let skin = if decoded.joints0.is_some() && decoded.weights0.is_some() && !decoded.bind_poses.is_empty() {
+                    match renderer_matches.as_slice() {
+                        [(component, scene_objects)] => {
+                            record.renderer_path_id = component["path_id"].as_i64();
+                            match build_unity_gltf_skin_for_renderer(component, scene_objects, &decoded.bind_poses) {
+                                Ok(skin) => Some(skin),
+                                Err(error) => {
+                                    record.skinning_error = Some(error);
+                                    None
+                                }
+                            }
+                        }
+                        [] => {
+                            record.skinning_error = Some("no unique scene SkinnedMeshRenderer references this Mesh".into());
+                            None
+                        }
+                        _ => {
+                            record.skinning_error = Some(format!("{} scene renderers reference this Mesh; separate per-renderer exports are required", renderer_matches.len()));
+                            None
+                        }
+                    }
+                } else {
+                    if decoded.joints0.is_some() || !decoded.bind_poses.is_empty() {
+                        record.skinning_error = Some("Mesh skin attributes or bind poses are incomplete".into());
+                    }
+                    None
+                };
+                let asset = match skin.as_ref() {
+                    Some(skin) => match encode_unity_mesh_gltf_with_skin(&decoded, skin) {
+                        Ok(value) => { record.skin_exported = true; value }
+                        Err(error) => {
+                            record.skinning_error = Some(error.to_string());
+                            match encode_unity_mesh_gltf(&decoded) {
+                                Ok(value) => value,
+                                Err(fallback_error) => {
+                                    record.error = Some(fallback_error.to_string());
+                                    manifest.push(record);
+                                    continue;
+                                }
+                            }
+                        }
+                    },
+                    None => match encode_unity_mesh_gltf(&decoded) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            record.error = Some(error.to_string());
+                            manifest.push(record);
+                            continue;
+                        }
                     }
                 };
                 let basename = Path::new(&resource.file_path)
@@ -2004,6 +2077,116 @@ fn build_unity_skinned_mesh_bindings(
         "mesh": mesh,
         "root_bone": root_bone,
         "bones": bones
+    })
+}
+
+
+
+/// Build the glTF skin for one renderer from the final, Prefab-merged scene.
+/// The m_Bones array order is authoritative: it must match bind-pose and
+/// JOINTS_0 indices exactly. Missing or ambiguous transforms are hard errors.
+fn build_unity_gltf_skin_for_renderer(
+    component: &serde_json::Value,
+    game_objects: &[serde_json::Value],
+    bind_poses: &[[f32; 16]],
+) -> Result<UnityGltfSkin, String> {
+    let normalized = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
+    let mut bone_refs = component["references"].as_array().into_iter().flatten()
+        .filter(|edge| edge["property_path"].as_str().is_some_and(|path| path.starts_with("m_Bones")))
+        .filter_map(|edge| {
+            let path = edge["property_path"].as_str()?;
+            let index = path.split("data[").nth(1)?.split(']').next()?.parse::<usize>().ok()?;
+            Some((index, edge))
+        }).collect::<Vec<_>>();
+    bone_refs.sort_by_key(|(index, _)| *index);
+    if bone_refs.is_empty() {
+        return Err("SkinnedMeshRenderer has no m_Bones entries".into());
+    }
+    if bone_refs.len() != bind_poses.len() {
+        return Err(format!("m_Bones count ({}) does not match m_BindPose count ({})", bone_refs.len(), bind_poses.len()));
+    }
+    for (expected, (actual, _)) in bone_refs.iter().enumerate() {
+        if *actual != expected {
+            return Err(format!("m_Bones indices are not contiguous: expected {expected}, found {actual}"));
+        }
+    }
+
+    let mut owners = Vec::with_capacity(bone_refs.len());
+    let mut bone_indices = std::collections::BTreeMap::<(String, i64), usize>::new();
+    for (index, edge) in &bone_refs {
+        if edge["target_resolved"] != true {
+            return Err(format!("bone {index} PPtr is unresolved"));
+        }
+        let file = edge["target_file_path"].as_str()
+            .ok_or_else(|| format!("bone {index} has no resolved file path"))?;
+        let path_id = edge["target_path_id"].as_i64()
+            .ok_or_else(|| format!("bone {index} has no valid PathID"))?;
+        let matches = game_objects.iter().filter(|game_object| {
+            normalized(game_object["transform"]["file_path"].as_str().unwrap_or("")) == normalized(file)
+                && game_object["transform"]["path_id"].as_i64() == Some(path_id)
+        }).collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(format!("bone {index} Transform owner resolution is {}", if matches.is_empty() { "missing" } else { "ambiguous" }));
+        }
+        let key = (normalized(file), path_id);
+        if bone_indices.insert(key, *index).is_some() {
+            return Err(format!("multiple m_Bones entries resolve to the same Transform at index {index}"));
+        }
+        owners.push(matches[0]);
+    }
+
+    let vector3 = |value: &serde_json::Value, label: &str| -> Result<[f32; 3], String> {
+        let values = value.as_array().ok_or_else(|| format!("{label} is missing"))?;
+        if values.len() != 3 { return Err(format!("{label} must contain three values")); }
+        let mut result = [0.0; 3];
+        for (index, value) in values.iter().enumerate() {
+            result[index] = value.as_f64().ok_or_else(|| format!("{label}[{index}] is not numeric"))? as f32;
+            if !result[index].is_finite() { return Err(format!("{label}[{index}] is not finite")); }
+        }
+        Ok(result)
+    };
+    let vector4 = |value: &serde_json::Value, label: &str| -> Result<[f32; 4], String> {
+        let values = value.as_array().ok_or_else(|| format!("{label} is missing"))?;
+        if values.len() != 4 { return Err(format!("{label} must contain four values")); }
+        let mut result = [0.0; 4];
+        for (index, value) in values.iter().enumerate() {
+            result[index] = value.as_f64().ok_or_else(|| format!("{label}[{index}] is not numeric"))? as f32;
+            if !result[index].is_finite() { return Err(format!("{label}[{index}] is not finite")); }
+        }
+        Ok(result)
+    };
+
+    let mut joints = Vec::with_capacity(owners.len());
+    for (index, owner) in owners.iter().enumerate() {
+        let transform = &owner["transform"];
+        let translation = vector3(&transform["local_position"], &format!("bone {index} local position"))?;
+        let rotation = vector4(&transform["local_rotation"], &format!("bone {index} local rotation"))?;
+        let scale = vector3(&transform["local_scale"], &format!("bone {index} local scale"))?;
+        let parent = if let (Some(file), Some(path_id)) = (
+            transform["parent"]["file_path"].as_str(),
+            transform["parent"]["path_id"].as_i64(),
+        ) {
+            let parent_key = (normalized(file), path_id);
+            Some(*bone_indices.get(&parent_key).ok_or_else(|| {
+                format!("bone {index} has a parent Transform outside m_Bones; refusing to emit an incorrect local hierarchy")
+            })?)
+        } else {
+            None
+        };
+        joints.push(UnityGltfJoint {
+            name: owner["name"].as_str().filter(|name| !name.is_empty())
+                .map(str::to_owned).unwrap_or_else(|| format!("bone_{index}")),
+            translation,
+            rotation,
+            scale,
+            parent,
+        });
+    }
+    let renderer_name = component["kind"].as_str().unwrap_or("UnitySkin");
+    Ok(UnityGltfSkin {
+        name: Some(renderer_name.to_owned()),
+        joints,
+        inverse_bind_matrices: bind_poses.to_vec(),
     })
 }
 
