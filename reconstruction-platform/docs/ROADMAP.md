@@ -10,7 +10,7 @@
 - [x] Intégration de l'inspection binaire bornée dans le rapport global d'analyse d'une installation.
 - [ ] Détection multi-fichiers des versions de moteurs et des backends réellement utilisés, avec preuves croisées.
 - [ ] Analyse des architectures fat/universal Mach-O et des exécutables multi-architecture.
-- [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles de fonctions, point d'entrée de secours, cibles des branchements directs et limites explicites.
+- [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.
 - [ ] Décodeurs ARM/ARM64/MIPS et autres architectures ; analyse multi-architecture des exécutables Mach-O universels.
 - [ ] Graphe de flot de contrôle, références croisées d'appels et récupération de fonctions pour les binaires dépouillés/optimisés.
 
