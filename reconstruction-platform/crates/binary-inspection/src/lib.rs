@@ -40,6 +40,18 @@ pub struct BinarySymbol {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BinaryImport {
+    pub library: String,
+    pub symbol: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BinaryExport {
+    pub name: String,
+    pub address: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct TechnologyEvidence {
     pub category: String,
     pub technology: String,
@@ -58,6 +70,10 @@ pub struct BinaryInspection {
     pub endianness: String,
     pub sections: Vec<BinarySection>,
     pub symbols: Vec<BinarySymbol>,
+    pub imports: Vec<BinaryImport>,
+    pub exports: Vec<BinaryExport>,
+    pub build_id: Option<String>,
+    pub pdb_path: Option<String>,
     pub technology_evidence: Vec<TechnologyEvidence>,
     pub limitations: Vec<String>,
 }
@@ -171,7 +187,62 @@ pub fn inspect_binary_bytes(
     });
     symbols.dedup();
 
+    let imports = file.imports().unwrap_or_default().into_iter()
+        .take(MAX_SYMBOLS)
+        .map(|import| BinaryImport {
+            library: String::from_utf8_lossy(import.library()).into_owned(),
+            symbol: String::from_utf8_lossy(import.name()).into_owned(),
+        })
+        .collect::<Vec<_>>();
+    let exports = file.exports().unwrap_or_default().into_iter()
+        .take(MAX_SYMBOLS)
+        .map(|export| BinaryExport {
+            name: String::from_utf8_lossy(export.name()).into_owned(),
+            address: export.address(),
+        })
+        .collect::<Vec<_>>();
+    let build_id = file.build_id().ok().flatten().map(|bytes| {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+    });
+    let pdb_path = file.pdb_info().ok().flatten()
+        .map(|info| String::from_utf8_lossy(info.path()).into_owned());
+
     let mut technology_evidence = Vec::new();
+    for import in &imports {
+        let library = import.library.to_ascii_lowercase();
+        let matched = if library.contains("d3d12") {
+            Some(("graphics_api", "Direct3D 12", "high"))
+        } else if library.contains("d3d11") {
+            Some(("graphics_api", "Direct3D 11", "high"))
+        } else if library.contains("d3d9") {
+            Some(("graphics_api", "Direct3D 9", "high"))
+        } else if library.contains("vulkan") {
+            Some(("graphics_api", "Vulkan", "high"))
+        } else if library.contains("opengl") || library == "libgl.so" {
+            Some(("graphics_api", "OpenGL", "high"))
+        } else if library.contains("fmod") {
+            Some(("audio", "FMOD", "high"))
+        } else if library.contains("physx") {
+            Some(("physics", "PhysX", "high"))
+        } else if library.contains("havok") {
+            Some(("physics", "Havok", "high"))
+        } else {
+            None
+        };
+        if let Some((category, technology, confidence)) = matched {
+            if !technology_evidence.iter().any(|e: &TechnologyEvidence| e.technology == technology && e.marker == import.library) {
+                technology_evidence.push(TechnologyEvidence {
+                    category: category.to_owned(),
+                    technology: technology.to_owned(),
+                    marker: import.library.clone(),
+                    offset: 0,
+                    confidence: confidence.to_owned(),
+                });
+            }
+        }
+        if technology_evidence.len() >= MAX_EVIDENCE { break; }
+    }
+
     for (category, technology, marker, confidence) in MARKERS {
         if technology_evidence.len() >= MAX_EVIDENCE {
             break;
@@ -194,6 +265,12 @@ pub fn inspect_binary_bytes(
     if symbols.len() >= MAX_SYMBOLS {
         limitations.push(format!("symbol output capped at {MAX_SYMBOLS} entries"));
     }
+    if imports.len() == MAX_SYMBOLS {
+        limitations.push(format!("import output capped at {MAX_SYMBOLS} entries"));
+    }
+    if exports.len() == MAX_SYMBOLS {
+        limitations.push(format!("export output capped at {MAX_SYMBOLS} entries"));
+    }
     if technology_evidence.is_empty() {
         limitations.push("no known engine/runtime/API marker found in the executable bytes; absence is not proof of incompatibility".into());
     }
@@ -209,6 +286,10 @@ pub fn inspect_binary_bytes(
         endianness: if file.is_little_endian() { "little" } else { "big" }.to_owned(),
         sections,
         symbols,
+        imports,
+        exports,
+        build_id,
+        pdb_path,
         technology_evidence,
         limitations,
     })
