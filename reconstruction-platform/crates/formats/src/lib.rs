@@ -701,6 +701,9 @@ mod tests {
         bytes.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&(info.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&2_u32.to_be_bytes());
+        // Unity 2022 aligns the data section to a 16-byte boundary even in format v6.
+        let aligned_header_end = (bytes.len() + 15) & !15;
+        bytes.resize(aligned_header_end, 0);
         bytes.extend_from_slice(&compressed);
         bytes.extend_from_slice(b"DATA");
         let size = bytes.len() as u64;
