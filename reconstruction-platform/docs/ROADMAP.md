@@ -49,7 +49,8 @@
 - [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
 - [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
 - [x] Extraction des propriétés Material Unity (couleurs, floats, noms de slots), approximation PBR (base color, metallic, roughness, émission, alpha cutoff), conservation des propriétés originales et association des slots MeshRenderer/SkinnedMeshRenderer aux Materials.
-- [ ] Traduction des shaders Unity (ShaderLab/HLSL) et intégration des textures converties dans des matériaux glTF complets.
+- [x] Conversion des Texture2D externes prises en charge en PNG et liaison glTF des slots base color, metallic/roughness, normal, emissive et occlusion dans les matériaux Unity exportés.
+- [ ] Payloads Texture2D inline et formats non pris en charge ; traduction des shaders Unity (ShaderLab/HLSL) et mapping de leurs propriétés spécifiques.
 - [ ] Conservation des textes, polices, marqueurs audio et animations.
 - [ ] Analyse comportementale reproductible.
 - [ ] Génération Rust assistée par IA locale, isolée et validée.
