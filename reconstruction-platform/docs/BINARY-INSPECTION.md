@@ -26,7 +26,7 @@ La commande produit un rapport JSON contenant :
 
 ## Désassemblage x86/x86-64
 
-La crate `reconstruction-disassembly` et la commande CLI dédiée décodent les sections de code PE/ELF/Mach-O en instructions x86/x86-64, avec formatage Intel. Les débuts de fonctions proviennent des symboles de code ; pour un binaire dépouillé, le point d'entrée constitue uniquement un point de départ de secours. Les instructions incluent adresse virtuelle, octets, mnémonique, opérandes, type de flot et cible directe lorsqu'elle est encodée.
+La crate `reconstruction-disassembly` et la commande CLI dédiée décodent les sections de code PE/ELF/Mach-O en instructions x86/x86-64, avec formatage Intel. Les débuts de fonctions proviennent des symboles statiques et dynamiques de code ; pour un binaire dépouillé, le point d'entrée constitue uniquement un point de départ de secours. Les plages de symboles sont bornées par le symbole suivant. Les instructions incluent adresse virtuelle, octets, mnémonique, opérandes, type de flot et cible directe lorsqu'elle est encodée. Le rapport relie ces cibles aux plages des fonctions récupérées et expose les références directes avec leur type (appel, branchement conditionnel ou inconditionnel).
 
 Commande :
 
@@ -45,7 +45,7 @@ Limites appliquées : 512 Mio par fichier, 128 Mio par section de code, 4 096 fo
 - Les imports et exports sont limités à 8 192 entrées chacun.
 - Les dépendances chargées dynamiquement, binaires dépouillés de symboles et chaînes obfusquées peuvent ne pas être détectés.
 - Le désassembleur actuel ne prend en charge que x86/x86-64 little-endian. ARM/ARM64, MIPS et les autres architectures restent à implémenter.
-- Les fonctions sont récupérées à partir des symboles lorsqu'ils existent ; les exécutables dépouillés ne donnent qu'un point d'entrée de secours. Le graphe de flot de contrôle et les références croisées restent à faire.
+- Les fonctions sont récupérées à partir des symboles lorsqu'ils existent ; les exécutables dépouillés ne donnent qu'un point d'entrée de secours. Le graphe complet de flot de contrôle, le parcours récursif des blocs et les références indirectes restent à faire.
 - Le désassemblage linéaire peut interpréter des données intégrées dans une section de code comme des instructions.
 
 L'inspection utilise le parseur Rust `object`, qui fournit une API unifiée de lecture des formats PE/COFF, ELF et Mach-O. Le décodage x86/x86-64 utilise `iced-x86` ; les autres architectures nécessitent des décodeurs spécialisés.
