@@ -10,6 +10,9 @@ pub use unity_payload::{scan_unity_object_references, UnityObjectProperty, Unity
 mod unity_texture;
 pub use unity_texture::{decode_unity_texture_rgba8, UnityTextureError};
 
+mod unity_mesh;
+pub use unity_mesh::{decode_unity_mesh, encode_unity_mesh_gltf, UnityDecodedMesh, UnityGltfAsset, UnityMeshDecodeInput, UnityMeshError, UnityMeshPrimitive, UnityMeshSubMesh, UnityMeshVertexChannel, UnityMeshVertexFormat, UnityMeshVertexStream};
+
 
 use serde::{Deserialize, Serialize};
 use std::{
