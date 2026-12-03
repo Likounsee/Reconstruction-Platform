@@ -15,8 +15,13 @@
 - [ ] Éligibilité DRM/anti-cheat explicite et documentée, sans contournement.
 - [ ] Extracteurs BSA, BA2, Unreal PAK et VPK.
 - [x] Inspection bornée des headers Unity SerializedFile classiques v9-v21 et modernes v22+, avec lecture du préfixe metadata.
-- [x] Index des types et des objets SerializedFile Unity v19-v26 ; offsets et tailles des payloads validés, blobs TypeTree ignorés avec limites strictes ; commandes CLI dédiées.
-- [ ] Décodage complet des nœuds TypeTree, MonoScript, références externes, SerializeReference, sous-arbres partagés et payloads d'objets.
+- [x] Index des types et objets SerializedFile Unity v19-v26 ; PathID, offsets et tailles de payload validés.
+- [x] Décodage des nœuds TypeTree v19-v26, chaînes locales, scriptID et dépendances de types ; validation des blobs et limites mémoire.
+- [x] Lecture des références MonoScript, références externes, tables SerializeReference et entrées de sous-arbres partagés Unity 6.7.
+- [x] Extraction bornée d'un payload d'objet Unity par PathID (256 Mio maximum), sans exécution ni interprétation du contenu.
+- [x] Index normalisé des fichiers SerializedFile, objets et dépendances externes, avec résolution locale des chemins quand elle est non ambiguë.
+- [ ] Résolution complète de la table des chaînes communes Unity et interprétation des blobs de sous-arbres partagés externalisés.
+- [ ] Décodage sémantique des payloads (PPtr, tableaux, structures, SerializeReference) et graphe de références objet-à-objet.
 - [ ] Gestionnaire d'outils avec allowlist, hash/signature et sandbox.
 - [ ] Interface GhostEngine 2D et mesure du poids inférieur à 50 Mo.
 
