@@ -52,7 +52,9 @@ TypeTrees to extract PPtr references from supported primitive, structure,
 array, string, and typeless-data layouts. `index-unity` adds deterministic
 object-to-object edges and resolves targets only when both the external file
 and target PathID are present in the scanned installation. Unsupported payload
-shapes are reported per object rather than silently treated as decoded.
+shapes are reported per object rather than silently treated as decoded. Unity 6.7+
+MonoBehaviour payloads are conservatively skipped because their SerializeReference
+registry can precede script fields without a corresponding TypeTree node.
 Complete SerializeReference registry decoding, scene hierarchy reconstruction,
 resource conversion, gameplay reconstruction, and playable game output remain
 future work. This is still a partial parser, not full Unity asset compatibility.
