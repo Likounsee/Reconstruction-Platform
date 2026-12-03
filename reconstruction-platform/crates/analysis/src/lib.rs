@@ -357,6 +357,16 @@ pub struct UnityPrefabInstanceNode {
     pub unresolved_references: Vec<UnityAssetObjectDependency>,
 }
 
+/// A stripped Unity object mapped back to its source-prefab object and owning PrefabInstance.
+/// The mapping is emitted only when both PPtrs resolve to indexed objects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityPrefabObjectMapping {
+    pub instance_object: UnityAssetObjectReference,
+    pub source_object: UnityAssetObjectReference,
+    pub prefab_instance: UnityAssetObjectReference,
+    pub class_id: Option<i32>,
+}
+
 /// Explicit scene roots read from Unity's SceneRoots serialized object (ClassID 1660057539).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitySceneRootNode {
@@ -379,6 +389,7 @@ pub struct UnityAssetGraph {
     pub components: Vec<UnityComponentNode>,
     pub scene_roots: Vec<UnitySceneRootNode>,
     pub prefab_instances: Vec<UnityPrefabInstanceNode>,
+    pub prefab_object_mappings: Vec<UnityPrefabObjectMapping>,
     pub resources: Vec<UnityResourceNode>,
     pub hierarchy_warnings: Vec<String>,
     pub warnings: Vec<String>,
@@ -971,6 +982,58 @@ fn prefab_array_index(path: &str, prefix: &str, suffix: &str) -> Option<usize> {
     index.parse().ok()
 }
 
+fn build_unity_prefab_object_mappings(
+    objects: &[UnityAssetObjectNode],
+    dependencies: &[UnityAssetObjectDependency],
+) -> Vec<UnityPrefabObjectMapping> {
+    let object_index = objects.iter()
+        .map(|object| ((normalize_asset_path(&object.file_path), object.path_id), object))
+        .collect::<BTreeMap<_, _>>();
+    let mut edges_by_object = BTreeMap::<(String, i64), Vec<&UnityAssetObjectDependency>>::new();
+    for edge in dependencies {
+        edges_by_object.entry((normalize_asset_path(&edge.source_file), edge.source_path_id))
+            .or_default().push(edge);
+    }
+    let mut mappings = Vec::new();
+    for object in objects {
+        let key = (normalize_asset_path(&object.file_path), object.path_id);
+        let Some(edges) = edges_by_object.get(&key) else { continue };
+        let source = edges.iter().find(|edge| edge.property_path == "m_CorrespondingSourceObject");
+        let instance = edges.iter().find(|edge| edge.property_path == "m_PrefabInstance");
+        let (Some(source), Some(instance)) = (source, instance) else { continue };
+        if !source.target_resolved || !instance.target_resolved { continue; }
+        let (Some(source_path), Some(instance_path)) =
+            (source.target_file_path.as_ref(), instance.target_file_path.as_ref()) else { continue };
+        let source_key = (normalize_asset_path(source_path), source.target_path_id);
+        let instance_key = (normalize_asset_path(instance_path), instance.target_path_id);
+        if !object_index.contains_key(&source_key)
+            || object_index.get(&instance_key).is_none_or(|target| target.class_id != Some(1001))
+        {
+            continue;
+        }
+        mappings.push(UnityPrefabObjectMapping {
+            instance_object: UnityAssetObjectReference {
+                file_path: object.file_path.clone(), path_id: object.path_id,
+            },
+            source_object: UnityAssetObjectReference {
+                file_path: source_path.clone(), path_id: source.target_path_id,
+            },
+            prefab_instance: UnityAssetObjectReference {
+                file_path: instance_path.clone(), path_id: instance.target_path_id,
+            },
+            class_id: object.class_id,
+        });
+    }
+    mappings.sort_by(|a, b| {
+        normalize_asset_path(&a.prefab_instance.file_path)
+            .cmp(&normalize_asset_path(&b.prefab_instance.file_path))
+            .then_with(|| a.prefab_instance.path_id.cmp(&b.prefab_instance.path_id))
+            .then_with(|| normalize_asset_path(&a.source_object.file_path).cmp(&normalize_asset_path(&b.source_object.file_path)))
+            .then_with(|| a.source_object.path_id.cmp(&b.source_object.path_id))
+    });
+    mappings
+}
+
 fn build_unity_prefab_instances(
     objects: &[UnityAssetObjectNode],
     dependencies: &[UnityAssetObjectDependency],
@@ -1268,6 +1331,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     hierarchy_warnings.sort();
     let components = build_unity_component_nodes(&objects, &object_dependencies);
     let prefab_instances = build_unity_prefab_instances(&objects, &object_dependencies);
+    let prefab_object_mappings = build_unity_prefab_object_mappings(&objects, &object_dependencies);
     let resources = build_unity_resource_nodes(&objects, &object_dependencies);
 
     warnings.sort();
@@ -1281,6 +1345,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         components,
         scene_roots,
         prefab_instances,
+        prefab_object_mappings,
         resources,
         hierarchy_warnings,
         warnings,
@@ -1635,6 +1700,44 @@ mod tests {
         bytes[40] = 0;
         bytes.extend_from_slice(&metadata);
         bytes
+    }
+
+    #[test]
+    fn maps_stripped_prefab_objects_to_source_and_prefab_instance() {
+        let objects = vec![
+            UnityAssetObjectNode {
+                file_path: "Assets/source.prefab".into(), path_id: 10,
+                class_id: Some(1), type_index: 0, type_name: Some("GameObject".into()),
+                script_type_index: None, script_id: None, type_tree_format_version: None,
+                payload_offset: 0, payload_size: 0, properties: Vec::new(),
+            },
+            UnityAssetObjectNode {
+                file_path: "Assets/level0".into(), path_id: 20,
+                class_id: Some(1), type_index: 0, type_name: Some("GameObject".into()),
+                script_type_index: None, script_id: None, type_tree_format_version: None,
+                payload_offset: 0, payload_size: 0, properties: Vec::new(),
+            },
+            UnityAssetObjectNode {
+                file_path: "Assets/level0".into(), path_id: 30,
+                class_id: Some(1001), type_index: 0, type_name: Some("PrefabInstance".into()),
+                script_type_index: None, script_id: None, type_tree_format_version: None,
+                payload_offset: 0, payload_size: 0, properties: Vec::new(),
+            },
+        ];
+        let edge = |property_path: &str, target_file_path: &str, target_path_id| UnityAssetObjectDependency {
+            source_file: "Assets/level0".into(), source_path_id: 20,
+            property_path: property_path.into(), target_file_id: 1,
+            target_file_path: Some(target_file_path.into()), target_path_id,
+            target_resolved: true,
+        };
+        let mappings = build_unity_prefab_object_mappings(&objects, &[
+            edge("m_CorrespondingSourceObject", "Assets/source.prefab", 10),
+            edge("m_PrefabInstance", "Assets/level0", 30),
+        ]);
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].instance_object.path_id, 20);
+        assert_eq!(mappings[0].source_object.path_id, 10);
+        assert_eq!(mappings[0].prefab_instance.path_id, 30);
     }
 
     #[test]
