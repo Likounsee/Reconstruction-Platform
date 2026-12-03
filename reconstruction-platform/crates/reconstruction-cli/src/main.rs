@@ -1487,7 +1487,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("reconstruction-texture-{nonce}.png"));
         write_png(&path, 1, 1, &[1, 2, 3, 4]).unwrap();
         let bytes = fs::read(&path).unwrap();
-        assert_eq!(&bytes[..8], b"\\x89PNG\\r\\n\\x1a\\n");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), 13);
         assert_eq!(&bytes[12..16], b"IHDR");
         assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 1);
@@ -1529,7 +1529,8 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"preserve");
         fs::remove_file(path).unwrap();
     }
-}\n}
+}
+}
 
 fn main() -> ExitCode {
     match run() {
