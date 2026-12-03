@@ -472,9 +472,11 @@ mod tests {
     #[test]
     fn inspects_godot_pck_v3_metadata() {
         let mut bytes = b"GDPC".to_vec();
-        for value in [3_u32, 4, 3, 1, 0, 64, 128] {
+        for value in [3_u32, 4, 3, 1, 0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
+        bytes.extend_from_slice(&64_u64.to_le_bytes());
+        bytes.extend_from_slice(&128_u64.to_le_bytes());
         bytes.resize(256, 0);
         bytes[128..132].copy_from_slice(&0_u32.to_le_bytes());
         let path = temp_file("godot", &bytes);
