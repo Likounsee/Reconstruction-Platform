@@ -674,16 +674,27 @@ fn build_unity_component_nodes(
         });
     }
 
+    // Build the reverse edge index once. Re-scanning every edge for every
+    // component would turn large scenes into O(components * references) work.
+    let mut references_by_object =
+        BTreeMap::<(String, i64), Vec<UnityAssetObjectDependency>>::new();
+    for dependency in dependencies {
+        references_by_object
+            .entry((
+                normalize_asset_path(&dependency.source_file),
+                dependency.source_path_id,
+            ))
+            .or_default()
+            .push(dependency.clone());
+    }
+
     let mut result = Vec::new();
     for ((normalized_path, path_id), component_owners) in owners {
-        let Some(object) = object_index.get(&(normalized_path, path_id)) else { continue };
-        let references = dependencies.iter()
-            .filter(|edge| {
-                normalize_asset_path(&edge.source_file) == normalize_asset_path(&object.file_path)
-                    && edge.source_path_id == object.path_id
-            })
+        let Some(object) = object_index.get(&(normalized_path.clone(), path_id)) else { continue };
+        let references = references_by_object
+            .get(&(normalized_path, path_id))
             .cloned()
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
         let kind = unity_component_kind(object.class_id, object.type_name.as_deref());
         let enabled = unity_property_bool(&object.properties, "m_Enabled");
         for owner in component_owners {
