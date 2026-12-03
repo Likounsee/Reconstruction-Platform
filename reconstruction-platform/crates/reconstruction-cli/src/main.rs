@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use reconstruction_analysis::{analyze_installation, AnalysisReport};
+use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, ExtractionOptions, FormatInspection};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
@@ -48,6 +48,11 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Index Unity SerializedFiles, objects and external file dependencies in an installation.
+    IndexUnity {
+        #[arg(long)]
+        path: PathBuf,
     },
     /// Discover locally installed games from supported platform manifests.
     Discover,
@@ -139,6 +144,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 FormatInspection::UnityFs(_) => extract_unityfs(path, output, &ExtractionOptions::default())?,
             };
             print_json(&report)?;
+        }
+        Command::IndexUnity { path } => {
+            let inventory = scan_installation(
+                path,
+                &ScanOptions { max_files: 1_000_000, max_depth: 64 },
+            )?;
+            let graph = build_unity_asset_graph(&inventory);
+            print_json(&graph)?;
         }
         Command::Discover => {
             let candidates = discover_installations();
