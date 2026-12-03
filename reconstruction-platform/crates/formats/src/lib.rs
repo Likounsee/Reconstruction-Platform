@@ -783,6 +783,12 @@ fn decode_unityfs_lzma_block(compressed: &[u8], uncompressed_size: usize) -> Res
             format: "UnityFS", reason: format!("LZMA block produced {} bytes, expected {uncompressed_size}", output.len()),
         });
     }
+    let (source, buffered) = reader.into_parts();
+    if !buffered.is_empty() || source.position() as usize != compressed[5..].len() {
+        return Err(FormatError::InvalidHeader {
+            format: "UnityFS", reason: "LZMA block contains trailing bytes after the compressed stream".into(),
+        });
+    }
     Ok(output)
 }
 
@@ -809,8 +815,8 @@ fn safe_unityfs_relative_path(raw: &str) -> Result<PathBuf, FormatError> {
     Ok(output)
 }
 
-/// Extracts UnityFS nodes from raw and LZ4/LZ4HC blocks into a new staging directory.
-/// LZMA, LZHAM, encrypted bundles and unknown block compression modes are rejected.
+/// Extracts UnityFS nodes from raw, LZMA, LZ4 and LZ4HC blocks into a new staging directory.
+/// LZHAM, encrypted bundles and unknown block compression modes are rejected.
 pub fn extract_unityfs(
     bundle_path: impl AsRef<Path>,
     output_directory: impl AsRef<Path>,
@@ -1198,6 +1204,25 @@ mod tests {
             fs::remove_dir_all(output).unwrap();
             fs::remove_file(bundle).unwrap();
         }
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_after_unityfs_lzma_stream() {
+        use std::io::Write as _;
+        let options = lzma_rust2::LzmaOptions::with_preset(2);
+        let mut writer = lzma_rust2::LzmaWriter::new_no_header(Vec::new(), &options, true).unwrap();
+        let properties = writer.props();
+        writer.write_all(b"DATA").unwrap();
+        let raw = writer.finish().unwrap();
+        let mut stream = vec![properties];
+        stream.extend_from_slice(&options.dict_size.to_le_bytes());
+        stream.extend_from_slice(&raw);
+        stream.extend_from_slice(b"TRAILER");
+
+        assert!(matches!(
+            decode_unityfs_lzma_block(&stream, 4),
+            Err(FormatError::InvalidHeader { .. })
+        ));
     }
 
     #[test]
