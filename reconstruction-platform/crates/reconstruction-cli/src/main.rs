@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
+use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, BinaryInspectionError, MAX_BINARY_SIZE};
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
-use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
+use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
 use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
 #[derive(Parser)]
@@ -169,7 +170,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let playbook = decode_playbook(&bytes)?;
             println!("valid Playbook: {}", playbook.id);
         }
-        Command::InspectFormat { path } => {
+        Command::InspectBinary { path } => {\n            let inspection = inspect_binary(path)?;\n            print_json(&inspection)?;\n        }\n        Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
             print_json(&inspection)?;
         }
