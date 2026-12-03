@@ -61,7 +61,7 @@ pub struct UnityObjectReferenceScan {
     pub warning: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnityReferenceScan {
     pub unity_version: String,
     pub objects: Vec<UnityObjectReferenceScan>,
