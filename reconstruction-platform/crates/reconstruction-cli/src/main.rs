@@ -1941,14 +1941,16 @@ fn build_unity_skinned_mesh_bindings(
     let normalized = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
     let reference = |edge: &reconstruction_analysis::UnityAssetObjectDependency| {
         let target_file = edge.target_file_path.as_deref();
-        let owners = target_file.map(|file| {
-            game_objects.iter().filter(|game_object| {
+        let owners = if edge.target_resolved {
+            target_file.map(|file| game_objects.iter().filter(|game_object| {
                 game_object.transform.as_ref().is_some_and(|transform| {
                     normalized(&transform.file_path) == normalized(file)
                         && transform.path_id == edge.target_path_id
                 })
-            }).collect::<Vec<_>>()
-        }).unwrap_or_default();
+            }).collect::<Vec<_>>()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let owner = if owners.len() == 1 {
             let value = owners[0];
             serde_json::json!({
@@ -1966,10 +1968,14 @@ fn build_unity_skinned_mesh_bindings(
             },
             "resolved": edge.target_resolved,
             "game_object": owner,
-            "game_object_resolution": match owners.len() {
-                1 => "unique",
-                0 => "not_found",
-                _ => "ambiguous",
+            "game_object_resolution": if !edge.target_resolved {
+                "unresolved"
+            } else {
+                match owners.len() {
+                    1 => "unique",
+                    0 => "not_found",
+                    _ => "ambiguous",
+                }
             }
         })
     };
@@ -1990,7 +1996,11 @@ fn build_unity_skinned_mesh_bindings(
     bones.sort_by_key(|bone| bone["index"].as_u64().unwrap_or(u64::MAX));
     let mesh = component.references.iter()
         .find(|edge| edge.property_path == "m_Mesh")
-        .map(reference);
+        .map(|edge| serde_json::json!({
+            "file_path": edge.target_file_path,
+            "path_id": edge.target_path_id,
+            "resolved": edge.target_resolved
+        }));
     serde_json::json!({
         "renderer_file": component.file_path,
         "renderer_path_id": component.path_id,
@@ -2739,7 +2749,7 @@ mod tests {
         assert_eq!(output["bones"][0]["game_object_resolution"], "unique");
         assert_eq!(output["bones"][1]["resolved"], false);
         assert_eq!(output["bones"][1]["game_object_resolution"], "not_found");
-        assert_eq!(output["mesh"]["transform"]["path_id"], 90);
+        assert_eq!(output["mesh"]["path_id"], 90);
     }
 
     #[test]
