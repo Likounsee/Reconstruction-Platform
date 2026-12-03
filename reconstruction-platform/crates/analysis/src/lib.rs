@@ -1,7 +1,7 @@
 //! Evidence-based, best-effort engine identification from a local file inventory.
 //! This crate never executes game files or assumes a format from an extension alone.
 
-use reconstruction_scanner::{FileKind, InventoryEntry, InventoryReport};
+use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -103,6 +103,13 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
             continue;
         }
         let name = path.rsplit('/').next().unwrap_or(&path);
+
+        match entry.signature {
+            FileSignature::UnityFs => unity.add(&entry.relative_path, "UnityFS binary container signature", 85),
+            FileSignature::GodotPck => godot.add(&entry.relative_path, "Godot PCK binary signature", 85),
+            FileSignature::ValveVpk => source.add(&entry.relative_path, "Valve VPK binary signature (engine family needs corroboration)", 30),
+            _ => {}
+        }
 
         // Unreal Engine: explicit engine build/runtime markers are strong;
         // package containers alone are only supporting evidence.
@@ -223,6 +230,7 @@ mod tests {
             size_bytes: 1,
             sha256: "0".repeat(64),
             kind,
+            signature: FileSignature::Unknown,
         }
     }
 
