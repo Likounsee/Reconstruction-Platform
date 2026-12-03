@@ -268,9 +268,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 let integer_property = |name: &str| resource.properties.iter()
                     .find(|property| property.property_path == name)
-                    .and_then(|property| match property.value {
-                        reconstruction_formats::UnityScalarValue::Signed(value) if value >= 0 => Some(value as u64),
-                        reconstruction_formats::UnityScalarValue::Unsigned(value) => Some(value),
+                     .and_then(|property| match &property.value {
+                        reconstruction_formats::UnityScalarValue::Signed(value) if *value >= 0 => Some(*value as u64),
+                        reconstruction_formats::UnityScalarValue::Unsigned(value) => Some(*value),
                         _ => None,
                     });
                 let stream_path = string_property("m_StreamData.path");
@@ -343,7 +343,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .and_then(|name| name.to_str()).unwrap_or("unity"),
                         resource.path_id,
                         resource.kind
-                    ).replace(['/', '\\', ':'], "_");
+                    ).chars().map(|ch| if matches!(ch, '/' | '\\' | ':') { '_' } else { ch }).collect::<String>();
                     let destination = output.join(&output_name);
                     let mut target = fs::OpenOptions::new().write(true).create_new(true).open(&destination)?;
                     let mut limited = file.take(size_value);
