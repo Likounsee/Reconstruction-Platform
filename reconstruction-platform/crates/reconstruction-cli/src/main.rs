@@ -73,6 +73,13 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Convert supported Unity Mesh objects directly to glTF 2.0 plus one binary buffer per Mesh.
+    ExportUnityMeshes {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Export bounded Unity Texture2D/AudioClip external stream payloads without decoding them.
     ExportUnityStreams {
         #[arg(long)]
@@ -249,6 +256,104 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut manifest_file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
             manifest_file.write_all(&bytes)?;
             println!("exported {} resource records; manifest: {}", manifest.len(), manifest_path.display());
+        }
+        Command::ExportUnityMeshes { path, output } => {
+            let inventory = scan_installation(
+                &path,
+                &ScanOptions { max_files: 1_000_000, max_depth: 64 },
+            )?;
+            let graph = build_unity_asset_graph(&inventory);
+            let root = fs::canonicalize(&inventory.root)?;
+            fs::create_dir_all(&output)?;
+            #[derive(serde::Serialize)]
+            struct MeshExport<'a> {
+                file_path: &'a str,
+                path_id: i64,
+                output_directory: Option<String>,
+                vertex_count: Option<usize>,
+                primitive_count: Option<usize>,
+                error: Option<String>,
+            }
+            let mut manifest = Vec::new();
+            for resource in &graph.resources {
+                if resource.kind != reconstruction_analysis::UnityResourceKind::Mesh {
+                    continue;
+                }
+                let mut record = MeshExport {
+                    file_path: &resource.file_path,
+                    path_id: resource.path_id,
+                    output_directory: None,
+                    vertex_count: None,
+                    primitive_count: None,
+                    error: None,
+                };
+                let source = root.join(&resource.file_path);
+                let canonical_source = match fs::canonicalize(&source) {
+                    Ok(value) if value.starts_with(&root) => value,
+                    Ok(_) => {
+                        record.error = Some("Mesh source resolves outside the game installation".into());
+                        manifest.push(record);
+                        continue;
+                    }
+                    Err(error) => {
+                        record.error = Some(format!("cannot resolve Mesh source: {error}"));
+                        manifest.push(record);
+                        continue;
+                    }
+                };
+                let decoded = match decode_unity_mesh_serialized_object(&canonical_source, resource.path_id) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        record.error = Some(error.to_string());
+                        manifest.push(record);
+                        continue;
+                    }
+                };
+                let asset = match encode_unity_mesh_gltf(&decoded) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        record.error = Some(error.to_string());
+                        manifest.push(record);
+                        continue;
+                    }
+                };
+                let basename = Path::new(&resource.file_path)
+                    .file_name().and_then(|name| name.to_str()).unwrap_or("unity-mesh");
+                let safe_basename = basename.chars()
+                    .map(|character| if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') { character } else { '_' })
+                    .collect::<String>();
+                let directory_name = format!("{safe_basename}-{}", resource.path_id);
+                let mesh_directory = output.join(&directory_name);
+                if let Err(error) = fs::create_dir(&mesh_directory) {
+                    record.error = Some(format!("cannot create per-Mesh output directory: {error}"));
+                    manifest.push(record);
+                    continue;
+                }
+                let write_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                    let mut binary = fs::OpenOptions::new().write(true).create_new(true).open(mesh_directory.join("mesh.bin"))?;
+                    binary.write_all(&asset.binary)?;
+                    binary.flush()?;
+                    let mut document = fs::OpenOptions::new().write(true).create_new(true).open(mesh_directory.join("mesh.gltf"))?;
+                    document.write_all(asset.json.as_bytes())?;
+                    document.flush()?;
+                    Ok(())
+                })();
+                match write_result {
+                    Ok(()) => {
+                        record.output_directory = Some(directory_name);
+                        record.vertex_count = Some(decoded.positions.len());
+                        record.primitive_count = Some(decoded.primitives.len());
+                    }
+                    Err(error) => record.error = Some(error.to_string()),
+                }
+                manifest.push(record);
+            }
+            let manifest_path = output.join("unity-mesh-conversion.json");
+            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            let mut manifest_file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+            manifest_file.write_all(&bytes)?;
+            manifest_file.flush()?;
+            println!("processed {} Unity Mesh resources -> {}", manifest.len(), output.display());
         }
         Command::ExportUnityMeshes { path, output } => {
             let inventory = scan_installation(
