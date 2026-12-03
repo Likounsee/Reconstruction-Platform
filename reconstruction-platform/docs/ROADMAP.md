@@ -37,7 +37,9 @@
 - [x] Application isolée des overrides scalaires ciblant les composants indexés : chaque PrefabInstance reçoit une copie locale des propriétés modifiées, sans altérer les composants sources partagés.
 - [x] Application des overrides scalaires pris en charge aux GameObjects (`m_Name`, `m_Layer`, `m_TagString`, `m_IsActive`) et Transform (`m_LocalPosition`, `m_LocalRotation`, `m_LocalScale`) via des overlays indépendants par instance.
 - [x] Export des opérations Prefab d'ajout/suppression avec résolution des références vers les composants et GameObjects indexés ; les opérations restent décrites comme directives et ne sont pas encore fusionnées dans une hiérarchie instanciée.
-- [ ] Interprétation complète des overrides de Prefab : mapping source→instance fiable, résolution/application des PPtr, autres propriétés et types, fusion effective des ajouts/suppressions, puis reconstruction des variantes et Prefabs imbriqués.
+- [x] Validation des PPtr d'overrides et des références Prefab : chaque cible résolue est reliée à l'objet indexé ; les cibles absentes restent explicitement marquées non résolues et ne sont jamais déclarées valides par défaut.
+- [x] Conservation exhaustive des directives d'ajout/suppression, y compris les références non résolues, sans les faire disparaître de l'export.
+- [ ] Interprétation complète des overrides de Prefab : mapping source→instance fiable, application effective des PPtr, autres propriétés et types, fusion effective des ajouts/suppressions, puis reconstruction des variantes et Prefabs imbriqués.
 - [x] Index typé des composants attachés aux GameObjects (Transform, MeshRenderer, Camera, Light, AudioSource, Rigidbody, colliders, Animator, etc.), avec propriétés décodées et références d'assets résolues ou signalées.
 - [ ] Couverture complète des formes de payload (map, SerializeReference registry Unity 6.7, types inconnus) et interprétation des blobs de sous-arbres partagés externalisés.
 - [ ] Gestionnaire d'outils avec allowlist, hash/signature et sandbox.
