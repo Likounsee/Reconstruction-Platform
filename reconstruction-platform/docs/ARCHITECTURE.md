@@ -42,6 +42,7 @@ Les crates métier ne dépendent pas de l'interface desktop, de GitHub ou d'un b
 
 - `reconstruction-domain` : identifiants typés, modèles d'installation et machine à états des tâches.
 - `reconstruction-scanner` : découverte best-effort Steam/Epic/GOG, parcours borné et inventaire SHA-256.
+- `reconstruction-binary-inspection` : inspection statique bornée PE/ELF/Mach-O, sections, symboles et premières signatures de technologies ; commande autonome `reconstruction-binary-inspect`.
 - `reconstruction-analysis` : classement heuristique des moteurs avec preuves associées et enrichissement des versions à partir des en-têtes UnityFS/Godot PCK validés ; aucune compatibilité n'est déduite de ce seul classement.
 - `reconstruction-formats` : inspection bornée UnityFS/Godot PCK et extraction en staging des PCK v2-v4 non chiffrés avec vérification MD5, ainsi que des nœuds UnityFS non chiffrés utilisant des blocs bruts/LZMA/LZ4/LZ4HC.
 - `reconstruction-footprints` : Footprints et format binaire des Playbooks.

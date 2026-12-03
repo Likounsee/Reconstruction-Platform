@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain", "crates/footprints", "crates/save-crypto", "crates/scanner", "crates/analysis", "crates/formats", "crates/reconstruction-cli"]
+members = ["crates/domain", "crates/footprints", "crates/save-crypto", "crates/scanner", "crates/analysis", "crates/formats", "crates/reconstruction-cli", "crates/binary-inspection"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

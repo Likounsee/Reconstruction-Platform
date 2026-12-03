@@ -1,6 +1,17 @@
 # Roadmap Technique
 
 ## V1 — Fondations et reconstruction locale
+
+### Analyse binaire universelle
+- [x] Crate dédiée d'inspection statique PE/ELF/Mach-O via un parseur Rust maintenu, sans chargement ni exécution des binaires.
+- [x] Validation structurelle du format, architecture CPU, 32/64 bits, endianness et inventaire borné des sections/symboles.
+- [x] Premières signatures probantes pour moteurs, runtimes, APIs graphiques, audio et physique, avec offsets et niveaux de confiance indicatifs.
+- [ ] Extraction structurée des bibliothèques importées, exports et métadonnées de build par format.
+- [ ] Intégration de l'inspection binaire dans le rapport global d'analyse d'une installation.
+- [ ] Détection multi-fichiers des versions de moteurs et des backends réellement utilisés, avec preuves croisées.
+- [ ] Analyse des architectures fat/universal Mach-O et des exécutables multi-architecture.
+- [ ] Désassemblage multi-architecture, graphe de fonctions et références croisées.
+
 - [x] Workspace Rust Edition 2024 et toolchain verrouillée.
 - [x] Modèles Source/Target Footprint versionnés.
 - [x] Playbook Bincode 2 + Zstandard avec intégrité BLAKE3 et limites.
