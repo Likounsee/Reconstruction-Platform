@@ -82,6 +82,9 @@ pub struct UnityDecodedMesh {
     /// Full skeleton nodes and inverse bind matrices are handled separately.
     pub joints0: Option<Vec<[u16; 4]>>,
     pub weights0: Option<Vec<[f32; 4]>>,
+    /// Unity inverse bind matrices retained in serialized e00..e33 field order.
+    /// They remain metadata until the scene exporter resolves actual bone nodes.
+    pub bind_poses: Vec<[f32; 16]>,
     pub primitives: Vec<UnityMeshPrimitive>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,6 +290,63 @@ fn indexed_property(
     values
 }
 
+fn property_number(value: &UnityScalarValue) -> Option<f32> {
+    let value = match value {
+        UnityScalarValue::Float(value) => *value,
+        UnityScalarValue::Signed(value) => *value as f64,
+        UnityScalarValue::Unsigned(value) => *value as f64,
+        _ => return None,
+    };
+    let value = value as f32;
+    value.is_finite().then_some(value)
+}
+
+/// Read Unity Matrix4x4 arrays without guessing missing fields or matrix order.
+/// The returned components preserve the serialized e00..e33 field order.
+fn decode_unity_bind_poses(properties: &[crate::UnityObjectProperty]) -> Result<Vec<[f32; 16]>, UnityMeshError> {
+    const PREFIX: &str = "m_BindPose.Array.data[";
+    const MAX_BIND_POSES: usize = 65_536;
+    let mut matrices = std::collections::BTreeMap::<usize, [Option<f32>; 16]>::new();
+    for property in properties {
+        let Some(rest) = property.property_path.strip_prefix(PREFIX) else { continue };
+        let Some((index_text, field)) = rest.split_once("].") else { continue };
+        if index_text.is_empty() || !index_text.bytes().all(|byte| byte.is_ascii_digit()) { continue; }
+        let index = index_text.parse::<usize>()
+            .map_err(|_| UnityMeshError::LimitExceeded("bind-pose index overflow".into()))?;
+        if index >= MAX_BIND_POSES {
+            return Err(UnityMeshError::LimitExceeded("bind-pose count exceeds 65536".into()));
+        }
+        let bytes = field.as_bytes();
+        if bytes.len() != 3 || bytes[0] != b'e' || !bytes[1].is_ascii_digit() || !bytes[2].is_ascii_digit() { continue; }
+        let row = usize::from(bytes[1] - b'0');
+        let column = usize::from(bytes[2] - b'0');
+        if row >= 4 || column >= 4 { continue; }
+        let value = property_number(&property.value).ok_or_else(|| {
+            UnityMeshError::InvalidLayout(format!("bind-pose matrix {index} field {field} is not a finite number"))
+        })?;
+        let matrix = matrices.entry(index).or_insert([None; 16]);
+        let slot = row * 4 + column;
+        if matrix[slot].replace(value).is_some() {
+            return Err(UnityMeshError::InvalidLayout(format!("duplicate bind-pose matrix {index} field {field}")));
+        }
+    }
+    if matrices.is_empty() { return Ok(Vec::new()); }
+    let mut result = Vec::with_capacity(matrices.len());
+    for (expected, (index, fields)) in matrices.into_iter().enumerate() {
+        if index != expected {
+            return Err(UnityMeshError::InvalidLayout("bind-pose matrix array contains an index gap".into()));
+        }
+        let mut matrix = [0.0_f32; 16];
+        for (field, value) in fields.into_iter().enumerate() {
+            matrix[field] = value.ok_or_else(|| {
+                UnityMeshError::InvalidLayout(format!("bind-pose matrix {index} is missing component e{}{}", field / 4, field % 4))
+            })?;
+        }
+        result.push(matrix);
+    }
+    Ok(result)
+}
+
 fn binary_property<'a>(data: &'a UnityObjectDecodedData, path: &str) -> Option<&'a [u8]> {
     data.binary_properties.iter()
         .find(|property| property.property_path == path)
@@ -334,7 +394,9 @@ pub fn decode_unity_mesh_serialized_object_with_vertex_data(
 ) -> Result<UnityDecodedMesh, UnityMeshError> {
     let data = read_unity_object_decoded_data(path, path_id)
         .map_err(|error| UnityMeshError::InvalidLayout(format!("Unity object decode failed: {error}")))?;
-    decode_unity_mesh_decoded_data(&data, external_vertex_data)
+    let mut mesh = decode_unity_mesh_decoded_data(&data, external_vertex_data)?;
+    mesh.bind_poses = decode_unity_bind_poses(&data.properties)?;
+    Ok(mesh)
 }
 
 fn decode_unity_mesh_decoded_data(
@@ -596,7 +658,7 @@ pub fn decode_unity_mesh(input: UnityMeshDecodeInput<'_>) -> Result<UnityDecoded
     };
     let primitives = decode_indices(&input)?;
     if primitives.is_empty() { return Err(UnityMeshError::InvalidLayout("no supported non-empty submeshes".into())); }
-    Ok(UnityDecodedMesh { positions, normals, tangents, texcoord0, texcoord1, texcoord2, texcoord3, texcoord4, texcoord5, texcoord6, texcoord7, colors0, joints0, weights0, primitives })
+    Ok(UnityDecodedMesh { positions, normals, tangents, texcoord0, texcoord1, texcoord2, texcoord3, texcoord4, texcoord5, texcoord6, texcoord7, colors0, joints0, weights0, bind_poses: Vec::new(), primitives })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -701,6 +763,7 @@ pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset,
         "asset":{"version":"2.0","generator":"Reconstruction Platform"},
         "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
         "meshes":[{"primitives":primitives}],
+        "extras":{"unityBindPoses":mesh.bind_poses},
         "buffers":[{"uri":"mesh.bin","byteLength":binary.len()}],
         "bufferViews":views,"accessors":accessors
     });
@@ -742,6 +805,24 @@ mod tests {
         assert_eq!(doc["asset"]["version"],"2.0"); assert_eq!(doc["accessors"][0]["count"],3);
         assert_eq!(doc["meshes"][0]["primitives"][0]["mode"],4); assert_eq!(asset.binary.len(),48);
     }
+    #[test]
+    fn decodes_complete_bind_pose_matrices_and_rejects_partial_ones() {
+        let mut properties=Vec::new();
+        for row in 0..4 {
+            for column in 0..4 {
+                properties.push(crate::UnityObjectProperty {
+                    property_path:format!("m_BindPose.Array.data[0].e{row}{column}"),
+                    value:UnityScalarValue::Float(if row==column {1.0} else {0.0}),
+                });
+            }
+        }
+        let matrices=decode_unity_bind_poses(&properties).unwrap();
+        assert_eq!(matrices.len(),1);
+        assert_eq!(matrices[0],[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]);
+        properties.pop();
+        assert!(matches!(decode_unity_bind_poses(&properties),Err(UnityMeshError::InvalidLayout(message)) if message.contains("missing component")));
+    }
+
     #[test]
     fn rejects_incomplete_or_zero_weight_skinning_channels() {
         let (vertices,indices,position_channels,streams,submeshes)=fixture();
