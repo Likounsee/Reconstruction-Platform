@@ -30,6 +30,83 @@ impl Default for ScanOptions {
     fn default() -> Self { Self { max_files: DEFAULT_MAX_FILES, max_depth: DEFAULT_MAX_DEPTH } }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSignature {
+    UnityFs,
+    GodotPck,
+    ValveVpk,
+    BethesdaBsa,
+    BethesdaBa2,
+    QuakePack,
+    Wad,
+    Zip,
+    SevenZip,
+    Rar,
+    Gzip,
+    Zstandard,
+    Sqlite,
+    Pe,
+    Elf,
+    MachO,
+    Png,
+    Jpeg,
+    Dds,
+    Ogg,
+    Riff,
+    Unknown,
+}
+
+fn detect_signature(header: &[u8]) -> FileSignature {
+    if header.starts_with(b"UnityFS") || header.starts_with(b"UnityWeb") || header.starts_with(b"UnityRaw") {
+        FileSignature::UnityFs
+    } else if header.starts_with(b"GDPC") {
+        FileSignature::GodotPck
+    } else if header.starts_with(&[0x34, 0x12, 0xAA, 0x55]) {
+        FileSignature::ValveVpk
+    } else if header.starts_with(b"BSA\\0") {
+        FileSignature::BethesdaBsa
+    } else if header.starts_with(b"BTDX") {
+        FileSignature::BethesdaBa2
+    } else if header.starts_with(b"PACK") {
+        FileSignature::QuakePack
+    } else if header.starts_with(b"IWAD") || header.starts_with(b"PWAD") {
+        FileSignature::Wad
+    } else if header.starts_with(b"PK\\x03\\x04") || header.starts_with(b"PK\\x05\\x06") || header.starts_with(b"PK\\x07\\x08") {
+        FileSignature::Zip
+    } else if header.starts_with(b"7z\\xBC\\xAF\\x27\\x1C") {
+        FileSignature::SevenZip
+    } else if header.starts_with(b"Rar!\\x1A\\x07") {
+        FileSignature::Rar
+    } else if header.starts_with(b"\\x1F\\x8B") {
+        FileSignature::Gzip
+    } else if header.starts_with(b"\\x28\\xB5\\x2F\\xFD") {
+        FileSignature::Zstandard
+    } else if header.starts_with(b"SQLite format 3\\0") {
+        FileSignature::Sqlite
+    } else if header.starts_with(b"MZ") {
+        FileSignature::Pe
+    } else if header.starts_with(b"\\x7FELF") {
+        FileSignature::Elf
+    } else if header.starts_with(b"\\xFE\\xED\\xFA\\xCE") || header.starts_with(b"\\xFE\\xED\\xFA\\xCF")
+        || header.starts_with(b"\\xCE\\xFA\\xED\\xFE") || header.starts_with(b"\\xCF\\xFA\\xED\\xFE")
+        || header.starts_with(b"\\xCA\\xFE\\xBA\\xBE") {
+        FileSignature::MachO
+    } else if header.starts_with(b"\\x89PNG\\r\\n\\x1A\\n") {
+        FileSignature::Png
+    } else if header.starts_with(b"\\xFF\\xD8\\xFF") {
+        FileSignature::Jpeg
+    } else if header.starts_with(b"DDS ") {
+        FileSignature::Dds
+    } else if header.starts_with(b"OggS") {
+        FileSignature::Ogg
+    } else if header.starts_with(b"RIFF") {
+        FileSignature::Riff
+    } else {
+        FileSignature::Unknown
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileKind { Executable, Archive, Asset, Script, Configuration, Save, Unknown }
@@ -41,6 +118,8 @@ pub struct InventoryEntry {
     pub size_bytes: u64,
     pub sha256: String,
     pub kind: FileKind,
+    /// Format identified from the first bytes, independent of the file extension.
+    pub signature: FileSignature,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,11 +171,15 @@ fn classify(path: &Path) -> FileKind {
     }
 }
 
-fn hash_file(path: &Path) -> Result<(u64, String), ScannerError> {
+fn hash_file(path: &Path) -> Result<(u64, String, FileSignature), ScannerError> {
     let mut file = fs::File::open(path).map_err(|e| io_error(path, e))?;
     let mut hasher = Sha256::new();
+    let mut header = [0_u8; 16];
+    let header_len = file.read(&mut header).map_err(|e| io_error(path, e))?;
+    let signature = detect_signature(&header[..header_len]);
+    hasher.update(&header[..header_len]);
     let mut buffer = vec![0_u8; HASH_BUFFER_SIZE];
-    let mut size = 0_u64;
+    let mut size = header_len as u64;
     loop {
         let read = file.read(&mut buffer).map_err(|e| io_error(path, e))?;
         if read == 0 { break; }
@@ -109,7 +192,7 @@ fn hash_file(path: &Path) -> Result<(u64, String), ScannerError> {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
     }
-    Ok((size, hex))
+    Ok((size, hex, signature))
 }
 
 /// Inventory a game directory without following symbolic links.
@@ -157,10 +240,10 @@ pub fn scan_installation(root: impl AsRef<Path>, options: &ScanOptions) -> Resul
             if !metadata.is_file() { continue; }
             if report.files_scanned >= options.max_files { return Err(ScannerError::FileLimit(options.max_files)); }
             match hash_file(&path) {
-                Ok((size_bytes, sha256)) => {
+                Ok((size_bytes, sha256, signature)) => {
                     report.files_scanned += 1;
                     report.total_bytes = report.total_bytes.saturating_add(size_bytes);
-                    report.entries.push(InventoryEntry { relative_path: normalized_relative(&root, &path), size_bytes, sha256, kind: classify(&path) });
+                    report.entries.push(InventoryEntry { relative_path: normalized_relative(&root, &path), size_bytes, sha256, kind: classify(&path), signature });
                 }
                 Err(error) => report.warnings.push(ScanWarning { path: normalized_relative(&root, &path), message: error.to_string() }),
             }
@@ -323,6 +406,36 @@ mod tests {
         assert_eq!(classify(Path::new("Data/archive.pak")), FileKind::Archive);
         assert_eq!(classify(Path::new("scripts/main.lua")), FileKind::Script);
     }
+    #[test]
+    fn detects_container_and_asset_signatures_without_trusting_extensions() {
+        let cases: &[(&[u8], FileSignature)] = &[
+            (b"UnityFS\\0", FileSignature::UnityFs),
+            (b"GDPC\\0", FileSignature::GodotPck),
+            (&[0x34, 0x12, 0xAA, 0x55], FileSignature::ValveVpk),
+            (b"BSA\\0", FileSignature::BethesdaBsa),
+            (b"BTDX", FileSignature::BethesdaBa2),
+            (b"PACK", FileSignature::QuakePack),
+            (b"PWAD", FileSignature::Wad),
+            (b"PK\\x03\\x04", FileSignature::Zip),
+            (b"7z\\xBC\\xAF\\x27\\x1C", FileSignature::SevenZip),
+            (b"Rar!\\x1A\\x07", FileSignature::Rar),
+            (b"\\x1F\\x8B", FileSignature::Gzip),
+            (b"\\x28\\xB5\\x2F\\xFD", FileSignature::Zstandard),
+            (b"SQLite format 3\\0", FileSignature::Sqlite),
+            (b"MZ", FileSignature::Pe),
+            (b"\\x7FELF", FileSignature::Elf),
+            (b"\\x89PNG\\r\\n\\x1A\\n", FileSignature::Png),
+            (b"\\xFF\\xD8\\xFF", FileSignature::Jpeg),
+            (b"DDS ", FileSignature::Dds),
+            (b"OggS", FileSignature::Ogg),
+            (b"RIFF", FileSignature::Riff),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(detect_signature(bytes), *expected, "signature for {bytes:?}");
+        }
+        assert_eq!(detect_signature(b"not a known file format"), FileSignature::Unknown);
+    }
+
     #[test] fn relative_paths_use_forward_slashes() {
         let root = Path::new("C:/Games/Test");
         let file = Path::new("C:/Games/Test/Data/file.pak");
