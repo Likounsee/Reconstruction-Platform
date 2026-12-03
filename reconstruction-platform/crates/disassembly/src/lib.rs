@@ -236,19 +236,22 @@ fn build_control_flow(instructions: &[DisassembledInstruction]) -> Vec<BasicBloc
 }
 
 fn attach_references(functions: &mut [DisassembledFunction]) {
-    let ranges = functions
+    let mut ranges = functions
         .iter()
         .map(|function| (function.address, function.range_end, function.name.clone()))
         .collect::<Vec<_>>();
+    ranges.sort_by_key(|range| range.0);
 
     for function in functions {
         for instruction in &function.instructions {
             let Some(target_address) = instruction.branch_target else {
                 continue;
             };
-            let target_function = ranges
-                .iter()
-                .find(|(start, end, _)| target_address >= *start && target_address < *end)
+            let range_index = ranges.partition_point(|(start, _, _)| *start <= target_address);
+            let target_function = range_index
+                .checked_sub(1)
+                .and_then(|index| ranges.get(index))
+                .filter(|(_, end, _)| target_address < *end)
                 .map(|(_, _, name)| name.clone());
             function.references.push(CodeReference {
                 source_instruction: instruction.address,
