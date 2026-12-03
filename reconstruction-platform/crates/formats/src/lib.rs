@@ -942,6 +942,54 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    fn godot_extract_fixture(entry_path: &str, payload: &[u8]) -> Vec<u8> {
+        use md5::{Digest, Md5};
+        let mut bytes = vec![0_u8; 256];
+        bytes[0..4].copy_from_slice(b"GDPC");
+        bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&4_u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&104_u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&128_u64.to_le_bytes());
+        bytes[104..104 + payload.len()].copy_from_slice(payload);
+        bytes[128..132].copy_from_slice(&1_u32.to_le_bytes());
+        let path_bytes = entry_path.as_bytes();
+        let padded_path_len = (path_bytes.len() + 3) & !3;
+        bytes[132..136].copy_from_slice(&(padded_path_len as u32).to_le_bytes());
+        bytes[136..136 + path_bytes.len()].copy_from_slice(path_bytes);
+        bytes[152..160].copy_from_slice(&0_u64.to_le_bytes());
+        bytes[160..168].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        let digest = Md5::digest(payload);
+        bytes[168..184].copy_from_slice(&digest);
+        bytes[184..188].copy_from_slice(&0_u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn extracts_godot_pck_and_verifies_md5() {
+        let pack = temp_file("godot-extract", &godot_extract_fixture("res://main.gd", b"DATA"));
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output = std::env::temp_dir().join(format!("reconstruction-pck-output-{nonce}"));
+        let report = extract_godot_pck(&pack, &output, &ExtractionOptions::default()).unwrap();
+        assert_eq!(report.files_extracted, 1);
+        assert_eq!(report.bytes_extracted, 4);
+        assert_eq!(fs::read(output.join("main.gd")).unwrap(), b"DATA");
+        fs::remove_dir_all(output).unwrap();
+        fs::remove_file(pack).unwrap();
+    }
+
+    #[test]
+    fn rejects_godot_pck_path_traversal_before_creating_output() {
+        let pack = temp_file("godot-traversal", &godot_extract_fixture("res://../outside.txt", b"DATA"));
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output = std::env::temp_dir().join(format!("reconstruction-pck-rejected-{nonce}"));
+        assert!(extract_godot_pck(&pack, &output, &ExtractionOptions::default()).is_err());
+        assert!(!output.exists());
+        fs::remove_file(pack).unwrap();
+    }
+
     #[test]
     fn reports_encrypted_godot_directory_without_decrypting() {
         let mut bytes = b"GDPC".to_vec();
