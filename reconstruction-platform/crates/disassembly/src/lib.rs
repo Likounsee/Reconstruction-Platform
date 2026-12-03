@@ -144,12 +144,18 @@ fn build_control_flow(instructions: &[DisassembledInstruction]) -> Vec<BasicBloc
                 leaders.insert(*target_index);
             }
         }
-        if matches!(
-            instruction.flow.as_str(),
-            "ConditionalBranch" | "UnconditionalBranch" | "IndirectBranch" | "Return"
-        ) && index + 1 < instructions.len()
-        {
-            leaders.insert(index + 1);
+        if index + 1 < instructions.len() {
+            let next = &instructions[index + 1];
+            let contiguous = instruction.address.saturating_add(u64::from(instruction.size))
+                == next.address;
+            if !contiguous
+                || matches!(
+                    instruction.flow.as_str(),
+                    "ConditionalBranch" | "UnconditionalBranch" | "IndirectBranch" | "Return"
+                )
+            {
+                leaders.insert(index + 1);
+            }
         }
     }
 
@@ -185,7 +191,9 @@ fn build_control_flow(instructions: &[DisassembledInstruction]) -> Vec<BasicBloc
             .expect("non-empty basic block");
         let last_index = instruction_indices[&last_address];
         let instruction = &instructions[last_index];
-        let fallthrough = blocks.get(block_index + 1).map(|next| next.address);
+        let fallthrough = blocks.get(block_index + 1).and_then(|next| {
+            (blocks[block_index].end_address == next.address).then_some(next.address)
+        });
         let mut edges = Vec::new();
 
         let mut add_edge = |kind: &str, target: Option<u64>| {
@@ -236,23 +244,22 @@ fn build_control_flow(instructions: &[DisassembledInstruction]) -> Vec<BasicBloc
 }
 
 fn attach_references(functions: &mut [DisassembledFunction]) {
-    let mut ranges = functions
+    let mut entries = functions
         .iter()
-        .map(|function| (function.address, function.range_end, function.name.clone()))
+        .map(|function| (function.address, function.name.clone()))
         .collect::<Vec<_>>();
-    ranges.sort_by_key(|range| range.0);
+    entries.sort_by_key(|entry| entry.0);
 
     for function in functions {
         for instruction in &function.instructions {
             let Some(target_address) = instruction.branch_target else {
                 continue;
             };
-            let range_index = ranges.partition_point(|(start, _, _)| *start <= target_address);
-            let target_function = range_index
-                .checked_sub(1)
-                .and_then(|index| ranges.get(index))
-                .filter(|(_, end, _)| target_address < *end)
-                .map(|(_, _, name)| name.clone());
+            let target_function = entries
+                .binary_search_by_key(&target_address, |(address, _)| *address)
+                .ok()
+                .and_then(|index| entries.get(index))
+                .map(|(_, name)| name.clone());
             function.references.push(CodeReference {
                 source_instruction: instruction.address,
                 target_address,
@@ -269,6 +276,117 @@ fn attach_references(functions: &mut [DisassembledFunction]) {
                 && left.kind == right.kind
         });
     }
+}
+
+fn decode_x86_recursive(
+    bitness: u32,
+    code: &[u8],
+    address: u64,
+    instruction_budget: usize,
+) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut pending = BTreeSet::from([address]);
+    let mut decoded = BTreeMap::<u64, DisassembledInstruction>::new();
+    let mut call_targets = BTreeSet::new();
+    let mut formatter = IntelFormatter::new();
+    let code_end = address.saturating_add(code.len() as u64);
+
+    while let Some(current_address) = pending.pop_first() {
+        if decoded.contains_key(&current_address) {
+            continue;
+        }
+        if decoded.len() >= instruction_budget || current_address < address || current_address >= code_end {
+            pending.insert(current_address);
+            break;
+        }
+
+        let offset = (current_address - address) as usize;
+        let mut decoder = Decoder::with_ip(
+            bitness,
+            &code[offset..],
+            current_address,
+            DecoderOptions::NONE,
+        );
+        if !decoder.can_decode() {
+            continue;
+        }
+
+        let instruction = decoder.decode();
+        let size = instruction.len();
+        if size == 0 {
+            continue;
+        }
+        let next_address = current_address.saturating_add(size as u64);
+        if next_address > code_end {
+            continue;
+        }
+
+        let mut formatted = String::new();
+        formatter.format(&instruction, &mut formatted);
+        let mut parts = formatted.splitn(2, char::is_whitespace);
+        let mnemonic = parts.next().unwrap_or_default().to_owned();
+        let operands = parts.next().unwrap_or_default().trim().to_owned();
+        let branch_target = match instruction.op0_kind() {
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                Some(instruction.near_branch_target())
+            }
+            _ => None,
+        };
+        let flow = format!("{:?}", instruction.flow_control());
+        let raw = &code[offset..offset + size];
+
+        decoded.insert(
+            current_address,
+            DisassembledInstruction {
+                address: current_address,
+                size: size as u8,
+                bytes: raw.iter().map(|byte| format!("{byte:02X}")).collect(),
+                mnemonic,
+                operands,
+                flow: flow.clone(),
+                branch_target,
+                valid: !instruction.is_invalid(),
+            },
+        );
+
+        match flow.as_str() {
+            "Call" => {
+                if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
+                    call_targets.insert(target);
+                }
+                if next_address < code_end {
+                    pending.insert(next_address);
+                }
+            }
+            "ConditionalBranch" => {
+                if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
+                    pending.insert(target);
+                }
+                if next_address < code_end {
+                    pending.insert(next_address);
+                }
+            }
+            "UnconditionalBranch" => {
+                if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
+                    pending.insert(target);
+                }
+            }
+            "IndirectBranch" | "Return" | "Exception" => {}
+            _ => {
+                if next_address < code_end {
+                    pending.insert(next_address);
+                }
+            }
+        }
+    }
+
+    let truncated = !pending.is_empty();
+    (
+        decoded.into_values().collect(),
+        truncated,
+        call_targets.into_iter().collect(),
+    )
 }
 
 fn decode_x86(
@@ -470,12 +588,27 @@ pub fn disassemble_binary_bytes(
             continue;
         }
 
-        for index in 0..candidates.len() {
+        let mut candidate_index = 0usize;
+        let mut known_addresses = candidates
+            .iter()
+            .map(|candidate| candidate.address)
+            .collect::<std::collections::HashSet<_>>();
+
+        while candidate_index < candidates.len() {
             if remaining_instructions == 0 || functions.len() >= MAX_FUNCTIONS {
                 break;
             }
-            let candidate = &candidates[index];
-            let next_symbol = candidates.get(index + 1).map(|next| next.address);
+            let candidate = candidates[candidate_index].clone();
+            candidate_index += 1;
+            if functions.iter().any(|function| function.address == candidate.address) {
+                continue;
+            }
+
+            let next_symbol = candidates
+                .iter()
+                .filter(|next| next.address > candidate.address)
+                .map(|next| next.address)
+                .min();
             let inferred_end = next_symbol.unwrap_or(section_end);
             let end_address = candidate
                 .declared_size
@@ -491,7 +624,7 @@ pub fn disassemble_binary_bytes(
             let available = (end_address - candidate.address) as usize;
             let function_size = available.min(MAX_FUNCTION_BYTES);
             let code = &section_data[start_offset..start_offset + function_size];
-            let (instructions, decoder_truncated) = decode_x86(
+            let (instructions, decoder_truncated, call_targets) = decode_x86_recursive(
                 bitness,
                 code,
                 candidate.address,
@@ -501,12 +634,17 @@ pub fn disassemble_binary_bytes(
             if instructions.is_empty() {
                 continue;
             }
+            let decoded_end = instructions
+                .iter()
+                .map(|instruction| instruction.address.saturating_add(u64::from(instruction.size)))
+                .max()
+                .unwrap_or(candidate.address);
             let truncated = decoder_truncated || function_size < available;
             functions.push(DisassembledFunction {
                 name: candidate.name.clone(),
                 section: section_name.clone(),
                 address: candidate.address,
-                range_end: end_address,
+                range_end: decoded_end,
                 declared_size: candidate.declared_size,
                 recovered_from: candidate.recovered_from.clone(),
                 basic_blocks: build_control_flow(&instructions),
@@ -514,6 +652,22 @@ pub fn disassemble_binary_bytes(
                 references: Vec::new(),
                 truncated,
             });
+
+            for target in call_targets {
+                if target < *section_address || target >= section_end || !known_addresses.insert(target) {
+                    continue;
+                }
+                if candidates.len() + functions.len() >= MAX_FUNCTIONS {
+                    limitations.push(format!("recursive function discovery capped at {MAX_FUNCTIONS} functions"));
+                    break;
+                }
+                candidates.push(FunctionCandidate {
+                    name: format!("<call-target-0x{target:X}>"),
+                    address: target,
+                    declared_size: None,
+                    recovered_from: "direct_call_target".to_owned(),
+                });
+            }
         }
     }
 
@@ -533,7 +687,7 @@ pub fn disassemble_binary_bytes(
     }
     limitations.push("symbol-derived function boundaries are best-effort; optimized, stripped, obfuscated and hand-written code may not expose complete function boundaries".to_owned());
     limitations.push("only little-endian x86 and x86-64 are decoded in this version; ARM, ARM64, MIPS and other architectures are not yet supported".to_owned());
-    limitations.push("linear decoding can interpret embedded data as instructions; control-flow analysis and recursive traversal are future stages".to_owned());
+    limitations.push("recursive traversal follows reachable direct branches and calls; indirect branch targets, jump tables and complete function boundaries remain best-effort".to_owned());
 
     attach_references(&mut functions);
     let decoded_instructions = functions.iter().map(|function| function.instructions.len()).sum();
