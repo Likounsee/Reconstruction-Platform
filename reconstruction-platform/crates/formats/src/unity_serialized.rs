@@ -262,7 +262,6 @@ pub fn inspect_unity_serialized_file(
         endianness,
         unity_version,
         target_platform,
-        endianness: header.endianness,
         enable_type_tree,
         header_size,
         metadata_offset,
@@ -1064,6 +1063,7 @@ pub fn read_unity_serialized_objects(
     Ok(UnitySerializedFileObjects {
         unity_version,
         target_platform,
+        endianness: header.endianness,
         enable_type_tree,
         types,
         objects,
