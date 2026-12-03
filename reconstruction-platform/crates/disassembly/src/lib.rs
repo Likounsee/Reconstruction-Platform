@@ -389,6 +389,120 @@ fn decode_x86_recursive(
     )
 }
 
+fn decode_aarch64_recursive(
+    code: &[u8],
+    address: u64,
+    instruction_budget: usize,
+) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
+    use std::collections::{BTreeMap, BTreeSet};
+    use yaxpeax_arch::{Decoder as YaxDecoder, U8Reader};
+    use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode, Operand};
+
+    let mut pending = BTreeSet::from([address]);
+    let mut decoded = BTreeMap::<u64, DisassembledInstruction>::new();
+    let mut call_targets = BTreeSet::new();
+    let decoder = InstDecoder::default();
+    let code_end = address.saturating_add(code.len() as u64);
+
+    while let Some(current_address) = pending.pop_first() {
+        if decoded.contains_key(&current_address) {
+            continue;
+        }
+        if decoded.len() >= instruction_budget
+            || current_address < address
+            || current_address >= code_end
+            || current_address % 4 != 0
+        {
+            pending.insert(current_address);
+            break;
+        }
+
+        let offset = (current_address - address) as usize;
+        let Some(word_bytes) = code.get(offset..offset.saturating_add(4)) else {
+            continue;
+        };
+        let mut reader = U8Reader::new(word_bytes);
+        let Ok(instruction) = decoder.decode(&mut reader) else {
+            continue;
+        };
+
+        let next_address = current_address.saturating_add(4);
+        let text = instruction.to_string();
+        let mut parts = text.splitn(2, char::is_whitespace);
+        let mnemonic = parts.next().unwrap_or_default().to_owned();
+        let operands = parts.next().unwrap_or_default().trim().to_owned();
+        let flow = match instruction.opcode {
+            Opcode::BL | Opcode::BLR | Opcode::BLRAA | Opcode::BLRAAZ | Opcode::BLRAB | Opcode::BLRABZ => "Call",
+            Opcode::B => "UnconditionalBranch",
+            Opcode::Bcc(_) | Opcode::BCcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ => "ConditionalBranch",
+            Opcode::BR | Opcode::BRAA | Opcode::BRAAZ | Opcode::BRAB | Opcode::BRABZ => "IndirectBranch",
+            Opcode::RET | Opcode::RETAA | Opcode::RETAB | Opcode::ERET | Opcode::ERETAA | Opcode::ERETAB | Opcode::DRPS => "Return",
+            _ => "Next",
+        };
+        let branch_target = if matches!(
+            instruction.opcode,
+            Opcode::BL | Opcode::B | Opcode::Bcc(_) | Opcode::BCcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ
+        ) {
+            instruction.operands.iter().find_map(|operand| match operand {
+                Operand::PCOffset(displacement) => current_address.checked_add_signed(*displacement),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
+        decoded.insert(
+            current_address,
+            DisassembledInstruction {
+                address: current_address,
+                size: 4,
+                bytes: word_bytes.iter().map(|byte| format!("{byte:02X}")).collect(),
+                mnemonic,
+                operands,
+                flow: flow.to_owned(),
+                branch_target,
+                valid: true,
+            },
+        );
+
+        match flow {
+            "Call" => {
+                if let Some(target) = branch_target {
+                    call_targets.insert(target);
+                }
+                if next_address < code_end {
+                    pending.insert(next_address);
+                }
+            }
+            "ConditionalBranch" => {
+                if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
+                    pending.insert(target);
+                }
+                if next_address < code_end {
+                    pending.insert(next_address);
+                }
+            }
+            "UnconditionalBranch" => {
+                if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
+                    pending.insert(target);
+                }
+            }
+            "IndirectBranch" | "Return" => {}
+            _ => {
+                if next_address < code_end {
+                    pending.insert(next_address);
+                }
+            }
+        }
+    }
+
+    (
+        decoded.into_values().collect(),
+        !pending.is_empty(),
+        call_targets.into_iter().collect(),
+    )
+}
+
 #[cfg(test)]
 fn decode_x86(
     bitness: u32,
@@ -483,7 +597,7 @@ pub fn disassemble_binary_bytes(
     let architecture = format!("{:?}", file.architecture());
     let bitness = match file.architecture() {
         object::Architecture::I386 => 32,
-        object::Architecture::X86_64 => 64,
+        object::Architecture::X86_64 | object::Architecture::Aarch64 => 64,
         other => {
             return Err(DisassemblyError::UnsupportedArchitecture(format!("{other:?}")));
         }
@@ -625,12 +739,11 @@ pub fn disassemble_binary_bytes(
             let available = (end_address - candidate.address) as usize;
             let function_size = available.min(MAX_FUNCTION_BYTES);
             let code = &section_data[start_offset..start_offset + function_size];
-            let (instructions, decoder_truncated, call_targets) = decode_x86_recursive(
-                bitness,
-                code,
-                candidate.address,
-                remaining_instructions,
-            );
+            let (instructions, decoder_truncated, call_targets) = if architecture == "Aarch64" {
+                decode_aarch64_recursive(code, candidate.address, remaining_instructions)
+            } else {
+                decode_x86_recursive(bitness, code, candidate.address, remaining_instructions)
+            };
             remaining_instructions = remaining_instructions.saturating_sub(instructions.len());
             if instructions.is_empty() {
                 continue;
@@ -687,7 +800,12 @@ pub fn disassemble_binary_bytes(
         limitations.push("no function symbols found; function discovery starts at the executable entry point and follows reachable direct calls".to_owned());
     }
     limitations.push("symbol-derived function boundaries are best-effort; optimized, stripped, obfuscated and hand-written code may not expose complete function boundaries".to_owned());
-    limitations.push("only little-endian x86 and x86-64 are decoded in this version; ARM, ARM64, MIPS and other architectures are not yet supported".to_owned());
+    if architecture == "Aarch64" {
+        limitations.push("AArch64 decoding uses the yaxpeax-arm backend; SVE/SVE2 and some evolving architectural extensions may be reported as undecodable".to_owned());
+        limitations.push("AArch64 direct branches and direct calls are followed recursively; indirect register branches and jump tables are recorded as unresolved control flow".to_owned());
+    } else {
+        limitations.push("only little-endian x86 and x86-64 plus AArch64 are decoded in this version; ARM32, MIPS and other architectures are not yet supported".to_owned());
+    }
     limitations.push("recursive traversal follows reachable direct branches and calls; indirect branch targets, jump tables and complete function boundaries remain best-effort".to_owned());
 
     attach_references(&mut functions);
