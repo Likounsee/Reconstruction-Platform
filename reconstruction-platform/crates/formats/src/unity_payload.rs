@@ -174,7 +174,15 @@ fn parse_node(
     let end = subtree_end(nodes, index);
     let children = direct_children(nodes, index);
     let type_name = node.type_name.as_deref().unwrap_or("");
-    let path = append_path(parent_path, node.field_name.as_deref());
+    // "Array" and its "data" child are serialization scaffolding, not
+    // user-visible property names. Keep paths as field[index].subfield.
+    let path = if type_name == "Array"
+        || (node.field_name.as_deref() == Some("data") && parent_path.ends_with(']'))
+    {
+        parent_path.to_owned()
+    } else {
+        append_path(parent_path, node.field_name.as_deref())
+    };
 
     if type_name.starts_with("PPtr<") {
         if children.len() < 2
