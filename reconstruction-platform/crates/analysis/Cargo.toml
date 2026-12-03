@@ -1,0 +1,13 @@
+[package]
+name = "reconstruction-analysis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+reconstruction-scanner = { path = "../scanner" }
+
+[lints]
+workspace = true
