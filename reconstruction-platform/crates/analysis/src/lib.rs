@@ -289,16 +289,29 @@ pub struct UnityComponentNode {
     pub references: Vec<UnityAssetObjectDependency>,
 }
 
+/// One serialized property override stored by a Unity PrefabInstance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnityPrefabModification {
+    pub target: Option<UnityAssetObjectReference>,
+    pub property_path: Option<String>,
+    pub value: Option<UnityScalarValue>,
+    pub object_reference: Option<UnityAssetObjectReference>,
+}
+
 /// A serialized PrefabInstance and the references needed to reconnect it to its source.
-/// Modification targets are preserved as references; their property overrides are not
-/// interpreted as executable behavior.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// This captures serialized override data; applying it to instantiate a prefab hierarchy
+/// is a separate reconstruction stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnityPrefabInstanceNode {
     pub file_path: String,
     pub path_id: i64,
     pub source_prefab: Option<UnityAssetObjectReference>,
     pub transform_parent: Option<UnityAssetObjectReference>,
-    pub modification_targets: Vec<UnityAssetObjectReference>,
+    pub modifications: Vec<UnityPrefabModification>,
+    pub added_components: Vec<UnityAssetObjectReference>,
+    pub added_game_objects: Vec<UnityAssetObjectReference>,
+    pub removed_components: Vec<UnityAssetObjectReference>,
+    pub removed_game_objects: Vec<UnityAssetObjectReference>,
     pub unresolved_references: Vec<UnityAssetObjectDependency>,
 }
 
@@ -831,6 +844,12 @@ fn build_unity_scene_roots(
     scenes
 }
 
+fn prefab_array_index(path: &str, prefix: &str, suffix: &str) -> Option<usize> {
+    let index = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    index.parse().ok()
+}
+
 fn build_unity_prefab_instances(
     objects: &[UnityAssetObjectNode],
     dependencies: &[UnityAssetObjectDependency],
@@ -846,42 +865,88 @@ fn build_unity_prefab_instances(
     for object in objects.iter().filter(|object| object.class_id == Some(PREFAB_INSTANCE_CLASS_ID)) {
         let key = (normalize_asset_path(&object.file_path), object.path_id);
         let edges = by_source.get(&key).cloned().unwrap_or_default();
+        let reference_for = |edge: &UnityAssetObjectDependency| -> Option<UnityAssetObjectReference> {
+            if !edge.target_resolved { return None; }
+            edge.target_file_path.as_ref().map(|file_path| UnityAssetObjectReference {
+                file_path: file_path.clone(), path_id: edge.target_path_id,
+            })
+        };
         let mut source_prefab = None;
         let mut transform_parent = None;
-        let mut modification_targets = Vec::new();
+        let mut targets = BTreeMap::<usize, Option<UnityAssetObjectReference>>::new();
+        let mut object_references = BTreeMap::<usize, Option<UnityAssetObjectReference>>::new();
+        let mut added_components = Vec::new();
+        let mut added_game_objects = Vec::new();
+        let mut removed_components = Vec::new();
+        let mut removed_game_objects = Vec::new();
         let mut unresolved_references = Vec::new();
+
         for edge in edges {
-            let target = edge.target_file_path.as_ref().map(|file_path| UnityAssetObjectReference {
-                file_path: file_path.clone(),
-                path_id: edge.target_path_id,
-            });
+            let reference = reference_for(edge);
             match edge.property_path.as_str() {
                 "m_SourcePrefab" => {
-                    if edge.target_resolved { source_prefab = target; }
+                    if let Some(value) = reference { source_prefab = Some(value); }
                     else { unresolved_references.push((*edge).clone()); }
                 }
                 "m_TransformParent" => {
-                    if edge.target_resolved { transform_parent = target; }
-                    else { unresolved_references.push((*edge).clone()); }
+                    if let Some(value) = reference { transform_parent = Some(value); }
+                    else if edge.target_path_id != 0 { unresolved_references.push((*edge).clone()); }
                 }
                 path if path.starts_with("m_Modification.m_Modifications[") && path.ends_with("].target") => {
-                    if edge.target_resolved {
-                        if let Some(target) = target { modification_targets.push(target); }
-                    } else { unresolved_references.push((*edge).clone()); }
+                    if let Some(index) = prefab_array_index(path, "m_Modification.m_Modifications[", "].target") {
+                        if reference.is_none() { unresolved_references.push((*edge).clone()); }
+                        targets.insert(index, reference);
+                    }
+                }
+                path if path.starts_with("m_Modification.m_Modifications[") && path.ends_with("].objectReference") => {
+                    if let Some(index) = prefab_array_index(path, "m_Modification.m_Modifications[", "].objectReference") {
+                        if reference.is_none() && edge.target_path_id != 0 { unresolved_references.push((*edge).clone()); }
+                        object_references.insert(index, reference);
+                    }
+                }
+                path if path.starts_with("m_AddedComponents[") && path.ends_with("].addedObject") => {
+                    if let Some(value) = reference { added_components.push(value); }
+                    else { unresolved_references.push((*edge).clone()); }
+                }
+                path if path.starts_with("m_AddedGameObjects[") && path.ends_with("].addedObject") => {
+                    if let Some(value) = reference { added_game_objects.push(value); }
+                    else { unresolved_references.push((*edge).clone()); }
+                }
+                path if path.starts_with("m_RemovedComponents[") => {
+                    if let Some(value) = reference { removed_components.push(value); }
+                    else { unresolved_references.push((*edge).clone()); }
+                }
+                path if path.starts_with("m_RemovedGameObjects[") => {
+                    if let Some(value) = reference { removed_game_objects.push(value); }
+                    else { unresolved_references.push((*edge).clone()); }
                 }
                 _ => {}
             }
         }
-        modification_targets.sort();
-        modification_targets.dedup();
+
+        let mut modifications = Vec::new();
+        for (index, target) in targets {
+            let property_prefix = format!("m_Modification.m_Modifications[{index}].");
+            let property_path = object.properties.iter().find(|property| property.property_path == format!("{property_prefix}propertyPath"))
+                .and_then(|property| match &property.value { UnityScalarValue::String(value) => Some(value.clone()), _ => None });
+            let value = object.properties.iter().find(|property| property.property_path == format!("{property_prefix}value"))
+                .map(|property| property.value.clone());
+            modifications.push(UnityPrefabModification {
+                target,
+                property_path,
+                value,
+                object_reference: object_references.remove(&index).flatten(),
+            });
+        }
+        for list in [&mut added_components, &mut added_game_objects, &mut removed_components, &mut removed_game_objects] {
+            list.sort(); list.dedup();
+        }
         unresolved_references.sort_by(|a, b| a.property_path.cmp(&b.property_path)
             .then_with(|| a.target_path_id.cmp(&b.target_path_id)));
         result.push(UnityPrefabInstanceNode {
-            file_path: object.file_path.clone(),
-            path_id: object.path_id,
-            source_prefab,
-            transform_parent,
-            modification_targets,
+            file_path: object.file_path.clone(), path_id: object.path_id,
+            source_prefab, transform_parent, modifications, added_components,
+            added_game_objects, removed_components, removed_game_objects,
             unresolved_references,
         });
     }
@@ -1540,12 +1605,16 @@ mod tests {
     }
 
     #[test]
-    fn indexes_prefab_instances_source_parent_and_modification_targets() {
+    fn decodes_prefab_override_values_and_added_removed_objects() {
         let object = UnityAssetObjectNode {
             file_path: "Data/level0".into(), path_id: 50, class_id: Some(1001),
             type_index: 0, type_name: Some("PrefabInstance".into()), script_type_index: None,
             script_id: None, type_tree_format_version: None, payload_offset: 0,
-            payload_size: 0, properties: Vec::new(),
+            payload_size: 0,
+            properties: vec![
+                UnityObjectProperty { property_path: "m_Modification.m_Modifications[0].propertyPath".into(), value: UnityScalarValue::String("m_LocalPosition.x".into()) },
+                UnityObjectProperty { property_path: "m_Modification.m_Modifications[0].value".into(), value: UnityScalarValue::String("2.5".into()) },
+            ],
         };
         let edge = |property_path: &str, target_path_id: i64| UnityAssetObjectDependency {
             source_file: "Data/level0".into(), source_path_id: 50,
@@ -1554,16 +1623,25 @@ mod tests {
             target_resolved: true,
         };
         let dependencies = vec![
-            edge("m_SourcePrefab", 900),
-            edge("m_TransformParent", 901),
+            edge("m_SourcePrefab", 900), edge("m_TransformParent", 901),
             edge("m_Modification.m_Modifications[0].target", 902),
-            edge("m_Modification.m_Modifications[1].target", 903),
+            edge("m_AddedComponents[0].addedObject", 903),
+            edge("m_AddedGameObjects[0].addedObject", 904),
+            edge("m_RemovedComponents[0]", 905),
+            edge("m_RemovedGameObjects[0]", 906),
         ];
         let prefabs = build_unity_prefab_instances(&[object], &dependencies);
         assert_eq!(prefabs.len(), 1);
         assert_eq!(prefabs[0].source_prefab.as_ref().unwrap().path_id, 900);
         assert_eq!(prefabs[0].transform_parent.as_ref().unwrap().path_id, 901);
-        assert_eq!(prefabs[0].modification_targets.iter().map(|target| target.path_id).collect::<Vec<_>>(), vec![902, 903]);
+        assert_eq!(prefabs[0].modifications.len(), 1);
+        assert_eq!(prefabs[0].modifications[0].target.as_ref().unwrap().path_id, 902);
+        assert_eq!(prefabs[0].modifications[0].property_path.as_deref(), Some("m_LocalPosition.x"));
+        assert_eq!(prefabs[0].modifications[0].value, Some(UnityScalarValue::String("2.5".into())));
+        assert_eq!(prefabs[0].added_components[0].path_id, 903);
+        assert_eq!(prefabs[0].added_game_objects[0].path_id, 904);
+        assert_eq!(prefabs[0].removed_components[0].path_id, 905);
+        assert_eq!(prefabs[0].removed_game_objects[0].path_id, 906);
         assert!(prefabs[0].unresolved_references.is_empty());
     }
 
