@@ -416,13 +416,16 @@ fn build_unity_game_object_hierarchy(
             ));
             continue;
         }
-        if let Some(game_object) = game_objects.get_mut(owner_key) {
-            if let Some(parent) = game_objects.get(parent_key) {
-                game_object.parent = Some(UnityAssetObjectReference {
-                    file_path: parent.file_path.clone(),
-                    path_id: parent.path_id,
-                });
+        let parent_reference = game_objects.get(parent_key).map(|parent| {
+            UnityAssetObjectReference {
+                file_path: parent.file_path.clone(),
+                path_id: parent.path_id,
             }
+        });
+        if let (Some(game_object), Some(parent_reference)) =
+            (game_objects.get_mut(owner_key), parent_reference)
+        {
+            game_object.parent = Some(parent_reference);
         }
     }
 
@@ -437,14 +440,17 @@ fn build_unity_game_object_hierarchy(
         let Some(target_path) = dependency.target_file_path.as_ref() else { continue };
         let child_transform = (normalize_asset_path(target_path), dependency.target_path_id);
         let Some(child_key) = transform_owners.get(&child_transform) else { continue };
-        if let Some(child) = game_objects.get_mut(child_key) {
+        let parent_reference = game_objects.get(parent_key).map(|parent| {
+            UnityAssetObjectReference {
+                file_path: parent.file_path.clone(),
+                path_id: parent.path_id,
+            }
+        });
+        if let (Some(child), Some(parent_reference)) =
+            (game_objects.get_mut(child_key), parent_reference)
+        {
             if child.parent.is_none() {
-                if let Some(parent) = game_objects.get(parent_key) {
-                    child.parent = Some(UnityAssetObjectReference {
-                        file_path: parent.file_path.clone(),
-                        path_id: parent.path_id,
-                    });
-                }
+                child.parent = Some(parent_reference);
             }
         }
     }
