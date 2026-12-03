@@ -698,6 +698,57 @@ fn build_unity_game_object_hierarchy(
     (result, hierarchy_warnings)
 }
 
+fn apply_unity_scene_root_attribution(
+    game_objects: &mut [UnityGameObjectHierarchyNode],
+    scene_roots: &[UnitySceneRootNode],
+) -> Vec<String> {
+    let indices = game_objects.iter().enumerate()
+        .map(|(index, object)| (
+            (normalize_asset_path(&object.file_path), object.path_id),
+            index,
+        ))
+        .collect::<BTreeMap<_, _>>();
+    let mut scene_candidates = BTreeMap::<(String, i64), BTreeSet<String>>::new();
+
+    for scene in scene_roots {
+        let scene_path = scene.scene_file.clone();
+        let mut pending = scene.root_game_objects.iter()
+            .map(|root| (normalize_asset_path(&root.file_path), root.path_id))
+            .collect::<Vec<_>>();
+        let mut visited = BTreeSet::new();
+        while let Some(key) = pending.pop() {
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            let Some(index) = indices.get(&key).copied() else {
+                continue;
+            };
+            scene_candidates.entry(key.clone()).or_default().insert(scene_path.clone());
+            let object = &game_objects[index];
+            for child in &object.children {
+                pending.push((normalize_asset_path(&child.file_path), child.path_id));
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for (key, candidates) in scene_candidates {
+        let Some(index) = indices.get(&key).copied() else { continue };
+        let object = &mut game_objects[index];
+        if candidates.len() == 1 {
+            object.scene_file = candidates.into_iter().next();
+        } else {
+            object.scene_file = None;
+            warnings.push(format!(
+                "{} PathID {} is reachable from multiple SceneRoots objects; scene ownership is ambiguous",
+                object.file_path, object.path_id
+            ));
+        }
+    }
+    warnings.sort();
+    warnings
+}
+
 fn unity_component_kind(class_id: Option<i32>, type_name: Option<&str>) -> String {
     let by_class = match class_id {
         Some(4) => Some("Transform"),
@@ -1208,10 +1259,12 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
             .then_with(|| a.target_file_path.cmp(&b.target_file_path))
             .then_with(|| a.target_path_id.cmp(&b.target_path_id))
     });
-    let (game_objects, hierarchy_warnings) =
-        build_unity_game_object_hierarchy(&objects, &object_dependencies);
-    let components = build_unity_component_nodes(&objects, &object_dependencies);
     let scene_roots = build_unity_scene_roots(&objects, &object_dependencies);
+    let (mut game_objects, mut hierarchy_warnings) =
+        build_unity_game_object_hierarchy(&objects, &object_dependencies);
+    hierarchy_warnings.extend(apply_unity_scene_root_attribution(&mut game_objects, &scene_roots));
+    hierarchy_warnings.sort();
+    let components = build_unity_component_nodes(&objects, &object_dependencies);
     let prefab_instances = build_unity_prefab_instances(&objects, &object_dependencies);
     let resources = build_unity_resource_nodes(&objects, &object_dependencies);
 
@@ -1336,6 +1389,100 @@ pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
 mod tests {
     use super::*;
     use reconstruction_scanner::{FileKind, InventoryEntry};
+
+    #[test]
+    fn assigns_cross_file_scene_descendants_from_scene_roots() {
+        let mut objects = vec![
+            UnityGameObjectHierarchyNode {
+                file_path: "sharedassets0.assets".into(),
+                path_id: 10,
+                transform: None,
+                components: Vec::new(),
+                parent: None,
+                children: vec![UnityAssetObjectReference {
+                    file_path: "level0".into(),
+                    path_id: 20,
+                }],
+                name: Some("Root".into()),
+                layer: None,
+                tag: None,
+                active: None,
+                scene_file: None,
+                local_position: None,
+                local_rotation: None,
+                local_scale: None,
+            },
+            UnityGameObjectHierarchyNode {
+                file_path: "level0".into(),
+                path_id: 20,
+                transform: None,
+                components: Vec::new(),
+                parent: Some(UnityAssetObjectReference {
+                    file_path: "sharedassets0.assets".into(),
+                    path_id: 10,
+                }),
+                children: Vec::new(),
+                name: Some("Child".into()),
+                layer: None,
+                tag: None,
+                active: None,
+                scene_file: Some("level0".into()),
+                local_position: None,
+                local_rotation: None,
+                local_scale: None,
+            },
+        ];
+        let roots = vec![UnitySceneRootNode {
+            scene_file: "level0".into(),
+            scene_roots_path_id: 99,
+            root_transforms: Vec::new(),
+            root_game_objects: vec![UnityAssetObjectReference {
+                file_path: "sharedassets0.assets".into(),
+                path_id: 10,
+            }],
+            unresolved_roots: Vec::new(),
+        }];
+
+        let warnings = apply_unity_scene_root_attribution(&mut objects, &roots);
+        assert!(warnings.is_empty());
+        assert_eq!(objects[0].scene_file.as_deref(), Some("level0"));
+        assert_eq!(objects[1].scene_file.as_deref(), Some("level0"));
+    }
+
+    #[test]
+    fn leaves_scene_ownership_unassigned_when_roots_conflict() {
+        let mut objects = vec![UnityGameObjectHierarchyNode {
+            file_path: "sharedassets0.assets".into(),
+            path_id: 10,
+            transform: None,
+            components: Vec::new(),
+            parent: None,
+            children: Vec::new(),
+            name: Some("Shared".into()),
+            layer: None,
+            tag: None,
+            active: None,
+            scene_file: None,
+            local_position: None,
+            local_rotation: None,
+            local_scale: None,
+        }];
+        let roots = ["level0", "level1"].into_iter().map(|scene_file| UnitySceneRootNode {
+            scene_file: scene_file.into(),
+            scene_roots_path_id: 99,
+            root_transforms: Vec::new(),
+            root_game_objects: vec![UnityAssetObjectReference {
+                file_path: "sharedassets0.assets".into(),
+                path_id: 10,
+            }],
+            unresolved_roots: Vec::new(),
+        }).collect::<Vec<_>>();
+
+        let warnings = apply_unity_scene_root_attribution(&mut objects, &roots);
+        assert_eq!(warnings.len(), 1);
+        assert!(objects[0].scene_file.is_none());
+        assert!(warnings[0].contains("ambiguous"));
+    }
 
     fn entry(path: &str, kind: FileKind) -> InventoryEntry {
         InventoryEntry {
