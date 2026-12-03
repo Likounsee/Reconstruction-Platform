@@ -230,7 +230,7 @@ fn discover_steam(candidates: &mut Vec<GameCandidate>) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Some(file_name) = path.file_name().and_then(|v| v.to_str()) else { continue; };
-                if !file_name.starts_with("appmanifest_") || path.extension().is_none_or(|e| e != "acf") { continue; }
+                if !file_name.starts_with("appmanifest_") || path.extension().and_then(|e| e.to_str()) != Some("acf") { continue; }
                 let Ok(text) = fs::read_to_string(&path) else { continue; };
                 let Some(app_id) = quoted_value(&text, "appid") else { continue; };
                 let name = quoted_value(&text, "name").unwrap_or_else(|| format!("Steam App {app_id}"));
@@ -256,7 +256,7 @@ fn discover_epic(candidates: &mut Vec<GameCandidate>) {
         let Ok(entries) = fs::read_dir(root) else { continue; };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "item") { continue; }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("item") { continue; }
             let Ok(text) = fs::read_to_string(&path) else { continue; };
             let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { continue; };
             let install_path = json.get("InstallLocation").and_then(serde_json::Value::as_str).map(PathBuf::from);
@@ -289,7 +289,7 @@ fn discover_gog(candidates: &mut Vec<GameCandidate>) {
             let path = entry.path();
             if !path.is_dir() { continue; }
             let has_executable = fs::read_dir(&path).ok().into_iter().flatten().flatten().any(|child| {
-                child.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("sh"))
+                child.path().extension().is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe") || ext.to_string_lossy().eq_ignore_ascii_case("sh"))
             });
             if has_executable {
                 candidates.push(GameCandidate { source: InstallSource::Gog, name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), install_path: path, platform_id: None, version: None });
