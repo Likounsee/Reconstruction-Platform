@@ -289,6 +289,16 @@ pub struct UnityComponentNode {
     pub references: Vec<UnityAssetObjectDependency>,
 }
 
+/// Explicit scene roots read from Unity's SceneRoots serialized object (ClassID 1660057539).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitySceneRootNode {
+    pub scene_file: String,
+    pub scene_roots_path_id: i64,
+    pub root_transforms: Vec<UnityAssetObjectReference>,
+    pub root_game_objects: Vec<UnityAssetObjectReference>,
+    pub unresolved_roots: Vec<UnityAssetObjectDependency>,
+}
+
 /// File, object, and partial GameObject hierarchy graph. Edges are resolved only
 /// when their target file and PathID are indexed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -299,6 +309,7 @@ pub struct UnityAssetGraph {
     pub object_dependencies: Vec<UnityAssetObjectDependency>,
     pub game_objects: Vec<UnityGameObjectHierarchyNode>,
     pub components: Vec<UnityComponentNode>,
+    pub scene_roots: Vec<UnitySceneRootNode>,
     pub hierarchy_warnings: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -722,6 +733,90 @@ fn build_unity_component_nodes(
     result
 }
 
+fn build_unity_scene_roots(
+    objects: &[UnityAssetObjectNode],
+    dependencies: &[UnityAssetObjectDependency],
+) -> Vec<UnitySceneRootNode> {
+    const SCENE_ROOTS_CLASS_ID: i32 = 1_660_059_753;
+    let object_index = objects.iter()
+        .map(|object| ((normalize_asset_path(&object.file_path), object.path_id), object))
+        .collect::<BTreeMap<_, _>>();
+    let mut transform_owners = BTreeMap::<(String, i64), UnityAssetObjectReference>::new();
+    for dependency in dependencies {
+        if dependency.property_path != "m_GameObject" || !dependency.target_resolved {
+            continue;
+        }
+        let source_key = (normalize_asset_path(&dependency.source_file), dependency.source_path_id);
+        let Some(source) = object_index.get(&source_key) else { continue };
+        if !matches!(source.class_id, Some(4 | 224)) {
+            continue;
+        }
+        let Some(target_path) = dependency.target_file_path.as_ref() else { continue };
+        let target_key = (normalize_asset_path(target_path), dependency.target_path_id);
+        if object_index.get(&target_key).is_none_or(|target| target.class_id != Some(1)) {
+            continue;
+        }
+        transform_owners.insert(source_key, UnityAssetObjectReference {
+            file_path: target_path.clone(),
+            path_id: dependency.target_path_id,
+        });
+    }
+
+    let mut scenes = Vec::new();
+    for scene_roots in objects.iter().filter(|object| object.class_id == Some(SCENE_ROOTS_CLASS_ID)) {
+        let mut root_transforms = Vec::new();
+        let mut root_game_objects = Vec::new();
+        let mut unresolved_roots = Vec::new();
+        for edge in dependencies.iter().filter(|edge| {
+            normalize_asset_path(&edge.source_file) == normalize_asset_path(&scene_roots.file_path)
+                && edge.source_path_id == scene_roots.path_id
+                && edge.property_path.starts_with("m_Roots[")
+        }) {
+            if let Some(target_path) = edge.target_file_path.as_ref() {
+                let transform = UnityAssetObjectReference {
+                    file_path: target_path.clone(),
+                    path_id: edge.target_path_id,
+                };
+                if !root_transforms.contains(&transform) {
+                    root_transforms.push(transform.clone());
+                }
+                if edge.target_resolved {
+                    let transform_key = (normalize_asset_path(target_path), edge.target_path_id);
+                    if let Some(owner) = transform_owners.get(&transform_key) {
+                        if !root_game_objects.contains(owner) {
+                            root_game_objects.push(owner.clone());
+                        }
+                    } else {
+                        unresolved_roots.push(edge.clone());
+                    }
+                } else {
+                    unresolved_roots.push(edge.clone());
+                }
+            } else {
+                unresolved_roots.push(edge.clone());
+            }
+        }
+        root_transforms.sort();
+        root_game_objects.sort();
+        unresolved_roots.sort_by(|a, b| {
+            a.property_path.cmp(&b.property_path)
+                .then_with(|| a.target_path_id.cmp(&b.target_path_id))
+        });
+        scenes.push(UnitySceneRootNode {
+            scene_file: scene_roots.file_path.clone(),
+            scene_roots_path_id: scene_roots.path_id,
+            root_transforms,
+            root_game_objects,
+            unresolved_roots,
+        });
+    }
+    scenes.sort_by(|a, b| {
+        normalize_asset_path(&a.scene_file).cmp(&normalize_asset_path(&b.scene_file))
+            .then_with(|| a.scene_roots_path_id.cmp(&b.scene_roots_path_id))
+    });
+    scenes
+}
+
 pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     let mut files = Vec::new();
     let mut objects = Vec::new();
@@ -910,6 +1005,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     let (game_objects, hierarchy_warnings) =
         build_unity_game_object_hierarchy(&objects, &object_dependencies);
     let components = build_unity_component_nodes(&objects, &object_dependencies);
+    let scene_roots = build_unity_scene_roots(&objects, &object_dependencies);
 
     warnings.sort();
 
@@ -920,6 +1016,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         object_dependencies,
         game_objects,
         components,
+        scene_roots,
         hierarchy_warnings,
         warnings,
     }
@@ -1365,6 +1462,54 @@ mod tests {
         assert_eq!(components[0].properties.len(), 2);
         assert_eq!(components[0].references.len(), 1);
         assert!(!components[0].references[0].target_resolved);
+    }
+
+    #[test]
+    fn resolves_scene_roots_to_root_gameobjects_using_scene_roots_object() {
+        let objects = vec![
+            UnityAssetObjectNode {
+                file_path: "Data/level0".into(), path_id: 100,
+                class_id: Some(1_660_059_753), type_index: 0,
+                type_name: Some("SceneRoots".into()), script_type_index: None,
+                script_id: None, type_tree_format_version: None, payload_offset: 0,
+                payload_size: 0, properties: Vec::new(),
+            },
+            UnityAssetObjectNode {
+                file_path: "Data/level0".into(), path_id: 10, class_id: Some(4),
+                type_index: 1, type_name: Some("Transform".into()), script_type_index: None,
+                script_id: None, type_tree_format_version: None, payload_offset: 0,
+                payload_size: 0, properties: Vec::new(),
+            },
+            UnityAssetObjectNode {
+                file_path: "Data/level0".into(), path_id: 1, class_id: Some(1),
+                type_index: 2, type_name: Some("GameObject".into()), script_type_index: None,
+                script_id: None, type_tree_format_version: None, payload_offset: 0,
+                payload_size: 0, properties: Vec::new(),
+            },
+        ];
+        let dependencies = vec![
+            UnityAssetObjectDependency {
+                source_file: "Data/level0".into(), source_path_id: 100,
+                property_path: "m_Roots[0]".into(), target_file_id: 0,
+                target_file_path: Some("Data/level0".into()), target_path_id: 10,
+                target_resolved: true,
+            },
+            UnityAssetObjectDependency {
+                source_file: "Data/level0".into(), source_path_id: 10,
+                property_path: "m_GameObject".into(), target_file_id: 0,
+                target_file_path: Some("Data/level0".into()), target_path_id: 1,
+                target_resolved: true,
+            },
+        ];
+
+        let scenes = build_unity_scene_roots(&objects, &dependencies);
+        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes[0].scene_file, "Data/level0");
+        assert_eq!(scenes[0].root_transforms.len(), 1);
+        assert_eq!(scenes[0].root_transforms[0].path_id, 10);
+        assert_eq!(scenes[0].root_game_objects.len(), 1);
+        assert_eq!(scenes[0].root_game_objects[0].path_id, 1);
+        assert!(scenes[0].unresolved_roots.is_empty());
     }
 
     fn unknown_engine_is_explicit() {
