@@ -657,7 +657,7 @@ pub fn disassemble_binary_bytes(
                 if target < *section_address || target >= section_end || !known_addresses.insert(target) {
                     continue;
                 }
-                if candidates.len() + functions.len() >= MAX_FUNCTIONS {
+                if candidates.len() >= MAX_FUNCTIONS {
                     limitations.push(format!("recursive function discovery capped at {MAX_FUNCTIONS} functions"));
                     break;
                 }
@@ -683,7 +683,7 @@ pub fn disassemble_binary_bytes(
         limitations.push(format!("function output capped at {MAX_FUNCTIONS} functions"));
     }
     if function_symbols.is_empty() {
-        limitations.push("no function symbols found; only the executable entry point can be used as a fallback".to_owned());
+        limitations.push("no function symbols found; function discovery starts at the executable entry point and follows reachable direct calls".to_owned());
     }
     limitations.push("symbol-derived function boundaries are best-effort; optimized, stripped, obfuscated and hand-written code may not expose complete function boundaries".to_owned());
     limitations.push("only little-endian x86 and x86-64 are decoded in this version; ARM, ARM64, MIPS and other architectures are not yet supported".to_owned());
