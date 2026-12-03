@@ -409,10 +409,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 properties: &[reconstruction_formats::UnityObjectProperty],
                 path: &str,
             ) -> Option<f64> {
-                properties.iter().find(|p| p.property_path == path).and_then(|p| match p.value {
-                    reconstruction_formats::UnityScalarValue::Float(v) => Some(v),
-                    reconstruction_formats::UnityScalarValue::Signed(v) => Some(v as f64),
-                    reconstruction_formats::UnityScalarValue::Unsigned(v) => Some(v as f64),
+                properties.iter().find(|p| p.property_path == path).and_then(|p| match &p.value {
+                    reconstruction_formats::UnityScalarValue::Float(v) => Some(*v),
+                    reconstruction_formats::UnityScalarValue::Signed(v) => Some(*v as f64),
+                    reconstruction_formats::UnityScalarValue::Unsigned(v) => Some(*v as f64),
                     _ => None,
                 })
             }
@@ -500,7 +500,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let emission = color_from_saved(&material.properties, "m_Colors", &["_EmissionColor"]);
                 let metallic = float_from_saved(&material.properties, "m_Floats", &["_Metallic"]);
                 let smoothness = float_from_saved(&material.properties, "m_Floats", &["_Smoothness", "_Glossiness"]);
-                let roughness = smoothness.map(|value| (1.0 - value.clamp(0.0, 1.0)));
+                let roughness = smoothness.map(|value| 1.0 - value.clamp(0.0, 1.0));
                 let alpha_cutoff = float_from_saved(&material.properties, "m_Floats", &["_Cutoff"]);
                 if shader.is_none() { warnings.push("shader PPtr was not resolved from the material payload".into()); }
                 let texture_names = saved_entries(&material.properties, "m_TexEnvs");
