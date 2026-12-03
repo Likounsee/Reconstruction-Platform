@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 serde.workspace = true
 reconstruction-scanner = { path = "../scanner" }
+reconstruction-formats = { path = "../formats" }
 
 [lints]
 workspace = true
