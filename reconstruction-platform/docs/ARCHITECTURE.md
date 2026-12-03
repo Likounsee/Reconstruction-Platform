@@ -42,7 +42,8 @@ Les crates métier ne dépendent pas de l'interface desktop, de GitHub ou d'un b
 
 - `reconstruction-domain` : identifiants typés, modèles d'installation et machine à états des tâches.
 - `reconstruction-scanner` : découverte best-effort Steam/Epic/GOG, parcours borné et inventaire SHA-256.
-- `reconstruction-binary-inspection` : inspection statique bornée PE/ELF/Mach-O, sections, symboles et premières signatures de technologies ; commande autonome `reconstruction-binary-inspect`.
+- `reconstruction-binary-inspection` : inspection statique bornée PE/ELF/Mach-O, sections, symboles, imports/exports, métadonnées de build et premières signatures de technologies ; intégré à `analyze`.
+- `reconstruction-disassembly` : désassemblage statique borné x86/x86-64 via iced-x86, récupération best-effort des fonctions depuis les symboles et le point d'entrée, cibles des branchements directs ; aucune exécution du binaire.
 - `reconstruction-analysis` : classement heuristique des moteurs avec preuves associées et enrichissement des versions à partir des en-têtes UnityFS/Godot PCK validés ; aucune compatibilité n'est déduite de ce seul classement.
 - `reconstruction-formats` : inspection bornée UnityFS/Godot PCK et extraction en staging des PCK v2-v4 non chiffrés avec vérification MD5, ainsi que des nœuds UnityFS non chiffrés utilisant des blocs bruts/LZMA/LZ4/LZ4HC.
 - `reconstruction-footprints` : Footprints et format binaire des Playbooks.
