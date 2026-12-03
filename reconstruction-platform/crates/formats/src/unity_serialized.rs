@@ -47,7 +47,7 @@ pub enum UnitySerializedFileError {
         #[source]
         source: io::Error,
     },
-    #[error("unsupported Unity SerializedFile version {0}; this parser currently supports versions 9 through 21")]
+    #[error("unsupported Unity SerializedFile version {0}; this parser currently supports versions 9 through 50")]
     UnsupportedVersion(u32),
     #[error("invalid Unity SerializedFile: {0}")]
     InvalidFile(String),
@@ -321,7 +321,8 @@ mod tests {
         let path = temp_file(&bytes);
         assert!(matches!(inspect_unity_serialized_file(&path), Err(UnitySerializedFileError::InvalidFile(_))));
         fs::remove_file(path).unwrap();
-    } 
+    }
+
     #[test]
     fn reads_modern_64_bit_header() {
         for endianness in [MetadataEndianness::Little, MetadataEndianness::Big] {
