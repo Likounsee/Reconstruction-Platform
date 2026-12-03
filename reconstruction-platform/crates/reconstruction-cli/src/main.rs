@@ -1965,6 +1965,72 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }
         }
 
+        // Remove dangling hierarchy edges left by stripped objects removed from this
+        // Prefab instance. References outside this scene remain untouched.
+        for game_object in &mut game_objects {
+            if let Some(children) = game_object["transform"]["children"].as_array_mut() {
+                children.retain(|child| {
+                    let (Some(file_path), Some(path_id)) = (
+                        child["file_path"].as_str(), child["path_id"].as_i64()
+                    ) else { return true };
+                    !removed_instances.contains(&reference_key(file_path, path_id))
+                });
+            }
+            if let (Some(file_path), Some(path_id)) = (
+                game_object["transform"]["parent"]["file_path"].as_str(),
+                game_object["transform"]["parent"]["path_id"].as_i64()
+            ) {
+                if removed_instances.contains(&reference_key(file_path, path_id)) {
+                    game_object["transform"]["parent"] = serde_json::Value::Null;
+                }
+            }
+        }
+
+        // Reconnect added GameObjects to their resolved parent Transform. Unparented
+        // additions are exposed as explicit additional scene roots, not silently lost.
+        let mut added_root_game_objects = Vec::new();
+        let added_objects = game_objects.iter()
+            .filter(|value| value.get("prefab_instance_path_id").is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        for added in added_objects {
+            let (Some(file_path), Some(path_id)) = (
+                added["file_path"].as_str(), added["path_id"].as_i64()
+            ) else { continue };
+            let child_transform = added["transform"]["path_id"].as_i64().map(|transform_id| {
+                serde_json::json!({"file_path": file_path, "path_id": transform_id})
+            });
+            let parent = &added["transform"]["parent"];
+            if let (Some(parent_file), Some(parent_id), Some(child_transform)) = (
+                parent["file_path"].as_str(), parent["path_id"].as_i64(), child_transform
+            ) {
+                if let Some(parent_game_object) = game_objects.iter_mut().find(|value| {
+                    value["transform"]["path_id"].as_i64() == Some(parent_id)
+                        && value["file_path"].as_str().is_some_and(|candidate| {
+                            candidate.replace('\\', "/").eq_ignore_ascii_case(&parent_file.replace('\\', "/"))
+                        })
+                }) {
+                    let children = parent_game_object["transform"]["children"]
+                        .as_array_mut();
+                    if let Some(children) = children {
+                        if !children.iter().any(|value| {
+                            value["path_id"].as_i64() == Some(path_id)
+                                && value["file_path"].as_str().is_some_and(|candidate| candidate.eq_ignore_ascii_case(file_path))
+                        }) {
+                            children.push(child_transform);
+                        }
+                    }
+                }
+            } else {
+                added_root_game_objects.push(serde_json::json!({
+                    "file_path": file_path,
+                    "path_id": path_id,
+                    "transform_path_id": added["transform"]["path_id"],
+                    "prefab_instance_path_id": added["prefab_instance_path_id"]
+                }));
+            }
+        }
+
         // Rebuild resource links from the final component copies, after Prefab overrides.
         for game_object in &mut game_objects {
             let components = game_object["components"].as_array().cloned().unwrap_or_default();
@@ -1994,10 +2060,22 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }).collect());
         }
 
-        let roots = graph.scene_roots.iter()
+        let mut roots = graph.scene_roots.iter()
             .filter(|roots| roots.scene_file == *scene_file)
             .map(|roots| serde_json::to_value(roots).unwrap_or(serde_json::Value::Null))
             .collect::<Vec<_>>();
+        for root in &mut roots {
+            for field in ["root_game_objects", "root_transforms"] {
+                if let Some(values) = root[field].as_array_mut() {
+                    values.retain(|reference| {
+                        let (Some(file_path), Some(path_id)) = (
+                            reference["file_path"].as_str(), reference["path_id"].as_i64()
+                        ) else { return true };
+                        !removed_instances.contains(&reference_key(file_path, path_id))
+                    });
+                }
+            }
+        }
         serde_json::json!({
             "file_path": scene_file,
             "roots": roots,
@@ -2007,6 +2085,8 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "applied_prefab_instances": prefabs.len(),
                 "removed_mapped_objects": removed_instances.len(),
                 "merged_added_game_objects": prefabs.iter().map(|prefab| prefab["instance_snapshot"]["added_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count())).sum::<usize>(),
+                "added_root_game_objects": added_root_game_objects,
+                "dangling_removed_hierarchy_edges_pruned": true,
                 "fully_materialized": false,
                 "remaining_work": ["nested Prefabs and variants", "complete Unity runtime component semantics"]
             }
