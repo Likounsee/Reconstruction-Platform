@@ -33,36 +33,9 @@ impl Default for ScanOptions {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileSignature {
-    UnityFs,
-    GodotPck,
-    ValveVpk,
-    BethesdaBsa,
-    BethesdaBa2,
-    QuakePack,
-    Wad,
-    Zip,
-    SevenZip,
-    Rar,
-    Gzip,
-    Zstandard,
-    Sqlite,
-    Pe,
-    Elf,
-    MachO,
-    JavaClass,
-    WebAssembly,
-    Png,
-    Jpeg,
-    Gif,
-    Bmp,
-    Tiff,
-    Dds,
-    Glb,
-    Mp4,
-    Flac,
-    Fsb,
-    Ogg,
-    Riff,
+    UnityFs, GodotPck, ValveVpk, BethesdaBsa, BethesdaBa2, QuakePack, Wad,
+    Zip, SevenZip, Rar, Gzip, Zstandard, Sqlite, Pe, Elf, MachO, JavaClass,
+    WebAssembly, Png, Jpeg, Gif, Bmp, Tiff, Dds, Glb, Mp4, Flac, Fsb, Ogg, Riff,
     Unknown,
 }
 
@@ -73,7 +46,7 @@ fn detect_signature(header: &[u8]) -> FileSignature {
         FileSignature::GodotPck
     } else if header.starts_with(&[0x34, 0x12, 0xAA, 0x55]) {
         FileSignature::ValveVpk
-    } else if header.starts_with(b"BSA\\0") {
+    } else if header.starts_with(b"BSA\0") {
         FileSignature::BethesdaBsa
     } else if header.starts_with(b"BTDX") {
         FileSignature::BethesdaBa2
@@ -81,38 +54,38 @@ fn detect_signature(header: &[u8]) -> FileSignature {
         FileSignature::QuakePack
     } else if header.starts_with(b"IWAD") || header.starts_with(b"PWAD") {
         FileSignature::Wad
-    } else if header.starts_with(b"PK\\x03\\x04") || header.starts_with(b"PK\\x05\\x06") || header.starts_with(b"PK\\x07\\x08") {
+    } else if header.starts_with(b"PK\x03\x04") || header.starts_with(b"PK\x05\x06") || header.starts_with(b"PK\x07\x08") {
         FileSignature::Zip
-    } else if header.starts_with(b"7z\\xBC\\xAF\\x27\\x1C") {
+    } else if header.starts_with(b"7z\xBC\xAF\x27\x1C") {
         FileSignature::SevenZip
-    } else if header.starts_with(b"Rar!\\x1A\\x07") {
+    } else if header.starts_with(b"Rar!\x1A\x07") {
         FileSignature::Rar
-    } else if header.starts_with(b"\\x1F\\x8B") {
+    } else if header.starts_with(b"\x1F\x8B") {
         FileSignature::Gzip
-    } else if header.starts_with(b"\\x28\\xB5\\x2F\\xFD") {
+    } else if header.starts_with(b"\x28\xB5\x2F\xFD") {
         FileSignature::Zstandard
-    } else if header.starts_with(b"SQLite format 3\\0") {
+    } else if header.starts_with(b"SQLite format 3\0") {
         FileSignature::Sqlite
     } else if header.starts_with(b"MZ") {
         FileSignature::Pe
-    } else if header.starts_with(b"\\x7FELF") {
+    } else if header.starts_with(b"\x7FELF") {
         FileSignature::Elf
-    } else if header.starts_with(b"\\xFE\\xED\\xFA\\xCE") || header.starts_with(b"\\xFE\\xED\\xFA\\xCF")
-        || header.starts_with(b"\\xCE\\xFA\\xED\\xFE") || header.starts_with(b"\\xCF\\xFA\\xED\\xFE") {
+    } else if header.starts_with(b"\xFE\xED\xFA\xCE") || header.starts_with(b"\xFE\xED\xFA\xCF")
+        || header.starts_with(b"\xCE\xFA\xED\xFE") || header.starts_with(b"\xCF\xFA\xED\xFE") {
         FileSignature::MachO
-    } else if header.starts_with(b"\\xCA\\xFE\\xBA\\xBE") {
+    } else if header.starts_with(b"\xCA\xFE\xBA\xBE") {
         FileSignature::JavaClass
-    } else if header.starts_with(b"\\0asm") {
+    } else if header.starts_with(b"\0asm") {
         FileSignature::WebAssembly
-    } else if header.starts_with(b"\\x89PNG\\r\\n\\x1A\\n") {
+    } else if header.starts_with(b"\x89PNG\r\n\x1A\n") {
         FileSignature::Png
-    } else if header.starts_with(b"\\xFF\\xD8\\xFF") {
+    } else if header.starts_with(b"\xFF\xD8\xFF") {
         FileSignature::Jpeg
     } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
         FileSignature::Gif
     } else if header.starts_with(b"BM") {
         FileSignature::Bmp
-    } else if header.starts_with(b"II*\\0") || header.starts_with(b"MM\\0*") {
+    } else if header.starts_with(b"II*\0") || header.starts_with(b"MM\0*") {
         FileSignature::Tiff
     } else if header.starts_with(b"DDS ") {
         FileSignature::Dds
@@ -435,31 +408,31 @@ mod tests {
     #[test]
     fn detects_container_and_asset_signatures_without_trusting_extensions() {
         let cases: &[(&[u8], FileSignature)] = &[
-            (b"UnityFS\\0", FileSignature::UnityFs),
-            (b"GDPC\\0", FileSignature::GodotPck),
+            (b"UnityFS\0", FileSignature::UnityFs),
+            (b"GDPC\0", FileSignature::GodotPck),
             (&[0x34, 0x12, 0xAA, 0x55], FileSignature::ValveVpk),
-            (b"BSA\\0", FileSignature::BethesdaBsa),
+            (b"BSA\0", FileSignature::BethesdaBsa),
             (b"BTDX", FileSignature::BethesdaBa2),
             (b"PACK", FileSignature::QuakePack),
             (b"PWAD", FileSignature::Wad),
-            (b"PK\\x03\\x04", FileSignature::Zip),
-            (b"7z\\xBC\\xAF\\x27\\x1C", FileSignature::SevenZip),
-            (b"Rar!\\x1A\\x07", FileSignature::Rar),
-            (b"\\x1F\\x8B", FileSignature::Gzip),
-            (b"\\x28\\xB5\\x2F\\xFD", FileSignature::Zstandard),
-            (b"SQLite format 3\\0", FileSignature::Sqlite),
+            (b"PK\x03\x04", FileSignature::Zip),
+            (b"7z\xBC\xAF\x27\x1C", FileSignature::SevenZip),
+            (b"Rar!\x1A\x07", FileSignature::Rar),
+            (b"\x1F\x8B", FileSignature::Gzip),
+            (b"\x28\xB5\x2F\xFD", FileSignature::Zstandard),
+            (b"SQLite format 3\0", FileSignature::Sqlite),
             (b"MZ", FileSignature::Pe),
-            (b"\\x7FELF", FileSignature::Elf),
-            (b"\\xCA\\xFE\\xBA\\xBE", FileSignature::JavaClass),
-            (b"\\0asm", FileSignature::WebAssembly),
-            (b"\\x89PNG\\r\\n\\x1A\\n", FileSignature::Png),
-            (b"\\xFF\\xD8\\xFF", FileSignature::Jpeg),
+            (b"\x7FELF", FileSignature::Elf),
+            (b"\xCA\xFE\xBA\xBE", FileSignature::JavaClass),
+            (b"\0asm", FileSignature::WebAssembly),
+            (b"\x89PNG\r\n\x1A\n", FileSignature::Png),
+            (b"\xFF\xD8\xFF", FileSignature::Jpeg),
             (b"GIF89a", FileSignature::Gif),
             (b"BM", FileSignature::Bmp),
-            (b"II*\\0", FileSignature::Tiff),
+            (b"II*\0", FileSignature::Tiff),
             (b"DDS ", FileSignature::Dds),
             (b"glTF", FileSignature::Glb),
-            (b"\\0\\0\\0\\x18ftyp", FileSignature::Mp4),
+            (b"\0\0\0\x18ftyp", FileSignature::Mp4),
             (b"fLaC", FileSignature::Flac),
             (b"FSB5", FileSignature::Fsb),
             (b"OggS", FileSignature::Ogg),
