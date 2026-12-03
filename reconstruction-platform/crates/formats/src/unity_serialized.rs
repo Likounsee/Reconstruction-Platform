@@ -802,8 +802,16 @@ fn read_serialized_type(
                 return Err(invalid("TypeTree blob exceeds the 16 MiB safety limit"));
             }
             let mut blob = Vec::with_capacity(blob_size + 8);
-            blob.extend_from_slice(&(node_count as u32).to_le_bytes());
-            blob.extend_from_slice(&(string_size as u32).to_le_bytes());
+            match reader.endianness {
+                MetadataEndianness::Little => {
+                    blob.extend_from_slice(&(node_count as u32).to_le_bytes());
+                    blob.extend_from_slice(&(string_size as u32).to_le_bytes());
+                }
+                MetadataEndianness::Big => {
+                    blob.extend_from_slice(&(node_count as u32).to_be_bytes());
+                    blob.extend_from_slice(&(string_size as u32).to_be_bytes());
+                }
+            }
             blob.extend_from_slice(reader.take(blob_size)?);
             let (_, nodes, strings) = parse_type_tree_blob(&blob, reader.endianness, false)?;
             type_tree_nodes = nodes;
@@ -1175,12 +1183,12 @@ mod object_table_tests {
     fn parses_inline_type_tree_nodes() {
         let mut blob = Vec::new();
         little_u32(1, &mut blob);
-        little_u32(12, &mut blob);
+        little_u32(8, &mut blob);
         blob.extend_from_slice(&1_u16.to_le_bytes());
         blob.push(0);
         blob.push(0);
         little_u32(0, &mut blob);
-        little_u32(5, &mut blob);
+        little_u32(4, &mut blob);
         little_i32(-1, &mut blob);
         little_i32(0, &mut blob);
         little_i32(0, &mut blob);
