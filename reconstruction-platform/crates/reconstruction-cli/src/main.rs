@@ -490,6 +490,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 };
 
+                total_stream_bytes += size;
                 let conversion = (|| -> Result<String, Box<dyn std::error::Error>> {
                     let mut source = fs::File::open(&source_path)?;
                     let end = offset.checked_add(size).ok_or("external stream range overflow")?;
@@ -508,16 +509,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     let output_name = format!(
                         "{}-{}-{}x{}-{}.tga",
-                        Path::new(&resource.file_path).file_name()
-                            .and_then(|name| name.to_str()).unwrap_or("unity"),
+                        resource.file_path.chars()
+                            .map(|ch| if matches!(ch, '/' | '\\' | ':') { '_' } else { ch })
+                            .collect::<String>(),
                         resource.path_id, width, height, texture_format
-                    ).chars().map(|ch| if matches!(ch, '/' | '\\' | ':') { '_' } else { ch }).collect::<String>();
+                    );
                     write_tga(&output.join(&output_name), width, height, &rgba)?;
                     Ok(output_name)
                 })();
                 match conversion {
                     Ok(filename) => {
-                        total_stream_bytes += size;
                         record.output_file = Some(filename);
                     }
                     Err(error) => record.error = Some(error.to_string()),
