@@ -6,11 +6,13 @@
 - [x] Crate dédiée d'inspection statique PE/ELF/Mach-O via un parseur Rust maintenu, sans chargement ni exécution des binaires.
 - [x] Validation structurelle du format, architecture CPU, 32/64 bits, endianness et inventaire borné des sections/symboles.
 - [x] Premières signatures probantes pour moteurs, runtimes, APIs graphiques, audio et physique, avec offsets et niveaux de confiance indicatifs.
-- [ ] Extraction structurée des bibliothèques importées, exports et métadonnées de build par format.
-- [ ] Intégration de l'inspection binaire dans le rapport global d'analyse d'une installation.
+- [x] Extraction structurée des bibliothèques importées, exports et métadonnées de build disponibles via les tables PE/ELF/Mach-O.
+- [x] Intégration de l'inspection binaire bornée dans le rapport global d'analyse d'une installation.
 - [ ] Détection multi-fichiers des versions de moteurs et des backends réellement utilisés, avec preuves croisées.
 - [ ] Analyse des architectures fat/universal Mach-O et des exécutables multi-architecture.
-- [ ] Désassemblage multi-architecture, graphe de fonctions et références croisées.
+- [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles de fonctions, point d'entrée de secours, cibles des branchements directs et limites explicites.
+- [ ] Décodeurs ARM/ARM64/MIPS et autres architectures ; analyse multi-architecture des exécutables Mach-O universels.
+- [ ] Graphe de flot de contrôle, références croisées d'appels et récupération de fonctions pour les binaires dépouillés/optimisés.
 
 - [x] Workspace Rust Edition 2024 et toolchain verrouillée.
 - [x] Modèles Source/Target Footprint versionnés.
