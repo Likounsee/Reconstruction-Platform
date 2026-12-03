@@ -120,9 +120,9 @@ fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<For
     let player_version = read_cstring(&mut file, path, "UnityFS")?;
     let engine_version = read_cstring(&mut file, path, "UnityFS")?;
     let declared_size = read_u64_be(&mut file, path)?;
-    let compressed_blocks_info_size = read_u32_be(&mut file, path, "UnityFS")?;
-    let uncompressed_blocks_info_size = read_u32_be(&mut file, path, "UnityFS")?;
-    let flags = read_u32_be(&mut file, path, "UnityFS")?;
+    let compressed_blocks_info_size = read_u32_be(&mut file, path)?;
+    let uncompressed_blocks_info_size = read_u32_be(&mut file, path)?;
+    let flags = read_u32_be(&mut file, path)?;
 
     let raw_header_end = file.stream_position().map_err(|e| io_error(path, e))?;
     let aligned_header_end = if format_version >= 7 {
