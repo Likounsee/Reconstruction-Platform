@@ -42,7 +42,8 @@
 ## V2 — Reconstruction
 - [x] Décodage Texture2D externe RGB24/RGBA32/BGRA32/DXT1/DXT3/DXT5/BC4/BC5 en RGBA8 et export TGA avec manifeste, limites mémoire et validation des plages.
 - [ ] Formats Texture2D restants (BC6H/BC7, ETC/EAC, ASTC, formats HDR) et payloads inline ; conversion PNG/KTX2.
-- [ ] Décodage des flux Mesh (vertex streams, index buffers, submeshes, normales, UV, compression) et conversion glTF 2.0.
+- [x] Décodage des vertex streams Unity non compressés (Float32/Float16, formats normalisés et entiers 8/16/32 bits), positions/normales/tangentes/UV0/couleurs, index buffers UInt16/UInt32 et sous-maillages triangles/lignes/points ; export glTF 2.0 avec buffer binaire compagnon.
+- [ ] Lecture directe des TypeTrees Mesh Unity, flux vertex externalisés, données Mesh compressées, quads/line strips, UV1..UV7, blend shapes, skinning/bones, bind poses et intégration à la commande CLI.
 - [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
 - [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
 - [ ] Conversion des Materials/Shaders et reconstruction des liaisons textures.
