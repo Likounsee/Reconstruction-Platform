@@ -252,9 +252,9 @@ fn decode_indices(input: &UnityMeshDecodeInput<'_>) -> Result<Vec<UnityMeshPrimi
 
 fn property_unsigned(properties: &[crate::UnityObjectProperty], path: &str) -> Option<u64> {
     properties.iter().find(|property| property.property_path == path).and_then(|property| {
-        match property.value {
-            UnityScalarValue::Unsigned(value) => Some(value),
-            UnityScalarValue::Signed(value) if value >= 0 => Some(value as u64),
+        match &property.value {
+            UnityScalarValue::Unsigned(value) => Some(*value),
+            UnityScalarValue::Signed(value) if *value >= 0 => Some(*value as u64),
             _ => None,
         }
     })
@@ -290,28 +290,24 @@ fn binary_property<'a>(data: &'a UnityObjectDecodedData, path: &str) -> Option<&
 }
 
 fn indexed_byte_array(properties: &[crate::UnityObjectProperty], prefix: &str) -> Result<Vec<u8>, UnityMeshError> {
-    let mut values = indexed_property(properties, prefix, "");
-    if values.is_empty() {
-        let mut indexed = properties.iter().filter_map(|property| {
+    let mut indexed = properties.iter().filter_map(|property| {
             let index = property.property_path.strip_prefix(prefix)?
                 .strip_prefix("[")?.strip_suffix("]")?.parse::<usize>().ok()?;
-            let value = match property.value {
-                UnityScalarValue::Unsigned(value) => u8::try_from(value).ok()?,
+            let value = match &property.value {
+                UnityScalarValue::Unsigned(value) => u8::try_from(*value).ok()?,
                 _ => return None,
             };
             Some((index, value))
         }).collect::<Vec<_>>();
-        indexed.sort_by_key(|(index, _)| *index);
-        if indexed.is_empty() { return Err(UnityMeshError::InvalidLayout(format!("{prefix} byte data is missing"))); }
-        if indexed.len() > MAX_BUFFER_BYTES { return Err(UnityMeshError::LimitExceeded("byte array exceeds mesh buffer limit".into())); }
-        let mut bytes = Vec::with_capacity(indexed.len());
-        for (expected, (index, value)) in indexed.into_iter().enumerate() {
-            if index != expected { return Err(UnityMeshError::InvalidLayout(format!("{prefix} byte array contains an index gap"))); }
-            bytes.push(value);
-        }
-        return Ok(bytes);
+    indexed.sort_by_key(|(index, _)| *index);
+    if indexed.is_empty() { return Err(UnityMeshError::InvalidLayout(format!("{prefix} byte data is missing"))); }
+    if indexed.len() > MAX_BUFFER_BYTES { return Err(UnityMeshError::LimitExceeded("byte array exceeds mesh buffer limit".into())); }
+    let mut bytes = Vec::with_capacity(indexed.len());
+    for (expected, (index, value)) in indexed.into_iter().enumerate() {
+        if index != expected { return Err(UnityMeshError::InvalidLayout(format!("{prefix} byte array contains an index gap"))); }
+        bytes.push(value);
     }
-    Err(UnityMeshError::InvalidLayout(format!("{prefix} byte array uses an unsupported TypeTree layout")))
+    Ok(bytes)
 }
 
 /// Decode one Mesh object directly from a Unity SerializedFile using its inline TypeTree.
@@ -338,9 +334,11 @@ fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<Unity
         .map_err(|_| UnityMeshError::UnsupportedIndexFormat(u32::MAX))?;
     let vertex_data = binary_property(data, "m_VertexData.m_Data")
         .ok_or_else(|| UnityMeshError::InvalidLayout("m_VertexData.m_Data TypelessData is missing".into()))?;
-    let mut index_buffer = binary_property(data, "m_IndexBuffer").map(ToOwned::to_owned)
-        .map(Ok)
-        .unwrap_or_else(|| indexed_byte_array(properties, "m_IndexBuffer"))?;
+    let mut index_buffer = if let Some(bytes) = binary_property(data, "m_IndexBuffer") {
+        bytes.to_vec()
+    } else {
+        indexed_byte_array(properties, "m_IndexBuffer")?
+    };
     if vertex_data.len() > MAX_BUFFER_BYTES || index_buffer.len() > MAX_BUFFER_BYTES {
         return Err(UnityMeshError::LimitExceeded("serialized Mesh buffer exceeds 512 MiB".into()));
     }
@@ -357,7 +355,7 @@ fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<Unity
 
     let mut channels = Vec::new();
     let mut stride = 0_usize;
-    for ((index, stream), ((offset_index, offset), ((format_index, format), (dimension_index, dimension)))) in
+    for (((index, stream), (offset_index, offset)), ((format_index, format), (dimension_index, dimension))) in
         channel_streams.iter().zip(&channel_offsets).zip(channel_formats.iter().zip(&channel_dimensions))
     {
         if index != offset_index || index != format_index || index != dimension_index {
@@ -411,7 +409,7 @@ fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<Unity
         let first_byte = get(0).ok_or_else(|| UnityMeshError::InvalidLayout(format!("submesh {index} firstByte is missing")))?;
         let topology = get(1).ok_or_else(|| UnityMeshError::InvalidLayout(format!("submesh {index} topology is missing")))?;
         let base_vertex = properties.iter().find(|property| property.property_path == format!("m_SubMeshes[{index}].baseVertex"))
-            .and_then(|property| match property.value { UnityScalarValue::Signed(v) => i32::try_from(v).ok(), UnityScalarValue::Unsigned(v) => i32::try_from(v).ok(), _ => None })
+            .and_then(|property| match &property.value { UnityScalarValue::Signed(v) => i32::try_from(*v).ok(), UnityScalarValue::Unsigned(v) => i32::try_from(*v).ok(), _ => None })
             .unwrap_or(0);
         let first_vertex = get(3).unwrap_or(0);
         let vertex_count = get(4).unwrap_or(u64::from(vertex_count));
