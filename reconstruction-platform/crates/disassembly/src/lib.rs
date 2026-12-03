@@ -913,7 +913,7 @@ mod tests {
         assert!(!callee_truncated);
         assert!(nested.is_empty());
         assert_eq!(callee.len(), 2);
-        assert_eq!(callee[0].mnemonic, "movz");
+        assert_eq!(callee[0].mnemonic, "mov");
         assert_eq!(callee[1].flow, "Return");
     }
 
