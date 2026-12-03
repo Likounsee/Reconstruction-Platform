@@ -1,7 +1,8 @@
 //! Bounded decoding of common Unity Texture2D stream formats into RGBA8 pixels.
 //!
 //! Supported Unity TextureFormat values: RGB24 (3), RGBA32 (4), DXT1 (10),
-//! DXT3 (11), DXT5 (12), and BGRA32 (14). Other formats are rejected explicitly.
+//! DXT3 (11), DXT5 (12), BC4 (26), BC5 (27), and BGRA32 (14).
+//! Other formats are rejected explicitly.
 use thiserror::Error;
 
 const MAX_DIMENSION: u32 = 16_384;
@@ -118,6 +119,53 @@ fn decode_bc3_block(block: &[u8], output: &mut [u8], width: usize, height: usize
     }
 }
 
+
+fn decode_bc4_channel(block: &[u8], pixels: &mut [u8; 16]) {
+    let endpoint0 = block[0];
+    let endpoint1 = block[1];
+    let mut palette = [0_u8; 8];
+    palette[0] = endpoint0;
+    palette[1] = endpoint1;
+    if endpoint0 > endpoint1 {
+        for index in 1..7 {
+            palette[index + 1] = (((7 - index) as u16 * u16::from(endpoint0)
+                + index as u16 * u16::from(endpoint1)) / 7) as u8;
+        }
+    } else {
+        for index in 1..5 {
+            palette[index + 1] = (((5 - index) as u16 * u16::from(endpoint0)
+                + index as u16 * u16::from(endpoint1)) / 5) as u8;
+        }
+        palette[6] = 0;
+        palette[7] = 255;
+    }
+    let mut indices = 0_u64;
+    for (index, byte) in block[2..8].iter().enumerate() {
+        indices |= u64::from(*byte) << (index * 8);
+    }
+    for (pixel, output) in pixels.iter_mut().enumerate() {
+        *output = palette[((indices >> (pixel * 3)) & 7) as usize];
+    }
+}
+
+fn decode_bc4_block(block: &[u8], output: &mut [u8], width: usize, height: usize, bx: usize, by: usize) {
+    let mut channel = [0_u8; 16];
+    decode_bc4_channel(block, &mut channel);
+    for (pixel, value) in channel.into_iter().enumerate() {
+        write_block_pixel(output, width, height, bx, by, pixel % 4, pixel / 4, [value, 0, 0, 255]);
+    }
+}
+
+fn decode_bc5_block(block: &[u8], output: &mut [u8], width: usize, height: usize, bx: usize, by: usize) {
+    let mut red = [0_u8; 16];
+    let mut green = [0_u8; 16];
+    decode_bc4_channel(&block[..8], &mut red);
+    decode_bc4_channel(&block[8..16], &mut green);
+    for pixel in 0..16 {
+        write_block_pixel(output, width, height, bx, by, pixel % 4, pixel / 4, [red[pixel], green[pixel], 0, 255]);
+    }
+}
+
 /// Decode a Unity Texture2D stream to tightly packed row-major RGBA8 pixels.
 /// texture_format is the numeric Unity TextureFormat enum value.
 pub fn decode_unity_texture_rgba8(
@@ -133,10 +181,10 @@ pub fn decode_unity_texture_rgba8(
         3 => usize::try_from(pixels.checked_mul(3).ok_or(UnityTextureError::SizeOverflow)?)
             .map_err(|_| UnityTextureError::SizeOverflow)?,
         4 | 14 => pixel_bytes,
-        10 | 11 | 12 => {
+        10 | 11 | 12 | 26 | 27 => {
             let blocks_x = u64::from(width.div_ceil(4));
             let blocks_y = u64::from(height.div_ceil(4));
-            let block_bytes = if texture_format == 10 { 8 } else { 16 };
+            let block_bytes = if matches!(texture_format, 10 | 26) { 8 } else { 16 };
             usize::try_from(blocks_x.checked_mul(blocks_y).and_then(|v| v.checked_mul(block_bytes))
                 .ok_or(UnityTextureError::SizeOverflow)?).map_err(|_| UnityTextureError::SizeOverflow)?
         }
@@ -162,12 +210,16 @@ pub fn decode_unity_texture_rgba8(
         10 | 11 | 12 => {
             let blocks_x = width.div_ceil(4) as usize;
             let blocks_y = height.div_ceil(4) as usize;
-            let block_size = if texture_format == 10 { 8 } else { 16 };
+            let block_size = if matches!(texture_format, 10 | 26) { 8 } else { 16 };
             for by in 0..blocks_y {
                 for bx in 0..blocks_x {
                     let offset = (by * blocks_x + bx) * block_size;
                     let block = &bytes[offset..offset + block_size];
-                    if texture_format == 10 {
+                    if texture_format == 26 {
+                        decode_bc4_block(block, &mut output, width as usize, height as usize, bx, by);
+                    } else if texture_format == 27 {
+                        decode_bc5_block(block, &mut output, width as usize, height as usize, bx, by);
+                    } else if texture_format == 10 {
                         decode_bc1_block(block, &mut output, width as usize, height as usize, bx, by);
                     } else if texture_format == 11 {
                         decode_bc2_block(block, &mut output, width as usize, height as usize, bx, by);
@@ -221,6 +273,16 @@ mod tests {
         block.extend_from_slice(&[0; 4]);
         let rgba = decode_unity_texture_rgba8(&block, 4, 4, 12).unwrap();
         assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn decodes_bc4_and_bc5_single_and_dual_channels() {
+        let mut bc4 = vec![200, 100, 0, 0, 0, 0, 0, 0];
+        let red = decode_unity_texture_rgba8(&bc4, 4, 4, 26).unwrap();
+        assert_eq!(&red[..4], &[200, 0, 0, 255]);
+        bc4.extend_from_slice(&[80, 40, 0, 0, 0, 0, 0, 0]);
+        let rg = decode_unity_texture_rgba8(&bc4, 4, 4, 27).unwrap();
+        assert_eq!(&rg[..4], &[200, 80, 0, 255]);
     }
 
     #[test]
