@@ -162,6 +162,12 @@ fn decode_indices(input: &UnityMeshDecodeInput<'_>) -> Result<Vec<UnityMeshPrimi
         0 => 2_usize, 1 => 4_usize,
         other => return Err(UnityMeshError::UnsupportedIndexFormat(other)),
     };
+    let requested_indices = input.submeshes.iter().try_fold(0_u64, |sum, submesh| {
+        sum.checked_add(u64::from(submesh.index_count))
+    }).ok_or_else(|| UnityMeshError::LimitExceeded("total index count overflow".into()))?;
+    if requested_indices > MAX_INDICES {
+        return Err(UnityMeshError::LimitExceeded("index count exceeds safety limit".into()));
+    }
     let mut primitives = Vec::new();
     let mut total_indices = 0_u64;
     for (submesh_index, submesh) in input.submeshes.iter().enumerate() {
@@ -173,7 +179,9 @@ fn decode_indices(input: &UnityMeshDecodeInput<'_>) -> Result<Vec<UnityMeshPrimi
             .ok_or_else(|| UnityMeshError::LimitExceeded("index range overflow".into()))?;
         let bytes = input.index_buffer.get(start..end)
             .ok_or_else(|| UnityMeshError::Truncated(format!("submesh {submesh_index} indices")))?;
-        let mut indices = Vec::with_capacity(submesh.index_count as usize);
+        let mut indices = Vec::new();
+        indices.try_reserve_exact(submesh.index_count as usize)
+            .map_err(|_| UnityMeshError::LimitExceeded("index allocation failed".into()))?;
         for chunk in bytes.chunks_exact(index_size) {
             let raw = if index_size == 2 {
                 u32::from(u16::from_le_bytes(chunk.try_into().expect("two-byte index")))
