@@ -73,6 +73,13 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Export Unity Materials as normalized PBR records and link MeshRenderer assignments.
+    ExportUnityMaterials {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Export bounded Unity Texture2D/AudioClip external stream payloads without decoding them.
     ExportUnityStreams {
         #[arg(long)]
@@ -347,6 +354,225 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             manifest_file.write_all(&bytes)?;
             manifest_file.flush()?;
             println!("processed {} Unity Mesh resources -> {}", manifest.len(), output.display());
+        }
+        Command::ExportUnityMaterials { path, output } => {
+            let inventory = scan_installation(
+                &path,
+                &ScanOptions { max_files: 1_000_000, max_depth: 64 },
+            )?;
+            let graph = build_unity_asset_graph(&inventory);
+            fs::create_dir_all(&output)?;
+
+            #[derive(serde::Serialize)]
+            struct TextureBinding {
+                property: String,
+                semantic: String,
+                file_path: Option<String>,
+                path_id: i64,
+                resolved: bool,
+            }
+            #[derive(serde::Serialize)]
+            struct MaterialRecord {
+                file_path: String,
+                path_id: i64,
+                name: Option<String>,
+                shader: Option<(String, i64)>,
+                base_color: Option<[f64; 4]>,
+                metallic: Option<f64>,
+                roughness: Option<f64>,
+                emission: Option<[f64; 4]>,
+                alpha_cutoff: Option<f64>,
+                texture_bindings: Vec<TextureBinding>,
+                preserved_properties: Vec<reconstruction_formats::UnityObjectProperty>,
+                warnings: Vec<String>,
+            }
+            #[derive(serde::Serialize)]
+            struct RendererAssignment {
+                renderer_file: String,
+                renderer_path_id: i64,
+                game_object_file: String,
+                game_object_path_id: i64,
+                material_slot: usize,
+                material_file: Option<String>,
+                material_path_id: i64,
+                resolved: bool,
+            }
+            #[derive(serde::Serialize)]
+            struct MaterialManifest {
+                format: &'static str,
+                materials: Vec<MaterialRecord>,
+                renderer_assignments: Vec<RendererAssignment>,
+                warnings: Vec<String>,
+            }
+
+            fn scalar_float(
+                properties: &[reconstruction_formats::UnityObjectProperty],
+                path: &str,
+            ) -> Option<f64> {
+                properties.iter().find(|p| p.property_path == path).and_then(|p| match p.value {
+                    reconstruction_formats::UnityScalarValue::Float(v) => Some(v),
+                    reconstruction_formats::UnityScalarValue::Signed(v) => Some(v as f64),
+                    reconstruction_formats::UnityScalarValue::Unsigned(v) => Some(v as f64),
+                    _ => None,
+                })
+            }
+            fn scalar_string(
+                properties: &[reconstruction_formats::UnityObjectProperty],
+                path: &str,
+            ) -> Option<String> {
+                properties.iter().find(|p| p.property_path == path).and_then(|p| match &p.value {
+                    reconstruction_formats::UnityScalarValue::String(v) => Some(v.clone()),
+                    _ => None,
+                })
+            }
+            fn saved_entries(
+                properties: &[reconstruction_formats::UnityObjectProperty],
+                collection: &str,
+            ) -> std::collections::BTreeMap<usize, (String, String)> {
+                let prefix = format!("m_SavedProperties.{collection}.Array.data[");
+                let mut names = std::collections::BTreeMap::new();
+                for property in properties {
+                    let Some(rest) = property.property_path.strip_prefix(&prefix) else { continue };
+                    let Some((index, suffix)) = rest.split_once(']') else { continue };
+                    if suffix != ".first" { continue; }
+                    let Ok(index) = index.parse::<usize>() else { continue };
+                    if let reconstruction_formats::UnityScalarValue::String(name) = &property.value {
+                        names.insert(index, (name.clone(), format!("{prefix}{index}]")));
+                    }
+                }
+                names
+            }
+            fn color_from_saved(
+                properties: &[reconstruction_formats::UnityObjectProperty],
+                collection: &str,
+                aliases: &[&str],
+            ) -> Option<[f64; 4]> {
+                let entries = saved_entries(properties, collection);
+                let (_, base) = entries.values().find(|(name, _)| aliases.contains(&name.as_str()))?;
+                Some([
+                    scalar_float(properties, &format!("{base}.second.r"))?,
+                    scalar_float(properties, &format!("{base}.second.g"))?,
+                    scalar_float(properties, &format!("{base}.second.b"))?,
+                    scalar_float(properties, &format!("{base}.second.a")).unwrap_or(1.0),
+                ])
+            }
+            fn float_from_saved(
+                properties: &[reconstruction_formats::UnityObjectProperty],
+                collection: &str,
+                aliases: &[&str],
+            ) -> Option<f64> {
+                let entries = saved_entries(properties, collection);
+                let (_, base) = entries.values().find(|(name, _)| aliases.contains(&name.as_str()))?;
+                scalar_float(properties, &format!("{base}.second"))
+            }
+            fn texture_semantic(name: &str) -> &'static str {
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("bump") || lower.contains("normal") { "normal" }
+                else if lower.contains("metal") { "metallic_roughness" }
+                else if lower.contains("emission") { "emissive" }
+                else if lower.contains("occlusion") { "occlusion" }
+                else if lower.contains("detail") { "detail" }
+                else if lower.contains("maintex") || lower.contains("basemap") || lower.contains("albedo") || lower.contains("basecolor") { "base_color" }
+                else { "unknown" }
+            }
+            fn normalized(path: &str) -> String {
+                path.replace('\\', "/").to_ascii_lowercase()
+            }
+
+            let materials = graph.resources.iter()
+                .filter(|resource| resource.kind == reconstruction_analysis::UnityResourceKind::Material)
+                .collect::<Vec<_>>();
+            let mut material_records = Vec::with_capacity(materials.len());
+            let mut material_keys = std::collections::BTreeSet::new();
+            for material in &materials {
+                material_keys.insert((normalized(&material.file_path), material.path_id));
+            }
+
+            for material in &materials {
+                let mut warnings = Vec::new();
+                let name = scalar_string(&material.properties, "m_Name");
+                let shader_edge = material.references.iter().find(|edge| edge.property_path == "m_Shader");
+                let shader = shader_edge.map(|edge| (
+                    edge.target_file_path.clone().unwrap_or_else(|| material.file_path.clone()),
+                    edge.target_path_id,
+                ));
+                let base_color = color_from_saved(&material.properties, "m_Colors", &["_BaseColor", "_Color"]);
+                let emission = color_from_saved(&material.properties, "m_Colors", &["_EmissionColor"]);
+                let metallic = float_from_saved(&material.properties, "m_Floats", &["_Metallic"]);
+                let smoothness = float_from_saved(&material.properties, "m_Floats", &["_Smoothness", "_Glossiness"]);
+                let roughness = smoothness.map(|value| (1.0 - value.clamp(0.0, 1.0)));
+                let alpha_cutoff = float_from_saved(&material.properties, "m_Floats", &["_Cutoff"]);
+                if shader.is_none() { warnings.push("shader PPtr was not resolved from the material payload".into()); }
+                let texture_names = saved_entries(&material.properties, "m_TexEnvs");
+                let mut texture_bindings = Vec::new();
+                for edge in material.references.iter().filter(|edge| edge.property_path.contains("m_SavedProperties.m_TexEnvs") && edge.property_path.ends_with("m_Texture")) {
+                    let index = edge.property_path.split("data[").nth(1)
+                        .and_then(|v| v.split(']').next()).and_then(|v| v.parse::<usize>().ok());
+                    let property = index.and_then(|i| texture_names.get(&i).map(|v| v.0.clone()))
+                        .unwrap_or_else(|| format!("texture@{}", edge.target_path_id));
+                    texture_bindings.push(TextureBinding {
+                        semantic: texture_semantic(&property).into(),
+                        property,
+                        file_path: edge.target_file_path.clone(),
+                        path_id: edge.target_path_id,
+                        resolved: edge.target_resolved,
+                    });
+                }
+                texture_bindings.sort_by(|a, b| a.property.cmp(&b.property).then_with(|| a.path_id.cmp(&b.path_id)));
+                material_records.push(MaterialRecord {
+                    file_path: material.file_path.clone(),
+                    path_id: material.path_id,
+                    name,
+                    shader,
+                    base_color,
+                    metallic,
+                    roughness,
+                    emission,
+                    alpha_cutoff,
+                    texture_bindings,
+                    preserved_properties: material.properties.clone(),
+                    warnings,
+                });
+            }
+
+            let mut renderer_assignments = Vec::new();
+            for component in graph.components.iter().filter(|component| component.kind == "MeshRenderer" || component.kind == "SkinnedMeshRenderer") {
+                for edge in component.references.iter().filter(|edge| edge.property_path.contains("m_Materials") && edge.target_path_id != 0) {
+                    let slot = edge.property_path.split("data[").nth(1)
+                        .and_then(|v| v.split(']').next()).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    let target_file = edge.target_file_path.clone();
+                    let resolved = target_file.as_ref().is_some_and(|file| material_keys.contains(&(normalized(file), edge.target_path_id)));
+                    renderer_assignments.push(RendererAssignment {
+                        renderer_file: component.file_path.clone(),
+                        renderer_path_id: component.path_id,
+                        game_object_file: component.owner.file_path.clone(),
+                        game_object_path_id: component.owner.path_id,
+                        material_slot: slot,
+                        material_file: target_file,
+                        material_path_id: edge.target_path_id,
+                        resolved: resolved && edge.target_resolved,
+                    });
+                }
+            }
+            renderer_assignments.sort_by(|a, b| normalized(&a.renderer_file).cmp(&normalized(&b.renderer_file))
+                .then_with(|| a.renderer_path_id.cmp(&b.renderer_path_id))
+                .then_with(|| a.material_slot.cmp(&b.material_slot)));
+            let warnings = graph.warnings.iter().take(10_000).cloned().collect();
+            let manifest = MaterialManifest {
+                format: "reconstruction-unity-materials-v1",
+                materials: material_records,
+                renderer_assignments,
+                warnings,
+            };
+            let manifest_path = output.join("unity-material-reconstruction.json");
+            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            println!(
+                "exported {} Unity Materials and {} MeshRenderer material assignments -> {}",
+                manifest.materials.len(), manifest.renderer_assignments.len(), manifest_path.display()
+            );
         }
         Command::ExportUnityStreams { path, output } => {
             let inventory = scan_installation(
