@@ -34,9 +34,10 @@ La découverte automatique n'est pas exhaustive. Les installations autonomes et 
 
 ### Unity SerializedFile (initial inspection)
 
-The CLI provides `inspect-unity-serialized --path <file>` for classic Unity
-SerializedFile versions 9–21. It validates the 20-byte header, declared file
-and metadata ranges, metadata byte order, target platform, and serialized type
-count with bounded metadata limits. Version 22+ (extended 64-bit header) and
-version-dependent type-tree/object-table decoding are not supported yet.
-This is a first parsing stage, not a claim of full Unity asset compatibility.
+The CLI provides `inspect-unity-serialized --path <file>` for Unity SerializedFile
+header versions 9–50. It validates the classic 20-byte header (versions 9–21)
+and the modern 48-byte large-file header (versions 22+), including 64-bit sizes
+and offsets, metadata byte order, target platform, and serialized type count under
+bounded metadata limits. Version-dependent TypeTree, object-table, and external
+reference decoding are not supported yet. This is a first parsing stage, not a
+claim of full Unity asset compatibility.
