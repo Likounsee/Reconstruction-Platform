@@ -317,12 +317,26 @@ pub fn decode_unity_mesh_serialized_object(
     path: impl AsRef<Path>,
     path_id: i64,
 ) -> Result<UnityDecodedMesh, UnityMeshError> {
-    let data = read_unity_object_decoded_data(path, path_id)
-        .map_err(|error| UnityMeshError::InvalidLayout(format!("Unity object decode failed: {error}")))?;
-    decode_unity_mesh_decoded_data(&data)
+    decode_unity_mesh_serialized_object_with_vertex_data(path, path_id, None)
 }
 
-fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<UnityDecodedMesh, UnityMeshError> {
+/// Decode a Mesh whose vertex buffer may be stored in an external Unity stream.
+/// The caller is responsible for resolving the stream path inside the game root;
+/// this function still enforces the normal Mesh buffer and layout limits.
+pub fn decode_unity_mesh_serialized_object_with_vertex_data(
+    path: impl AsRef<Path>,
+    path_id: i64,
+    external_vertex_data: Option<&[u8]>,
+) -> Result<UnityDecodedMesh, UnityMeshError> {
+    let data = read_unity_object_decoded_data(path, path_id)
+        .map_err(|error| UnityMeshError::InvalidLayout(format!("Unity object decode failed: {error}")))?;
+    decode_unity_mesh_decoded_data(&data, external_vertex_data)
+}
+
+fn decode_unity_mesh_decoded_data(
+    data: &UnityObjectDecodedData,
+    external_vertex_data: Option<&[u8]>,
+) -> Result<UnityDecodedMesh, UnityMeshError> {
     let properties = &data.properties;
     let vertex_count = u32::try_from(property_unsigned(properties, "m_VertexData.m_VertexCount")
         .ok_or_else(|| UnityMeshError::InvalidLayout("m_VertexData.m_VertexCount is missing".into()))?)
@@ -333,7 +347,11 @@ fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<Unity
     let index_format = u32::try_from(property_unsigned(properties, "m_IndexFormat").unwrap_or(0))
         .map_err(|_| UnityMeshError::UnsupportedIndexFormat(u32::MAX))?;
     let vertex_data = binary_property(data, "m_VertexData.m_Data")
-        .ok_or_else(|| UnityMeshError::InvalidLayout("m_VertexData.m_Data TypelessData is missing".into()))?;
+        .filter(|bytes| !bytes.is_empty())
+        .or(external_vertex_data)
+        .ok_or_else(|| UnityMeshError::InvalidLayout(
+            "m_VertexData.m_Data is empty and no external vertex stream was supplied".into()
+        ))?;
     let mut index_buffer = if let Some(bytes) = binary_property(data, "m_IndexBuffer") {
         bytes.to_vec()
     } else {
@@ -761,7 +779,7 @@ mod tests {
                 ],
                 endianness,
             };
-            let decoded = decode_unity_mesh_decoded_data(&data).unwrap();
+            let decoded = decode_unity_mesh_decoded_data(&data, None).unwrap();
             assert_eq!(decoded.positions, vec![[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]]);
             assert_eq!(decoded.texcoord0.as_ref().unwrap(), &vec![[0.0,0.0],[1.0,0.0],[0.0,1.0]]);
             assert_eq!(decoded.primitives[0].indices, vec![0,1,2]);
@@ -797,9 +815,22 @@ mod tests {
             ],
             endianness:MetadataEndianness::Little,
         };
-        let decoded=decode_unity_mesh_decoded_data(&data).unwrap();
+        let decoded=decode_unity_mesh_decoded_data(&data, None).unwrap();
         assert_eq!(decoded.positions,vec![[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]]);
         assert_eq!(decoded.primitives[0].indices,vec![0,1,2]);
+
+        let external_data = data.binary_properties[0].bytes.clone();
+        let external_only = UnityObjectDecodedData {
+            properties: data.properties.clone(),
+            binary_properties: vec![crate::UnityObjectBinaryProperty {
+                property_path: "m_IndexBuffer".into(),
+                bytes: data.binary_properties[1].bytes.clone(),
+            }],
+            endianness: data.endianness,
+        };
+        let decoded_external = decode_unity_mesh_decoded_data(&external_only, Some(&external_data)).unwrap();
+        assert_eq!(decoded_external.positions, decoded.positions);
+        assert_eq!(decoded_external.primitives, decoded.primitives);
     }
 
 }
