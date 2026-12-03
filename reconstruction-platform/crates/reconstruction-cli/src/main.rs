@@ -1931,44 +1931,40 @@ fn reconcile_unity_scene_transform_hierarchy(
 }
 
 
-/// Export the exact bone Transform references from a SkinnedMeshRenderer.
-/// A bone is associated with a scene GameObject only when its Transform PPtr
-/// matches exactly one indexed GameObject; unresolved and ambiguous targets stay explicit.
+/// Export exact SkinnedMeshRenderer bone PPtrs and resolve their owning GameObjects
+/// against the final scene copy. Unresolved and ambiguous targets remain explicit.
 fn build_unity_skinned_mesh_bindings(
-    component: &reconstruction_analysis::UnityComponentNode,
-    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+    component: &serde_json::Value,
+    game_objects: &[serde_json::Value],
 ) -> serde_json::Value {
     let normalized = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
-    let reference = |edge: &reconstruction_analysis::UnityAssetObjectDependency| {
-        let target_file = edge.target_file_path.as_deref();
-        let owners = if edge.target_resolved {
+    let references = component["references"].as_array().cloned().unwrap_or_default();
+    let reference = |edge: &serde_json::Value| {
+        let target_file = edge["target_file_path"].as_str();
+        let target_path_id = edge["target_path_id"].as_i64().unwrap_or_default();
+        let resolved = edge["target_resolved"] == true;
+        let owners = if resolved {
             target_file.map(|file| game_objects.iter().filter(|game_object| {
-                game_object.transform.as_ref().is_some_and(|transform| {
-                    normalized(&transform.file_path) == normalized(file)
-                        && transform.path_id == edge.target_path_id
-                })
+                normalized(game_object["transform"]["file_path"].as_str().unwrap_or("")) == normalized(file)
+                    && game_object["transform"]["path_id"].as_i64() == Some(target_path_id)
             }).collect::<Vec<_>>()).unwrap_or_default()
         } else {
             Vec::new()
         };
         let owner = if owners.len() == 1 {
-            let value = owners[0];
             serde_json::json!({
-                "file_path": value.file_path,
-                "path_id": value.path_id,
-                "name": value.name
+                "file_path": owners[0]["file_path"],
+                "path_id": owners[0]["path_id"],
+                "name": owners[0]["name"]
             })
         } else {
             serde_json::Value::Null
         };
         serde_json::json!({
-            "transform": {
-                "file_path": target_file,
-                "path_id": edge.target_path_id
-            },
-            "resolved": edge.target_resolved,
+            "transform": { "file_path": target_file, "path_id": target_path_id },
+            "resolved": resolved,
             "game_object": owner,
-            "game_object_resolution": if !edge.target_resolved {
+            "game_object_resolution": if !resolved {
                 "unresolved"
             } else {
                 match owners.len() {
@@ -1979,13 +1975,14 @@ fn build_unity_skinned_mesh_bindings(
             }
         })
     };
-    let root_bone = component.references.iter()
-        .find(|edge| edge.property_path == "m_RootBone")
+    let root_bone = references.iter()
+        .find(|edge| edge["property_path"] == "m_RootBone")
         .map(reference);
-    let mut bones = component.references.iter()
-        .filter(|edge| edge.property_path.starts_with("m_Bones"))
+    let mut bones = references.iter()
+        .filter(|edge| edge["property_path"].as_str().is_some_and(|path| path.starts_with("m_Bones")))
         .map(|edge| {
-            let index = edge.property_path.split("data[").nth(1)
+            let path = edge["property_path"].as_str().unwrap_or("");
+            let index = path.split("data[").nth(1)
                 .and_then(|value| value.split(']').next())
                 .and_then(|value| value.parse::<usize>().ok());
             let mut value = reference(edge);
@@ -1994,16 +1991,16 @@ fn build_unity_skinned_mesh_bindings(
         })
         .collect::<Vec<_>>();
     bones.sort_by_key(|bone| bone["index"].as_u64().unwrap_or(u64::MAX));
-    let mesh = component.references.iter()
-        .find(|edge| edge.property_path == "m_Mesh")
+    let mesh = references.iter()
+        .find(|edge| edge["property_path"] == "m_Mesh")
         .map(|edge| serde_json::json!({
-            "file_path": edge.target_file_path,
-            "path_id": edge.target_path_id,
-            "resolved": edge.target_resolved
+            "file_path": edge["target_file_path"],
+            "path_id": edge["target_path_id"],
+            "resolved": edge["target_resolved"]
         }));
     serde_json::json!({
-        "renderer_file": component.file_path,
-        "renderer_path_id": component.path_id,
+        "renderer_file": component["file_path"],
+        "renderer_path_id": component["path_id"],
         "mesh": mesh,
         "root_bone": root_bone,
         "bones": bones
@@ -2122,14 +2119,6 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                             })
                         })
                 }).collect::<Vec<_>>();
-                let skinning = graph.components.iter()
-                    .filter(|component| component.kind == "SkinnedMeshRenderer"
-                        && component.owner.path_id == game_object.path_id
-                        && component.owner.file_path.replace('\\', "/").eq_ignore_ascii_case(
-                            &game_object.file_path.replace('\\', "/")
-                        ))
-                    .map(|component| build_unity_skinned_mesh_bindings(component, &graph.game_objects))
-                    .collect::<Vec<_>>();
                 serde_json::json!({
                     "file_path": game_object.file_path,
                     "path_id": game_object.path_id,
@@ -2138,6 +2127,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     "layer": game_object.layer,
                     "tag": game_object.tag,
                     "transform": {
+                        "file_path": game_object.transform.as_ref().map(|value| value.file_path.as_str()),
                         "path_id": game_object.transform.as_ref().map(|value| value.path_id),
                         "local_position": game_object.local_position,
                         "local_rotation": game_object.local_rotation,
@@ -2148,7 +2138,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     "components": components,
                     "mesh_links": mesh_links,
                     "material_slots": material_slots,
-                    "skinning": skinning
+                    "skinning": []
                 })
             }).collect::<Vec<_>>();
 
@@ -2228,6 +2218,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     let mut value = value.clone();
                     let transform_reference = value["transform"].clone();
                     value["transform"] = serde_json::json!({
+                        "file_path": transform_reference["file_path"],
                         "path_id": transform_reference["path_id"],
                         "local_position": value["local_position"],
                         "local_rotation": value["local_rotation"],
@@ -2372,6 +2363,10 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                         "resolved": edge["target_resolved"]
                     }))
             }).collect());
+            game_object["skinning"] = serde_json::Value::Array(components.iter()
+                .filter(|component| component["kind"] == "SkinnedMeshRenderer")
+                .map(|component| build_unity_skinned_mesh_bindings(component, &game_objects))
+                .collect());
         }
 
         let mut roots = graph.scene_roots.iter()
@@ -2695,54 +2690,19 @@ mod tests {
 
     #[test]
     fn exports_skinned_mesh_bone_references_without_guessing_owners() {
-        use reconstruction_analysis::{
-            UnityAssetObjectDependency as Edge,
-            UnityAssetObjectReference as Reference,
-            UnityComponentNode as Component,
-            UnityGameObjectHierarchyNode as GameObject,
-        };
-        let edge = |property_path: &str, path_id: i64, resolved: bool| Edge {
-            source_file: "level0".into(),
-            source_path_id: 50,
-            property_path: property_path.into(),
-            target_file_id: 0,
-            target_file_path: Some("level0".into()),
-            target_path_id: path_id,
-            target_resolved: resolved,
-        };
-        let component = Component {
-            file_path: "level0".into(),
-            path_id: 50,
-            owner: Reference { file_path: "level0".into(), path_id: 1 },
-            class_id: Some(137),
-            type_name: Some("SkinnedMeshRenderer".into()),
-            kind: "SkinnedMeshRenderer".into(),
-            enabled: Some(true),
-            properties: Vec::new(),
-            references: vec![
-                edge("m_RootBone", 20, true),
-                edge("m_Bones.Array.data[0]", 20, true),
-                edge("m_Bones.Array.data[1]", 99, false),
-                edge("m_Mesh", 90, true),
-            ],
-        };
-        let game_object = |path_id: i64, transform_id: i64, name: &str| GameObject {
-            file_path: "level0".into(),
-            path_id,
-            transform: Some(Reference { file_path: "level0".into(), path_id: transform_id }),
-            components: Vec::new(),
-            parent: None,
-            children: Vec::new(),
-            name: Some(name.into()),
-            layer: None,
-            tag: None,
-            active: Some(true),
-            scene_file: Some("level0".into()),
-            local_position: None,
-            local_rotation: None,
-            local_scale: None,
-        };
-        let game_objects = vec![game_object(2, 20, "RootBone")];
+        let component = serde_json::json!({
+            "file_path":"level0","path_id":50,"kind":"SkinnedMeshRenderer",
+            "references":[
+                {"property_path":"m_RootBone","target_file_path":"level0","target_path_id":20,"target_resolved":true},
+                {"property_path":"m_Bones.Array.data[0]","target_file_path":"level0","target_path_id":20,"target_resolved":true},
+                {"property_path":"m_Bones.Array.data[1]","target_file_path":"level0","target_path_id":99,"target_resolved":false},
+                {"property_path":"m_Mesh","target_file_path":"sharedassets0.assets","target_path_id":90,"target_resolved":true}
+            ]
+        });
+        let game_objects = vec![serde_json::json!({
+            "file_path":"level0","path_id":2,"name":"RootBone",
+            "transform":{"file_path":"level0","path_id":20}
+        })];
         let output = build_unity_skinned_mesh_bindings(&component, &game_objects);
         assert_eq!(output["root_bone"]["game_object"]["path_id"], 2);
         assert_eq!(output["bones"][0]["index"], 0);
