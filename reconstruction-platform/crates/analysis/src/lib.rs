@@ -1066,33 +1066,57 @@ mod tests {
     fn reconstructs_gameobject_components_and_transform_parent_links() {
         let objects = vec![
             UnityAssetObjectNode {
-                file_path: "Data/scene.assets".into(), path_id: 1, class_id: Some(1),
-                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
+                file_path: "Data/level0".into(), path_id: 1, class_id: Some(1),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+                properties: vec![
+                    UnityObjectProperty { property_path: "m_Name".into(), value: UnityScalarValue::String("Root".into()) },
+                    UnityObjectProperty { property_path: "m_Layer".into(), value: UnityScalarValue::Signed(3) },
+                    UnityObjectProperty { property_path: "m_TagString".into(), value: UnityScalarValue::String("Player".into()) },
+                    UnityObjectProperty { property_path: "m_IsActive".into(), value: UnityScalarValue::Bool(true) },
+                ],
             },
             UnityAssetObjectNode {
-                file_path: "Data/scene.assets".into(), path_id: 2, class_id: Some(4),
-                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
+                file_path: "Data/level0".into(), path_id: 2, class_id: Some(4),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+                properties: vec![
+                    UnityObjectProperty { property_path: "m_LocalPosition.x".into(), value: UnityScalarValue::Float(1.0) },
+                    UnityObjectProperty { property_path: "m_LocalPosition.y".into(), value: UnityScalarValue::Float(2.0) },
+                    UnityObjectProperty { property_path: "m_LocalPosition.z".into(), value: UnityScalarValue::Float(3.0) },
+                    UnityObjectProperty { property_path: "m_LocalScale.x".into(), value: UnityScalarValue::Float(1.0) },
+                    UnityObjectProperty { property_path: "m_LocalScale.y".into(), value: UnityScalarValue::Float(1.0) },
+                    UnityObjectProperty { property_path: "m_LocalScale.z".into(), value: UnityScalarValue::Float(1.0) },
+                ],
             },
             UnityAssetObjectNode {
-                file_path: "Data/scene.assets".into(), path_id: 3, class_id: Some(1),
-                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
+                file_path: "Data/level0".into(), path_id: 3, class_id: Some(1),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+                properties: vec![
+                    UnityObjectProperty { property_path: "m_Name".into(), value: UnityScalarValue::String("Child".into()) },
+                    UnityObjectProperty { property_path: "m_IsActive".into(), value: UnityScalarValue::Bool(false) },
+                ],
             },
             UnityAssetObjectNode {
-                file_path: "Data/scene.assets".into(), path_id: 4, class_id: Some(224),
-                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
+                file_path: "Data/level0".into(), path_id: 4, class_id: Some(224),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+                properties: vec![
+                    UnityObjectProperty { property_path: "m_LocalRotation.x".into(), value: UnityScalarValue::Float(0.0) },
+                    UnityObjectProperty { property_path: "m_LocalRotation.y".into(), value: UnityScalarValue::Float(0.0) },
+                    UnityObjectProperty { property_path: "m_LocalRotation.z".into(), value: UnityScalarValue::Float(0.0) },
+                    UnityObjectProperty { property_path: "m_LocalRotation.w".into(), value: UnityScalarValue::Float(1.0) },
+                ],
             },
             UnityAssetObjectNode {
-                file_path: "Data/scene.assets".into(), path_id: 5, class_id: Some(23),
+                file_path: "Data/level0".into(), path_id: 5, class_id: Some(23),
                 type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
         ];
         let edge = |source_path_id, property_path: &str, target_path_id| {
             UnityAssetObjectDependency {
-                source_file: "Data/scene.assets".into(),
+                source_file: "Data/level0".into(),
                 source_path_id,
                 property_path: property_path.into(),
                 target_file_id: 0,
-                target_file_path: Some("Data/scene.assets".into()),
+                target_file_path: Some("Data/level0".into()),
                 target_path_id,
                 target_resolved: true,
             }
@@ -1112,9 +1136,19 @@ mod tests {
         assert_eq!(hierarchy[0].path_id, 1);
         assert_eq!(hierarchy[0].transform.as_ref().unwrap().path_id, 2);
         assert_eq!(hierarchy[0].components.len(), 2);
+        assert_eq!(hierarchy[0].name.as_deref(), Some("Root"));
+        assert_eq!(hierarchy[0].layer, Some(3));
+        assert_eq!(hierarchy[0].tag.as_deref(), Some("Player"));
+        assert_eq!(hierarchy[0].active, Some(true));
+        assert_eq!(hierarchy[0].scene_file.as_deref(), Some("Data/level0"));
+        assert_eq!(hierarchy[0].local_position, Some([1.0, 2.0, 3.0]));
+        assert_eq!(hierarchy[0].local_scale, Some([1.0, 1.0, 1.0]));
         assert_eq!(hierarchy[0].parent.as_ref().unwrap().path_id, 3);
         assert_eq!(hierarchy[1].path_id, 3);
+        assert_eq!(hierarchy[1].name.as_deref(), Some("Child"));
+        assert_eq!(hierarchy[1].active, Some(false));
         assert_eq!(hierarchy[1].transform.as_ref().unwrap().path_id, 4);
+        assert_eq!(hierarchy[1].local_rotation, Some([0.0, 0.0, 0.0, 1.0]));
         assert_eq!(hierarchy[1].children.len(), 1);
         assert_eq!(hierarchy[1].children[0].path_id, 1);
     }
