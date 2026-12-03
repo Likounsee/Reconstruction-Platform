@@ -5,7 +5,7 @@ mod unity_serialized;
 pub use unity_serialized::{inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, MetadataEndianness, UnityExternalReference, UnityScriptTypeReference, UnitySerializedFileError, UnitySerializedFileHeader, UnitySerializedFileObjects, UnitySerializedObject, UnitySerializedType, UnitySharedTypeTree, UnityTypeTreeNode};
 
 mod unity_payload;
-pub use unity_payload::{scan_unity_object_references, UnityObjectProperty, UnityObjectReference, UnityObjectReferenceScan, UnityPayloadError, UnityReferenceScan, UnityScalarValue};
+pub use unity_payload::{read_unity_object_decoded_data, scan_unity_object_references, UnityObjectBinaryProperty, UnityObjectDecodedData, UnityObjectProperty, UnityObjectReference, UnityObjectReferenceScan, UnityPayloadError, UnityReferenceScan, UnityScalarValue};
 
 mod unity_texture;
 pub use unity_texture::{decode_unity_texture_rgba8, UnityTextureError};
