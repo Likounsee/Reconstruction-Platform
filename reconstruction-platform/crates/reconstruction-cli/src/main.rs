@@ -564,14 +564,65 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 renderer_assignments,
                 warnings,
             };
+
+            // A glTF material library is valid without meshes or scenes. Texture PPtrs and
+            // original Unity values remain in extras until image conversion is available.
+            let gltf_materials = manifest.materials.iter().map(|material| {
+                let mut pbr = serde_json::json!({
+                    "metallicFactor": material.metallic.unwrap_or(0.0).clamp(0.0, 1.0),
+                    "roughnessFactor": material.roughness.unwrap_or(1.0).clamp(0.0, 1.0),
+                });
+                if let Some(color) = material.base_color {
+                    pbr["baseColorFactor"] = serde_json::json!(color.map(|v| v.clamp(0.0, 1.0)));
+                }
+                let mut document = serde_json::json!({
+                    "name": material.name,
+                    "pbrMetallicRoughness": pbr,
+                    "extras": {
+                        "unity": {
+                            "filePath": material.file_path,
+                            "pathId": material.path_id,
+                            "shader": material.shader,
+                            "textureBindings": material.texture_bindings,
+                            "properties": material.preserved_properties,
+                            "warnings": material.warnings,
+                        }
+                    }
+                });
+                if let Some(emission) = material.emission {
+                    document["emissiveFactor"] = serde_json::json!([
+                        emission[0].max(0.0).min(1.0),
+                        emission[1].max(0.0).min(1.0),
+                        emission[2].max(0.0).min(1.0)
+                    ]);
+                }
+                if let Some(cutoff) = material.alpha_cutoff {
+                    document["alphaMode"] = serde_json::json!("MASK");
+                    document["alphaCutoff"] = serde_json::json!(cutoff.clamp(0.0, 1.0));
+                } else if material.base_color.is_some_and(|color| color[3] < 0.999) {
+                    document["alphaMode"] = serde_json::json!("BLEND");
+                }
+                document
+            }).collect::<Vec<_>>();
+            let gltf_document = serde_json::json!({
+                "asset": { "version": "2.0", "generator": "Reconstruction Platform" },
+                "materials": gltf_materials
+            });
+            let gltf_path = output.join("unity-materials.gltf");
+            let gltf_bytes = serde_json::to_vec_pretty(&gltf_document)?;
+            let mut gltf_file = fs::OpenOptions::new().write(true).create_new(true).open(&gltf_path)?;
+            gltf_file.write_all(&gltf_bytes)?;
+            gltf_file.flush()?;
+
             let manifest_path = output.join("unity-material-reconstruction.json");
             let bytes = serde_json::to_vec_pretty(&manifest)?;
             let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
             file.write_all(&bytes)?;
             file.flush()?;
             println!(
-                "exported {} Unity Materials and {} MeshRenderer material assignments -> {}",
-                manifest.materials.len(), manifest.renderer_assignments.len(), manifest_path.display()
+                "exported {} Unity Materials, {} MeshRenderer assignments -> {} and {}",
+                manifest.materials.len(), manifest.renderer_assignments.len(),
+                gltf_path.display(), manifest_path.display()
             );
         }
         Command::ExportUnityStreams { path, output } => {
