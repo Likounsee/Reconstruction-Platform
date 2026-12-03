@@ -743,6 +743,42 @@ mod tests {
         assert_eq!(doc["meshes"][0]["primitives"][0]["mode"],4); assert_eq!(asset.binary.len(),48);
     }
     #[test]
+    fn rejects_incomplete_or_zero_weight_skinning_channels() {
+        let (vertices,indices,position_channels,streams,submeshes)=fixture();
+        let mut incomplete=position_channels.clone();
+        incomplete.push(UnityMeshVertexChannel {
+            channel:12,offset:12,format:UnityVertexFormat::Float32,dimension:4,stream:0,
+        });
+        assert!(matches!(
+            decode_unity_mesh(UnityMeshDecodeInput {
+                vertex_data:&vertices,index_buffer:&indices,vertex_count:3,index_format:0,
+                channels:&incomplete,streams:&streams,submeshes:&submeshes,
+            }),
+            Err(UnityMeshError::InvalidLayout(message)) if message.contains("requires both")
+        ));
+
+        let mut data=Vec::new();
+        for position in [[0.0_f32,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]] {
+            for value in position { data.extend_from_slice(&value.to_le_bytes()); }
+            for _ in 0..4 { data.extend_from_slice(&0.0_f32.to_le_bytes()); }
+            data.extend_from_slice(&[0_u8;4]);
+        }
+        let channels=vec![
+            UnityMeshVertexChannel{channel:0,offset:0,format:UnityVertexFormat::Float32,dimension:3,stream:0},
+            UnityMeshVertexChannel{channel:12,offset:12,format:UnityVertexFormat::Float32,dimension:4,stream:0},
+            UnityMeshVertexChannel{channel:13,offset:28,format:UnityVertexFormat::UInt8,dimension:4,stream:0},
+        ];
+        let streams=vec![UnityMeshVertexStream{offset:0,stride:32}];
+        assert!(matches!(
+            decode_unity_mesh(UnityMeshDecodeInput {
+                vertex_data:&data,index_buffer:&indices,vertex_count:3,index_format:0,
+                channels:&channels,streams:&streams,submeshes:&submeshes,
+            }),
+            Err(UnityMeshError::InvalidLayout(message)) if message.contains("positive sum")
+        ));
+    }
+
+    #[test]
     fn decodes_four_influence_skinning_and_exports_gltf_attributes() {
         let mut vertices=Vec::new();
         for (position, weights, joints) in [
