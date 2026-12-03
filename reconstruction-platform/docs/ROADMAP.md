@@ -34,8 +34,9 @@
 - [x] Extraction bornée des plages externes Texture2D (`m_StreamData`) et AudioClip (`m_Resource.m_Source/m_Offset/m_Size`, repli `m_StreamData`), avec confinement au dossier du jeu, validation offset/taille et manifeste JSON.
 - [x] Export d'un manifeste de scènes Unity `levelN` avec SceneRoots, GameObjects, transformations, composants, références MeshFilter/MeshRenderer, slots de matériaux et PrefabInstances.
 - [x] Décodage des liens de scène répartis entre fichiers et identification des GameObjects multi-fichiers via SceneRoots ; attribution des PrefabInstances partagés par leur Transform parent lorsqu'elle est non ambiguë.
-- [x] Application isolée des overrides scalaires ciblant les composants indexés : chaque PrefabInstance reçoit une copie locale des propriétés modifiées, sans altérer les composants sources partagés ; les overrides PPtr sont conservés comme références d'instance.
-- [ ] Interprétation complète des overrides de Prefab : cibles GameObject/Transform, résolution et application effective des PPtr, ajouts/suppressions de composants et GameObjects, puis reconstruction des variantes et Prefabs imbriqués.
+- [x] Application isolée des overrides scalaires ciblant les composants indexés : chaque PrefabInstance reçoit une copie locale des propriétés modifiées, sans altérer les composants sources partagés.
+- [x] Application des overrides scalaires pris en charge aux GameObjects (`m_Name`, `m_Layer`, `m_TagString`, `m_IsActive`) et Transform (`m_LocalPosition`, `m_LocalRotation`, `m_LocalScale`) via des overlays indépendants par instance.
+- [ ] Interprétation complète des overrides de Prefab : mapping source→instance fiable, résolution/application des PPtr, autres propriétés et types, ajouts/suppressions de composants et GameObjects, puis reconstruction des variantes et Prefabs imbriqués.
 - [x] Index typé des composants attachés aux GameObjects (Transform, MeshRenderer, Camera, Light, AudioSource, Rigidbody, colliders, Animator, etc.), avec propriétés décodées et références d'assets résolues ou signalées.
 - [ ] Couverture complète des formes de payload (map, SerializeReference registry Unity 6.7, types inconnus) et interprétation des blobs de sous-arbres partagés externalisés.
 - [ ] Gestionnaire d'outils avec allowlist, hash/signature et sandbox.
