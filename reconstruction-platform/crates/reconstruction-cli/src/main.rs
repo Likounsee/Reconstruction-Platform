@@ -2875,6 +2875,59 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
 
+
+    #[test]
+    fn resolves_scene_bones_in_m_bones_order_and_preserves_parent_links() {
+        let component = serde_json::json!({
+            "kind":"SkinnedMeshRenderer",
+            "references":[
+                {"property_path":"m_Bones.Array.data[0]","target_file_path":"level0","target_path_id":10,"target_resolved":true},
+                {"property_path":"m_Bones.Array.data[1]","target_file_path":"level0","target_path_id":20,"target_resolved":true}
+            ]
+        });
+        let game_objects = vec![
+            serde_json::json!({
+                "name":"Root","transform":{
+                    "file_path":"level0","path_id":10,"parent":null,
+                    "local_position":[0.0,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+                }
+            }),
+            serde_json::json!({
+                "name":"Spine","transform":{
+                    "file_path":"level0","path_id":20,
+                    "parent":{"file_path":"level0","path_id":10},
+                    "local_position":[0.0,1.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+                }
+            })
+        ];
+        let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0];2];
+        let skin = build_unity_gltf_skin_for_renderer(&component, &game_objects, &bind_poses).unwrap();
+        assert_eq!(skin.joints.len(), 2);
+        assert_eq!(skin.joints[0].name, "Root");
+        assert_eq!(skin.joints[1].name, "Spine");
+        assert_eq!(skin.joints[1].parent, Some(0));
+        assert_eq!(skin.inverse_bind_matrices, bind_poses);
+    }
+
+    #[test]
+    fn refuses_unresolved_bones_and_parents_missing_from_the_skin() {
+        let component = serde_json::json!({
+            "kind":"SkinnedMeshRenderer",
+            "references":[
+                {"property_path":"m_Bones.Array.data[0]","target_file_path":"level0","target_path_id":10,"target_resolved":true},
+                {"property_path":"m_Bones.Array.data[1]","target_file_path":"level0","target_path_id":20,"target_resolved":false}
+            ]
+        });
+        let game_objects = vec![
+            serde_json::json!({"name":"Root","transform":{
+                "file_path":"level0","path_id":10,"parent":null,
+                "local_position":[0.0,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+            }})
+        ];
+        let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0];2];
+        assert!(build_unity_gltf_skin_for_renderer(&component, &game_objects, &bind_poses).unwrap_err().contains("unresolved"));
+    }
+
     #[test]
     fn exports_skinned_mesh_bone_references_without_guessing_owners() {
         let component = serde_json::json!({
