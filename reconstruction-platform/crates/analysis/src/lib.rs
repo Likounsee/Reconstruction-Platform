@@ -233,7 +233,7 @@ pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
             FileSignature::GodotPck => EngineFamily::Godot,
             _ => continue,
         };
-        let path = Path::new(&inventory.root).join(&entry.relative_path);
+        let path = inventory.root.join(&entry.relative_path);
         let Ok(inspection) = inspect_container(&path) else { continue };
         let version = match inspection {
             FormatInspection::UnityFs(header) => {
@@ -318,6 +318,70 @@ mod tests {
         let report = analyze_inventory(&inventory(vec![entry("game.pck", FileKind::Archive)]));
         assert_eq!(report.engines[0].family, EngineFamily::Godot);
         assert!(report.engines[0].confidence < 50);
+    }
+
+    #[test]
+    fn extracts_godot_engine_version_from_validated_pck_header() {
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("reconstruction-analysis-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+
+        let mut bytes = b"GDPC".to_vec();
+        for value in [3_u32, 4, 3, 1, 0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&104_u64.to_le_bytes());
+        bytes.extend_from_slice(&128_u64.to_le_bytes());
+        bytes.resize(256, 0);
+        bytes[128..132].copy_from_slice(&0_u32.to_le_bytes());
+        fs::write(root.join("game.pck"), bytes).unwrap();
+
+        let mut pck = entry("game.pck", FileKind::Archive);
+        pck.signature = FileSignature::GodotPck;
+        let mut report_input = inventory(vec![pck]);
+        report_input.root = root.clone();
+
+        let report = analyze_installation(&report_input);
+        assert_eq!(report.engines[0].family, EngineFamily::Godot);
+        assert_eq!(report.engines[0].version.as_deref(), Some("4.3.1"));
+        assert!(report.engines[0].evidence.iter().any(|e| e.reason.contains("validated container header")));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn leaves_engine_version_unresolved_when_container_versions_conflict() {
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("reconstruction-analysis-conflict-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+
+        let mut entries = Vec::new();
+        for (name, minor) in [("one.pck", 3_u32), ("two.pck", 4_u32)] {
+            let mut bytes = b"GDPC".to_vec();
+            for value in [3_u32, 4, minor, 1, 0] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&104_u64.to_le_bytes());
+            bytes.extend_from_slice(&128_u64.to_le_bytes());
+            bytes.resize(256, 0);
+            bytes[128..132].copy_from_slice(&0_u32.to_le_bytes());
+            fs::write(root.join(name), bytes).unwrap();
+            let mut item = entry(name, FileKind::Archive);
+            item.signature = FileSignature::GodotPck;
+            entries.push(item);
+        }
+
+        let mut report_input = inventory(entries);
+        report_input.root = root.clone();
+        let report = analyze_installation(&report_input);
+        assert_eq!(report.engines[0].version, None);
+        assert!(report.limitations.iter().any(|value| value.contains("Conflicting Godot engine versions")));
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
