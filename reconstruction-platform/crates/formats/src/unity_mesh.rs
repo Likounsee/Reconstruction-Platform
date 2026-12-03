@@ -1257,9 +1257,6 @@ pub fn encode_unity_mesh_gltf_with_skin(
         "count":skin.joints.len(),
         "type":"MAT4"
     }));
-    let scene_roots = std::iter::once(0_usize)
-        .chain(roots.iter().map(|index| intermediate_chains[*index].first().copied().unwrap_or(joint_node_indices[*index])))
-        .collect::<Vec<_>>();
     document["nodes"] = json!(nodes);
     document["scenes"][0]["nodes"] = json!(scene_roots);
     let mut skin_document = json!({
