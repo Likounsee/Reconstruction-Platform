@@ -64,7 +64,8 @@
 - [x] Extraction et conservation des matrices Unity m_BindPose (16 composantes vérifiées par matrice) dans les extras du glTF et le manifeste ; leur raccordement aux nœuds de bones reste à faire.
 - [x] Export des références m_Bones/m_RootBone des SkinnedMeshRenderer vers les Transform et GameObjects de scène ; les cibles non résolues ou ambiguës restent explicitement qualifiées.
 - [x] Encodeur glTF de skin au niveau bibliothèque : hiérarchie de joints, normalisation des quaternions, validation des indices JOINTS_0, contrôle des cycles et export MAT4 inverseBindMatrices avec conversion row-major Unity vers column-major glTF.
-- [ ] Résolution scène→squelette et raccordement de l'encodeur au CLI export-unity-meshes ; gestion des références de bones ambiguës/non résolues.
+- [x] Résolution scène→squelette pour les SkinnedMeshRenderer non ambigus et raccordement au CLI `export-unity-meshes` : ordre `m_Bones` conservé, propriétaires Transform résolus depuis la scène finale (après overlays Prefab), matrices `m_BindPose` associées ; les références non résolues, parents absents de `m_Bones` et Mesh partagés entre plusieurs rigs sont refusés explicitement.
+- [ ] Export séparé par renderer lorsque plusieurs SkinnedMeshRenderer partagent un même Mesh ; prise en charge des Transform intermédiaires absents de `m_Bones` sans perte de leur transformation.
 - [ ] Influences supplémentaires, blend shapes, formats Mesh compressés et validation sur des jeux Unity réels.
 - [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
 - [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
