@@ -21,6 +21,7 @@ const MAX_STRING_OR_BLOB_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ARRAY_ELEMENTS: usize = 1_000_000;
 const MAX_TREE_DEPTH: usize = 256;
 const MAX_REFERENCES_PER_OBJECT: usize = 1_000_000;
+const MAX_REFERENCES_PER_FILE: usize = 2_000_000;
 const ALIGN_BYTES: i32 = 0x4000;
 const ANY_CHILD_USES_ALIGN_BYTES: i32 = 0x8000;
 
@@ -295,10 +296,11 @@ pub fn scan_unity_object_references(
         path: path.to_path_buf(),
         source,
     })?;
-    let endianness = crate::inspect_unity_serialized_file(path)?.endianness;
+    let endianness = metadata.endianness;
     let mut objects = Vec::with_capacity(metadata.objects.len());
     let mut warnings = Vec::new();
     let mut total_payload_bytes = 0_usize;
+    let mut total_references = 0_usize;
 
     for object in &metadata.objects {
         let Some(serialized_type) = usize::try_from(object.type_index)
@@ -372,11 +374,26 @@ pub fn scan_unity_object_references(
         })?;
 
         match decode_object_references(&payload, serialized_type, endianness) {
-            Ok(references) => objects.push(UnityObjectReferenceScan {
-                source_path_id: object.path_id,
-                references,
-                warning: None,
-            }),
+            Ok(mut references) => {
+                let remaining = MAX_REFERENCES_PER_FILE.saturating_sub(total_references);
+                let truncated = references.len() > remaining;
+                if truncated {
+                    references.truncate(remaining);
+                }
+                total_references = total_references.saturating_add(references.len());
+                let warning = truncated.then(|| format!(
+                    "per-file PPtr reference limit of {} was reached; later references were omitted",
+                    MAX_REFERENCES_PER_FILE
+                ));
+                if let Some(message) = &warning {
+                    warnings.push(format!("PathID {}: {message}", object.path_id));
+                }
+                objects.push(UnityObjectReferenceScan {
+                    source_path_id: object.path_id,
+                    references,
+                    warning,
+                });
+            },
             Err(error) => {
                 let warning = format!("PathID {}: {error}", object.path_id);
                 warnings.push(warning.clone());
