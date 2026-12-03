@@ -208,7 +208,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 };
-                let basename = PathBuf::from(&resource.file_path)
+                let resource_path = PathBuf::from(&resource.file_path);
+                let basename = resource_path
                     .file_name().and_then(|name| name.to_str()).unwrap_or("unity-assets");
                 let filename = format!("{}-{}-{:?}.unityobj", basename, resource.path_id, resource.kind)
                     .replace(':', "_");
