@@ -2145,20 +2145,40 @@ mod tests {
         let prefab = reconstruction_analysis::UnityPrefabInstanceNode {
             file_path: "level0".into(), path_id: 900,
             source_prefab: None, transform_parent: None,
-            modifications: vec![reconstruction_analysis::UnityPrefabModification {
-                target: Some(target),
-                property_path: Some("m_Enabled".into()),
-                value: Some(reconstruction_formats::UnityScalarValue::Bool(false)),
-                object_reference: None,
-            }],
+            modifications: vec![
+                reconstruction_analysis::UnityPrefabModification {
+                    target: Some(target.clone()),
+                    property_path: Some("m_Enabled".into()),
+                    value: Some(reconstruction_formats::UnityScalarValue::Bool(false)),
+                    object_reference: None,
+                },
+                reconstruction_analysis::UnityPrefabModification {
+                    target: Some(target.clone()),
+                    property_path: Some("m_Materials.Array.data[0]".into()),
+                    value: None,
+                    object_reference: Some(reconstruction_analysis::UnityAssetObjectReference {
+                        file_path: "sharedassets0.assets".into(), path_id: 700,
+                    }),
+                },
+            ],
             added_components: Vec::new(), added_game_objects: Vec::new(),
             removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
-        let exported = build_unity_prefab_instance_export(&prefab, &[component.clone()], &[], &[]);
+        let indexed_objects = vec![
+            reconstruction_analysis::UnityAssetObjectNode {
+                file_path: "sharedassets0.assets".into(), path_id: 700,
+                class_id: Some(21), type_index: 0, type_name: Some("Material".into()),
+                script_type_index: None, script_id: None, type_tree_format_version: None,
+                payload_offset: 0, payload_size: 0, properties: Vec::new(),
+            },
+        ];
+        let exported = build_unity_prefab_instance_export(&prefab, &[component.clone()], &[], &indexed_objects);
         assert_eq!(exported["component_overlays"].as_array().unwrap().len(), 1);
         assert_eq!(exported["component_overlays"][0]["component"]["properties"][0]["value"], serde_json::json!({"Bool":false}));
         assert_eq!(exported["component_overlays"][0]["applied_properties"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["component_overlays"][0]["reference_overrides"][0]["resolved"], true);
+        assert_eq!(exported["component_overlays"][0]["reference_overrides"][0]["target_object"]["class_id"], 21);
         assert!(exported["unapplied_overrides"].as_array().unwrap().is_empty());
         // The shared source component remains unchanged.
         assert_eq!(component.properties[0].value, reconstruction_formats::UnityScalarValue::Bool(true));
@@ -2236,7 +2256,8 @@ mod tests {
         };
         let exported = build_unity_prefab_instance_export(&prefab, &[component], &[game_object.clone()], &[]);
         assert_eq!(exported["instance_operations"]["added_game_objects"].as_array().unwrap().len(), 1);
-        assert_eq!(exported["instance_operations"]["added_game_objects"][0]["name"], "Added");
+        assert_eq!(exported["instance_operations"]["added_game_objects"][0]["resolved"], true);
+        assert_eq!(exported["instance_operations"]["added_game_objects"][0]["game_object"]["name"], "Added");
         assert_eq!(exported["instance_operations"]["removed_components"][0]["resolved"], true);
         assert_eq!(exported["instance_operations"]["fully_materialized"], false);
         assert_eq!(game_object.name.as_deref(), Some("Added"));
