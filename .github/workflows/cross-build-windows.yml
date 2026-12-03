@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [reconstruction-footprints, reconstruction-save-crypto, reconstruction-cli]
+        package: [reconstruction-domain, reconstruction-footprints, reconstruction-save-crypto, reconstruction-scanner, reconstruction-cli]
     steps:
       - uses: actions/checkout@v4
         with:
