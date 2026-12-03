@@ -11,7 +11,7 @@ mod unity_texture;
 pub use unity_texture::{decode_unity_texture_rgba8, UnityTextureError};
 
 mod unity_mesh;
-pub use unity_mesh::{decode_unity_mesh, decode_unity_mesh_serialized_object, decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, UnityDecodedMesh, UnityGltfAsset, UnityGltfJoint, UnityGltfSkin, UnityMeshDecodeInput, UnityMeshError, UnityMeshPrimitive, UnityMeshSubMesh, UnityMeshVertexChannel, UnityVertexFormat, UnityMeshVertexStream};
+pub use unity_mesh::{decode_unity_mesh, decode_unity_mesh_serialized_object, decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, UnityDecodedMesh, UnityGltfAsset, UnityGltfNodeTransform, UnityGltfJoint, UnityGltfSkin, UnityMeshDecodeInput, UnityMeshError, UnityMeshPrimitive, UnityMeshSubMesh, UnityMeshVertexChannel, UnityVertexFormat, UnityMeshVertexStream};
 
 
 use serde::{Deserialize, Serialize};
