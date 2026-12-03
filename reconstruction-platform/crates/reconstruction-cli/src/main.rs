@@ -2450,14 +2450,36 @@ mod tests {
         let prefab = Prefab {
             file_path: "level0".into(), path_id: 999, source_prefab: None, transform_parent: None,
             modifications: Vec::new(), added_components: Vec::new(),
-            added_game_objects: vec![added_go_ref], removed_components: vec![removed_component_ref],
+            added_game_objects: vec![added_go_ref], removed_components: vec![removed_component_ref.clone()],
             removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
         };
-        let exported = build_unity_prefab_instance_export(&prefab, &[component], &[game_object.clone()], &[], &[]);
+        let mut instance_component = component.clone();
+        instance_component.file_path = "level0".into();
+        instance_component.path_id = 89;
+        let instance_object = reconstruction_analysis::UnityAssetObjectNode {
+            file_path: "level0".into(), path_id: 89, class_id: Some(23),
+            type_index: 0, type_name: Some("MeshRenderer".into()),
+            script_type_index: None, script_id: None, type_tree_format_version: None,
+            payload_offset: 0, payload_size: 0, properties: Vec::new(),
+        };
+        let mappings = vec![reconstruction_analysis::UnityPrefabObjectMapping {
+            instance_object: Ref { file_path: "level0".into(), path_id: 89 },
+            source_object: removed_component_ref,
+            prefab_instance: Ref { file_path: "level0".into(), path_id: 999 },
+            class_id: Some(23),
+        }];
+        let exported = build_unity_prefab_instance_export(
+            &prefab, &[component, instance_component], &[game_object.clone()],
+            &[instance_object], &mappings
+        );
         assert_eq!(exported["instance_operations"]["added_game_objects"].as_array().unwrap().len(), 1);
         assert_eq!(exported["instance_operations"]["added_game_objects"][0]["resolved"], true);
         assert_eq!(exported["instance_operations"]["added_game_objects"][0]["game_object"]["name"], "Added");
         assert_eq!(exported["instance_operations"]["removed_components"][0]["resolved"], true);
+        assert_eq!(exported["instance_snapshot"]["added_game_objects"][0]["game_object"]["name"], "Added");
+        assert_eq!(exported["instance_snapshot"]["objects"].as_array().unwrap().len(), 0);
+        assert_eq!(exported["instance_snapshot"]["operations_resolved"], true);
+        assert_eq!(exported["instance_snapshot"]["fully_materialized"], false);
         assert_eq!(exported["instance_operations"]["fully_materialized"], false);
         assert_eq!(game_object.name.as_deref(), Some("Added"));
     }
