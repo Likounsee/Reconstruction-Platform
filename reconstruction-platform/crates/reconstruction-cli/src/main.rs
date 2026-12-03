@@ -1478,7 +1478,92 @@ fn build_unity_prefab_instance_export(
         })
     }).collect::<Vec<_>>();
 
+    let same_reference = |left: &reconstruction_analysis::UnityAssetObjectReference,
+                          right: &reconstruction_analysis::UnityAssetObjectReference| {
+        left.path_id == right.path_id
+            && left.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                &right.file_path.replace('\\', "/")
+            )
+    };
+    let mapped_instance_objects = prefab_mappings.iter()
+        .filter(|mapping| same_reference(&mapping.prefab_instance, &reconstruction_analysis::UnityAssetObjectReference {
+            file_path: prefab.file_path.clone(), path_id: prefab.path_id,
+        }))
+        .filter(|mapping| {
+            !prefab.removed_components.iter().any(|reference| {
+                same_reference(reference, &mapping.source_object)
+                    || same_reference(reference, &mapping.instance_object)
+            })
+            && !prefab.removed_game_objects.iter().any(|reference| {
+                same_reference(reference, &mapping.source_object)
+                    || same_reference(reference, &mapping.instance_object)
+            })
+        })
+        .map(|mapping| {
+            let component_overlay = component_overlays.get(&(
+                mapping.instance_object.file_path.replace('\\', "/").to_ascii_lowercase(),
+                mapping.instance_object.path_id,
+            ));
+            let object_overlay = object_overlays.get(&(
+                mapping.instance_object.file_path.replace('\\', "/").to_ascii_lowercase(),
+                mapping.instance_object.path_id,
+            ));
+            let game_object = game_objects.iter().find(|value| {
+                value.path_id == mapping.instance_object.path_id
+                    && value.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                        &mapping.instance_object.file_path.replace('\\', "/")
+                    )
+            });
+            let component = components.iter().find(|value| {
+                value.path_id == mapping.instance_object.path_id
+                    && value.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                        &mapping.instance_object.file_path.replace('\\', "/')
+                    )
+            });
+            serde_json::json!({
+                "instance_object": mapping.instance_object,
+                "source_object": mapping.source_object,
+                "class_id": mapping.class_id,
+                "indexed_object": resolve_reference(&mapping.instance_object).map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
+                "game_object": game_object.map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
+                "component": component.map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
+                "component_overlay": component_overlay,
+                "object_overlay": object_overlay
+            })
+        })
+        .collect::<Vec<_>>();
+    let unresolved_operation_count = added_component_nodes.iter().filter(|value| value["resolved"] != true).count()
+        + added_game_object_nodes.iter().filter(|value| value["resolved"] != true).count()
+        + removed_component_targets.iter().filter(|value| value["resolved"] != true).count()
+        + removed_game_object_targets.iter().filter(|value| value["resolved"] != true).count()
+        + prefab_mappings.iter().filter(|mapping| {
+            same_reference(&mapping.prefab_instance, &reconstruction_analysis::UnityAssetObjectReference {
+                file_path: prefab.file_path.clone(), path_id: prefab.path_id,
+            }) && resolve_reference(&mapping.instance_object).is_none()
+        }).count()
+        + unapplied.len();
+    let component_overlay_values = component_overlays.values().cloned().collect::<Vec<_>>();
+    let object_overlay_values = object_overlays.values().cloned().collect::<Vec<_>>();
+    let instance_snapshot = serde_json::json!({
+        "format": "unity-prefab-instance-snapshot-v1",
+        "objects": mapped_instance_objects,
+        "added_components": added_component_nodes,
+        "added_game_objects": added_game_object_nodes,
+        "removed_components": removed_component_targets,
+        "removed_game_objects": removed_game_object_targets,
+        "component_overlays": component_overlay_values,
+        "object_overlays": object_overlay_values,
+        "unresolved_operation_count": unresolved_operation_count,
+        "operations_resolved": unresolved_operation_count == 0,
+        "fully_materialized": false,
+        "remaining_work": [
+            "merge instance objects into the scene transform hierarchy",
+            "materialize nested Prefabs and variants"
+        ]
+    });
+
     if let Some(object) = exported.as_object_mut() {
+        object.insert("instance_snapshot".into(), instance_snapshot);
         object.insert("component_overlays".into(), serde_json::Value::Array(component_overlays.into_values().collect()));
         object.insert("object_overlays".into(), serde_json::Value::Array(object_overlays.into_values().collect()));
         object.insert("instance_operations".into(), serde_json::json!({
