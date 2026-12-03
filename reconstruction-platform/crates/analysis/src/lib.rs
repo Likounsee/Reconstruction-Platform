@@ -565,6 +565,22 @@ fn build_unity_game_object_hierarchy(
         }
     }
 
+    for (key, game_object) in &game_objects {
+        let mut visited = BTreeSet::new();
+        let mut cursor = Some(key.clone());
+        while let Some(current) = cursor {
+            if !visited.insert(current.clone()) {
+                hierarchy_warnings.push(format!(
+                    "{} PathID {} belongs to a cyclic Transform parent chain",
+                    game_object.file_path, game_object.path_id
+                ));
+                break;
+            }
+            cursor = game_objects.get(&current).and_then(|object| object.parent.as_ref())
+                .map(|parent| (normalize_asset_path(&parent.file_path), parent.path_id));
+        }
+    }
+
     let mut result = game_objects.into_values().collect::<Vec<_>>();
     for game_object in &mut result {
         game_object.components.sort();
