@@ -16,7 +16,6 @@ const LEGACY_HEADER_SIZE: u64 = 20;
 const MODERN_HEADER_SIZE: u64 = 48;
 const MAX_METADATA_SIZE: u32 = 64 * 1024 * 1024;
 const MAX_UNITY_VERSION_BYTES: usize = 64;
-const MAX_TYPE_COUNT: u32 = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,7 +33,7 @@ pub struct UnitySerializedFileHeader {
     pub endianness: MetadataEndianness,
     pub unity_version: String,
     pub target_platform: i32,
-    pub enable_type_tree: bool,
+    pub enable_type_tree: Option<bool>,
     pub header_size: u64,
     pub metadata_offset: u64,
     pub metadata_end: u64,
@@ -116,9 +115,14 @@ pub fn inspect_unity_serialized_file(
         if legacy[17..20] != [0, 0, 0] {
             return Err(invalid("reserved header bytes are not zero"));
         }
-        if file_size != actual_size {
+        let file_size = if file_size == u64::from(u32::MAX) {
+            actual_size
+        } else {
+            file_size
+        };
+        if file_size > actual_size || actual_size - file_size > 1024 {
             return Err(invalid(format!(
-                "declared file size {file_size} does not match actual size {actual_size}"
+                "declared file size {file_size} is inconsistent with actual size {actual_size}"
             )));
         }
         (metadata_size, file_size, data_offset, endianness, LEGACY_HEADER_SIZE)
@@ -151,6 +155,9 @@ pub fn inspect_unity_serialized_file(
         if modern[41..48] != [0; 7] {
             return Err(invalid("modern header reserved bytes are not zero"));
         }
+        if modern[12..16] != [0; 4] {
+            return Err(invalid("modern header reserved bytes are not zero"));
+        }
         // Some Unity files include up to 1 KiB of trailing padding.
         if file_size > actual_size || actual_size - file_size > 1024 {
             return Err(invalid(format!(
@@ -174,14 +181,17 @@ pub fn inspect_unity_serialized_file(
         return Err(invalid("metadata and data offsets are inconsistent with the file size"));
     }
 
-    // Metadata begins with a NUL-terminated Unity version, then target platform
-    // (i32) and the one-byte EnableTypeTree flag. Type counts follow later, after
-    // version-dependent type records, and are deliberately not parsed here.
+    // Metadata reads are strictly bounded by metadata_end. A malformed
+    // string or truncated field must never consume bytes from the data section.
     file.seek(SeekFrom::Start(metadata_offset)).map_err(|source| {
         UnitySerializedFileError::Io { path: path.to_path_buf(), source }
     })?;
+    let mut metadata_cursor = metadata_offset;
     let mut version_bytes = Vec::new();
     loop {
+        if metadata_cursor >= metadata_end {
+            return Err(invalid("Unity version string is not terminated inside metadata"));
+        }
         if version_bytes.len() >= MAX_UNITY_VERSION_BYTES {
             return Err(invalid("Unity version string exceeds the 64-byte safety limit"));
         }
@@ -189,6 +199,7 @@ pub fn inspect_unity_serialized_file(
         file.read_exact(&mut byte).map_err(|source| {
             UnitySerializedFileError::Io { path: path.to_path_buf(), source }
         })?;
+        metadata_cursor += 1;
         if byte[0] == 0 {
             break;
         }
@@ -199,19 +210,35 @@ pub fn inspect_unity_serialized_file(
     }
     let unity_version = String::from_utf8(version_bytes)
         .map_err(|_| invalid("Unity version string is not valid UTF-8"))?;
+
+    // Target platform exists from SerializedFile version 8 onward.
+    if metadata_end.saturating_sub(metadata_cursor) < 4 {
+        return Err(invalid("metadata ends before the target platform field"));
+    }
     let mut platform_bytes = [0_u8; 4];
     file.read_exact(&mut platform_bytes).map_err(|source| {
         UnitySerializedFileError::Io { path: path.to_path_buf(), source }
     })?;
+    metadata_cursor += 4;
     let target_platform = read_u32(&platform_bytes, endianness) as i32;
-    let mut type_tree_flag = [0_u8; 1];
-    file.read_exact(&mut type_tree_flag).map_err(|source| {
-        UnitySerializedFileError::Io { path: path.to_path_buf(), source }
-    })?;
-    let enable_type_tree = match type_tree_flag[0] {
-        0 => false,
-        1 => true,
-        other => return Err(invalid(format!("invalid EnableTypeTree flag {other}"))),
+
+    // EnableTypeTree was added in format version 13. Older supported
+    // files do not contain this byte.
+    let enable_type_tree = if version >= 13 {
+        if metadata_cursor >= metadata_end {
+            return Err(invalid("metadata ends before the EnableTypeTree flag"));
+        }
+        let mut flag = [0_u8; 1];
+        file.read_exact(&mut flag).map_err(|source| {
+            UnitySerializedFileError::Io { path: path.to_path_buf(), source }
+        })?;
+        match flag[0] {
+            0 => Some(false),
+            1 => Some(true),
+            other => return Err(invalid(format!("invalid EnableTypeTree flag {other}"))),
+        }
+    } else {
+        None
     };
 
     let mut warnings = Vec::new();
@@ -311,7 +338,7 @@ mod tests {
         assert_eq!(result.endianness, MetadataEndianness::Little);
         assert_eq!(result.target_platform, 13);
         assert_eq!(result.unity_version, "2022.3.1f1");
-        assert!(result.enable_type_tree);
+        assert_eq!(result.enable_type_tree, Some(true));
         assert_eq!(result.data_offset, 36);
     }
 
@@ -366,8 +393,33 @@ mod tests {
             assert_eq!(result.endianness, endianness);
             assert_eq!(result.target_platform, 13);
             assert_eq!(result.unity_version, "2022.3.1f1");
-            assert!(result.enable_type_tree);
+            assert_eq!(result.enable_type_tree, Some(true));
         }
+    }
+
+    #[test]
+    fn rejects_metadata_strings_that_cross_the_metadata_boundary() {
+        let mut bytes = fixture(MetadataEndianness::Little, 17);
+        // The Unity version C-string begins at byte 20; remove its terminator.
+        bytes[30] = b'X';
+        let path = temp_file(&bytes);
+        assert!(matches!(
+            inspect_unity_serialized_file(&path),
+            Err(UnitySerializedFileError::InvalidFile(_))
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_metadata_that_is_too_short_for_its_prefix() {
+        let mut bytes = fixture(MetadataEndianness::Little, 17);
+        bytes[0..4].copy_from_slice(&5_u32.to_be_bytes());
+        let path = temp_file(&bytes);
+        assert!(matches!(
+            inspect_unity_serialized_file(&path),
+            Err(UnitySerializedFileError::InvalidFile(_))
+        ));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
