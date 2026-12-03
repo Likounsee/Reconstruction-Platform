@@ -241,13 +241,33 @@ pub struct UnityAssetObjectDependency {
     pub target_resolved: bool,
 }
 
-/// File and object-level dependency graph. An edge is resolved only when its target file and PathID are indexed.
+/// A GameObject's structural links reconstructed from its component and Transform PPtrs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityGameObjectHierarchyNode {
+    pub file_path: String,
+    pub path_id: i64,
+    pub transform: Option<UnityAssetObjectReference>,
+    pub components: Vec<UnityAssetObjectReference>,
+    pub parent: Option<UnityAssetObjectReference>,
+    pub children: Vec<UnityAssetObjectReference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UnityAssetObjectReference {
+    pub file_path: String,
+    pub path_id: i64,
+}
+
+/// File, object, and partial GameObject hierarchy graph. Edges are resolved only
+/// when their target file and PathID are indexed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnityAssetGraph {
     pub files: Vec<UnityAssetFileNode>,
     pub objects: Vec<UnityAssetObjectNode>,
     pub dependencies: Vec<UnityAssetFileDependency>,
     pub object_dependencies: Vec<UnityAssetObjectDependency>,
+    pub game_objects: Vec<UnityGameObjectHierarchyNode>,
+    pub hierarchy_warnings: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -300,6 +320,168 @@ fn resolve_unity_external_path(
             let matches = path_lookup.get(basename)?;
             (matches.len() == 1).then(|| matches[0].clone())
         })
+}
+
+fn build_unity_game_object_hierarchy(
+    objects: &[UnityAssetObjectNode],
+    dependencies: &[UnityAssetObjectDependency],
+) -> (Vec<UnityGameObjectHierarchyNode>, Vec<String>) {
+    let object_index = objects.iter()
+        .map(|object| {
+            (
+                (normalize_asset_path(&object.file_path), object.path_id),
+                object,
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut game_objects = BTreeMap::<(String, i64), UnityGameObjectHierarchyNode>::new();
+    for object in objects.iter().filter(|object| object.class_id == Some(1)) {
+        let key = (normalize_asset_path(&object.file_path), object.path_id);
+        game_objects.insert(key, UnityGameObjectHierarchyNode {
+            file_path: object.file_path.clone(),
+            path_id: object.path_id,
+            transform: None,
+            components: Vec::new(),
+            parent: None,
+            children: Vec::new(),
+        });
+    }
+
+    let mut transform_owners = BTreeMap::<(String, i64), (String, i64)>::new();
+    for dependency in dependencies {
+        if dependency.property_path != "m_GameObject" || !dependency.target_resolved {
+            continue;
+        }
+        let source_key = (normalize_asset_path(&dependency.source_file), dependency.source_path_id);
+        let target_key = dependency.target_file_path.as_ref()
+            .map(|path| (normalize_asset_path(path), dependency.target_path_id));
+        let (Some(source), Some(target_key)) = (object_index.get(&source_key), target_key) else {
+            continue;
+        };
+        if !matches!(source.class_id, Some(4 | 224))
+            || object_index.get(&target_key).is_none_or(|target| target.class_id != Some(1))
+        {
+            continue;
+        }
+        transform_owners.insert(source_key, target_key);
+    }
+
+    for dependency in dependencies {
+        if !dependency.property_path.starts_with("m_Component[") || !dependency.target_resolved {
+            continue;
+        }
+        let source_key = (normalize_asset_path(&dependency.source_file), dependency.source_path_id);
+        let Some(source) = object_index.get(&source_key) else { continue };
+        if source.class_id != Some(1) {
+            continue;
+        }
+        let Some(target_path) = dependency.target_file_path.as_ref() else { continue };
+        let target_key = (normalize_asset_path(target_path), dependency.target_path_id);
+        if !object_index.contains_key(&target_key) {
+            continue;
+        }
+        let Some(game_object) = game_objects.get_mut(&source_key) else { continue };
+        let reference = UnityAssetObjectReference {
+            file_path: target_path.clone(),
+            path_id: dependency.target_path_id,
+        };
+        if !game_object.components.contains(&reference) {
+            game_object.components.push(reference.clone());
+        }
+        if object_index.get(&target_key).is_some_and(|target| matches!(target.class_id, Some(4 | 224))) {
+            game_object.transform = Some(reference);
+        }
+    }
+
+    let mut hierarchy_warnings = Vec::new();
+    for dependency in dependencies {
+        if dependency.property_path != "m_Father" || !dependency.target_resolved {
+            continue;
+        }
+        let source_key = (normalize_asset_path(&dependency.source_file), dependency.source_path_id);
+        let Some(owner_key) = transform_owners.get(&source_key) else { continue };
+        let Some(target_path) = dependency.target_file_path.as_ref() else { continue };
+        let target_transform = (normalize_asset_path(target_path), dependency.target_path_id);
+        let Some(parent_key) = transform_owners.get(&target_transform) else {
+            hierarchy_warnings.push(format!(
+                "{} PathID {} has a parent Transform without a resolved GameObject owner",
+                dependency.source_file, dependency.source_path_id
+            ));
+            continue;
+        };
+        if owner_key == parent_key {
+            hierarchy_warnings.push(format!(
+                "{} PathID {} refers to itself as its parent Transform",
+                dependency.source_file, dependency.source_path_id
+            ));
+            continue;
+        }
+        if let Some(game_object) = game_objects.get_mut(owner_key) {
+            if let Some(parent) = game_objects.get(parent_key) {
+                game_object.parent = Some(UnityAssetObjectReference {
+                    file_path: parent.file_path.clone(),
+                    path_id: parent.path_id,
+                });
+            }
+        }
+    }
+
+    // Some builds preserve the child list more reliably than the parent pointer.
+    // Use it only as a fallback; explicit m_Father relationships take precedence.
+    for dependency in dependencies {
+        if !dependency.property_path.starts_with("m_Children[") || !dependency.target_resolved {
+            continue;
+        }
+        let source_transform = (normalize_asset_path(&dependency.source_file), dependency.source_path_id);
+        let Some(parent_key) = transform_owners.get(&source_transform) else { continue };
+        let Some(target_path) = dependency.target_file_path.as_ref() else { continue };
+        let child_transform = (normalize_asset_path(target_path), dependency.target_path_id);
+        let Some(child_key) = transform_owners.get(&child_transform) else { continue };
+        if let Some(child) = game_objects.get_mut(child_key) {
+            if child.parent.is_none() {
+                if let Some(parent) = game_objects.get(parent_key) {
+                    child.parent = Some(UnityAssetObjectReference {
+                        file_path: parent.file_path.clone(),
+                        path_id: parent.path_id,
+                    });
+                }
+            }
+        }
+    }
+
+    let parent_links = game_objects.iter()
+        .filter_map(|(key, object)| {
+            let parent = object.parent.as_ref()?;
+            Some((
+                (normalize_asset_path(&parent.file_path), parent.path_id),
+                key.clone(),
+                UnityAssetObjectReference {
+                    file_path: object.file_path.clone(),
+                    path_id: object.path_id,
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    for (parent_key, _child_key, child_reference) in parent_links {
+        if let Some(parent) = game_objects.get_mut(&parent_key) {
+            if !parent.children.contains(&child_reference) {
+                parent.children.push(child_reference);
+            }
+        }
+    }
+
+    let mut result = game_objects.into_values().collect::<Vec<_>>();
+    for game_object in &mut result {
+        game_object.components.sort();
+        game_object.children.sort();
+    }
+    result.sort_by(|a, b| {
+        normalize_asset_path(&a.file_path)
+            .cmp(&normalize_asset_path(&b.file_path))
+            .then_with(|| a.path_id.cmp(&b.path_id))
+    });
+    hierarchy_warnings.sort();
+    (result, hierarchy_warnings)
 }
 
 pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
@@ -469,9 +651,20 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
             .then_with(|| a.target_file_path.cmp(&b.target_file_path))
             .then_with(|| a.target_path_id.cmp(&b.target_path_id))
     });
+    let (game_objects, hierarchy_warnings) =
+        build_unity_game_object_hierarchy(&objects, &object_dependencies);
+
     warnings.sort();
 
-    UnityAssetGraph { files, objects, dependencies, object_dependencies, warnings }
+    UnityAssetGraph {
+        files,
+        objects,
+        dependencies,
+        object_dependencies,
+        game_objects,
+        hierarchy_warnings,
+        warnings,
+    }
 }
 
 /// Analyze an inventory. Results are ranked heuristics and must be corroborated
@@ -763,6 +956,63 @@ mod tests {
             graph.dependencies[0].resolved_target.as_deref(),
             Some("Data/sharedassets0.assets")
         );
+    }
+
+    #[test]
+    fn reconstructs_gameobject_components_and_transform_parent_links() {
+        let objects = vec![
+            UnityAssetObjectNode {
+                file_path: "Data/scene.assets".into(), path_id: 1, class_id: Some(1),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+            },
+            UnityAssetObjectNode {
+                file_path: "Data/scene.assets".into(), path_id: 2, class_id: Some(4),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+            },
+            UnityAssetObjectNode {
+                file_path: "Data/scene.assets".into(), path_id: 3, class_id: Some(1),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+            },
+            UnityAssetObjectNode {
+                file_path: "Data/scene.assets".into(), path_id: 4, class_id: Some(224),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+            },
+            UnityAssetObjectNode {
+                file_path: "Data/scene.assets".into(), path_id: 5, class_id: Some(23),
+                type_index: 0, payload_offset: 0, payload_size: 0,
+            },
+        ];
+        let edge = |source_path_id, property_path: &str, target_path_id| {
+            UnityAssetObjectDependency {
+                source_file: "Data/scene.assets".into(),
+                source_path_id,
+                property_path: property_path.into(),
+                target_file_id: 0,
+                target_file_path: Some("Data/scene.assets".into()),
+                target_path_id,
+                target_resolved: true,
+            }
+        };
+        let dependencies = vec![
+            edge(1, "m_Component[0].component", 2),
+            edge(1, "m_Component[1].component", 5),
+            edge(2, "m_GameObject", 1),
+            edge(2, "m_Father", 4),
+            edge(3, "m_Component[0].component", 4),
+            edge(4, "m_GameObject", 3),
+        ];
+
+        let (hierarchy, warnings) = build_unity_game_object_hierarchy(&objects, &dependencies);
+        assert!(warnings.is_empty());
+        assert_eq!(hierarchy.len(), 2);
+        assert_eq!(hierarchy[0].path_id, 1);
+        assert_eq!(hierarchy[0].transform.as_ref().unwrap().path_id, 2);
+        assert_eq!(hierarchy[0].components.len(), 2);
+        assert_eq!(hierarchy[0].parent.as_ref().unwrap().path_id, 3);
+        assert_eq!(hierarchy[1].path_id, 3);
+        assert_eq!(hierarchy[1].transform.as_ref().unwrap().path_id, 4);
+        assert_eq!(hierarchy[1].children.len(), 1);
+        assert_eq!(hierarchy[1].children[0].path_id, 1);
     }
 
     #[test]
