@@ -1304,7 +1304,6 @@ mod tests {
     }
 
     #[test]
-        #[test]
     fn indexes_attached_unity_components_with_properties_and_asset_edges() {
         let objects = vec![
             UnityAssetObjectNode {
