@@ -345,17 +345,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 };
-                // A Mesh may be referenced by several renderers. A single glTF
-                // skin cannot represent different rigs, so only bind an unambiguous
-                // scene renderer; never select one arbitrarily.
+                // A shared Unity Mesh can be instantiated by several renderers,
+                // each with its own skeleton. Export one glTF per renderer.
                 let mut renderer_matches = Vec::<(serde_json::Value, Vec<serde_json::Value>)>::new();
                 for scene in scene_export["scenes"].as_array().into_iter().flatten() {
                     let scene_objects = scene["game_objects"].as_array().cloned().unwrap_or_default();
                     for game_object in &scene_objects {
                         for component in game_object["components"].as_array().into_iter().flatten() {
                             if component["kind"] != "SkinnedMeshRenderer" { continue; }
-                            let references = component["references"].as_array().into_iter().flatten();
-                            let references_mesh = references.into_iter().any(|edge| {
+                            let references_mesh = component["references"].as_array().into_iter().flatten().any(|edge| {
                                 edge["property_path"] == "m_Mesh"
                                     && edge["target_path_id"].as_i64() == Some(resource.path_id)
                                     && edge["target_file_path"].as_str().is_some_and(|file| {
@@ -368,90 +366,99 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                let skin = if decoded.joints0.is_some() && decoded.weights0.is_some() && !decoded.bind_poses.is_empty() {
-                    match renderer_matches.as_slice() {
-                        [(component, scene_objects)] => {
-                            record.renderer_path_id = component["path_id"].as_i64();
-                            match build_unity_gltf_skin_for_renderer(component, scene_objects, &decoded.bind_poses) {
-                                Ok(skin) => Some(skin),
-                                Err(error) => {
-                                    record.skinning_error = Some(error);
-                                    None
-                                }
-                            }
-                        }
-                        [] => {
-                            record.skinning_error = Some("no unique scene SkinnedMeshRenderer references this Mesh".into());
-                            None
-                        }
-                        _ => {
-                            record.skinning_error = Some(format!("{} scene renderers reference this Mesh; separate per-renderer exports are required", renderer_matches.len()));
-                            None
-                        }
+                let variants = if decoded.joints0.is_some() && decoded.weights0.is_some() && !decoded.bind_poses.is_empty() {
+                    if renderer_matches.is_empty() {
+                        vec![(None, None, Some("no SkinnedMeshRenderer references this skinned Mesh".to_owned()))]
+                    } else {
+                        renderer_matches.iter().map(|(component, objects)| {
+                            let renderer_id = component["path_id"].as_i64();
+                            let skin = build_unity_gltf_skin_for_renderer(component, objects, &decoded.bind_poses);
+                            (Some(renderer_id), skin.ok(), skin.err())
+                        }).collect::<Vec<_>>()
                     }
                 } else {
                     if decoded.joints0.is_some() || !decoded.bind_poses.is_empty() {
                         record.skinning_error = Some("Mesh skin attributes or bind poses are incomplete".into());
                     }
-                    None
+                    vec![(None, None, None)]
                 };
-                let asset = match skin.as_ref() {
-                    Some(skin) => match encode_unity_mesh_gltf_with_skin(&decoded, skin) {
-                        Ok(value) => { record.skin_exported = true; value }
-                        Err(error) => {
-                            record.skinning_error = Some(error.to_string());
-                            match encode_unity_mesh_gltf(&decoded) {
-                                Ok(value) => value,
-                                Err(fallback_error) => {
-                                    record.error = Some(fallback_error.to_string());
-                                    manifest.push(record);
-                                    continue;
-                                }
-                            }
-                        }
-                    },
-                    None => match encode_unity_mesh_gltf(&decoded) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            record.error = Some(error.to_string());
-                            manifest.push(record);
-                            continue;
-                        }
-                    }
-                };
+
                 let basename = Path::new(&resource.file_path)
                     .file_name().and_then(|name| name.to_str()).unwrap_or("unity-mesh");
                 let safe_basename = basename.chars()
                     .map(|character| if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') { character } else { '_' })
                     .collect::<String>();
-                let directory_name = format!("{safe_basename}-{}", resource.path_id);
-                let mesh_directory = output.join(&directory_name);
-                if let Err(error) = fs::create_dir(&mesh_directory) {
-                    record.error = Some(format!("cannot create per-Mesh output directory: {error}"));
-                    manifest.push(record);
-                    continue;
-                }
-                let write_result = (|| -> Result<(), Box<dyn std::error::Error>> {
-                    let mut binary = fs::OpenOptions::new().write(true).create_new(true).open(mesh_directory.join("mesh.bin"))?;
-                    binary.write_all(&asset.binary)?;
-                    binary.flush()?;
-                    let mut document = fs::OpenOptions::new().write(true).create_new(true).open(mesh_directory.join("mesh.gltf"))?;
-                    document.write_all(asset.json.as_bytes())?;
-                    document.flush()?;
-                    Ok(())
-                })();
-                match write_result {
-                    Ok(()) => {
-                        record.output_directory = Some(directory_name);
-                        record.vertex_count = Some(decoded.positions.len());
-                        record.primitive_count = Some(decoded.primitives.len());
-                        record.has_skinning_attributes = Some(decoded.joints0.is_some() && decoded.weights0.is_some());
-                        record.skinned_vertex_count = Some(decoded.joints0.as_ref().map_or(0, Vec::len));
-                        record.bind_pose_count = Some(decoded.bind_poses.len());
+                for (renderer_id, skin, skin_error) in variants {
+                    let mut variant_record = MeshExport {
+                        file_path: record.file_path,
+                        path_id: record.path_id,
+                        output_directory: None,
+                        vertex_count: None,
+                        primitive_count: None,
+                        has_skinning_attributes: None,
+                        skinned_vertex_count: None,
+                        bind_pose_count: None,
+                        skin_exported: false,
+                        skinning_error: skin_error,
+                        renderer_path_id: renderer_id.flatten(),
+                        error: None,
+                    };
+                    let asset = match skin.as_ref() {
+                        Some(skin) => match encode_unity_mesh_gltf_with_skin(&decoded, skin) {
+                            Ok(value) => { variant_record.skin_exported = true; value }
+                            Err(error) => {
+                                variant_record.skinning_error = Some(error.to_string());
+                                match encode_unity_mesh_gltf(&decoded) {
+                                    Ok(value) => value,
+                                    Err(fallback_error) => {
+                                        variant_record.error = Some(fallback_error.to_string());
+                                        manifest.push(variant_record);
+                                        continue;
+                                    }
+                                }
+                            }
+                        },
+                        None => match encode_unity_mesh_gltf(&decoded) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                variant_record.error = Some(error.to_string());
+                                manifest.push(variant_record);
+                                continue;
+                            }
+                        }
+                    };
+                    let directory_name = match variant_record.renderer_path_id {
+                        Some(renderer_id) => format!("{safe_basename}-{}-renderer-{renderer_id}", resource.path_id),
+                        None => format!("{safe_basename}-{}", resource.path_id),
+                    };
+                    let mesh_directory = output.join(&directory_name);
+                    if let Err(error) = fs::create_dir(&mesh_directory) {
+                        variant_record.error = Some(format!("cannot create per-Mesh output directory: {error}"));
+                        manifest.push(variant_record);
+                        continue;
                     }
-                    Err(error) => record.error = Some(error.to_string()),
+                    let write_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                        let mut binary = fs::OpenOptions::new().write(true).create_new(true).open(mesh_directory.join("mesh.bin"))?;
+                        binary.write_all(&asset.binary)?;
+                        binary.flush()?;
+                        let mut document = fs::OpenOptions::new().write(true).create_new(true).open(mesh_directory.join("mesh.gltf"))?;
+                        document.write_all(asset.json.as_bytes())?;
+                        document.flush()?;
+                        Ok(())
+                    })();
+                    match write_result {
+                        Ok(()) => {
+                            variant_record.output_directory = Some(directory_name);
+                            variant_record.vertex_count = Some(decoded.positions.len());
+                            variant_record.primitive_count = Some(decoded.primitives.len());
+                            variant_record.has_skinning_attributes = Some(decoded.joints0.is_some() && decoded.weights0.is_some());
+                            variant_record.skinned_vertex_count = Some(decoded.joints0.as_ref().map_or(0, Vec::len));
+                            variant_record.bind_pose_count = Some(decoded.bind_poses.len());
+                        }
+                        Err(error) => variant_record.error = Some(error.to_string()),
+                    }
+                    manifest.push(variant_record);
                 }
-                manifest.push(record);
             }
             let manifest_path = output.join("unity-mesh-conversion.json");
             let bytes = serde_json::to_vec_pretty(&manifest)?;
