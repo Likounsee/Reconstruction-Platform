@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
 object = { version = "0.37", default-features = false, features = ["read"] }
 serde.workspace = true
 thiserror.workspace = true
