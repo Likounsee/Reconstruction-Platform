@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: cross-build-${{ github.ref }}
+  group: cross-build-v2-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:
