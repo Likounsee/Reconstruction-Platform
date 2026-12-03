@@ -1344,9 +1344,63 @@ fn build_unity_prefab_instance_export(
         }
     }
 
+    let added_component_nodes = prefab.added_components.iter().filter_map(|reference| {
+        components.iter().find(|component| {
+            component.path_id == reference.path_id
+                && component.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace('\\\\', "/")
+                )
+        })
+    }).map(|component| serde_json::to_value(component).unwrap_or(serde_json::Value::Null))
+        .collect::<Vec<_>>();
+    let added_game_object_nodes = prefab.added_game_objects.iter().filter_map(|reference| {
+        game_objects.iter().find(|game_object| {
+            game_object.path_id == reference.path_id
+                && game_object.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace('\\\\', "/")
+                )
+        })
+    }).map(|game_object| {
+        let mut value = serde_json::to_value(game_object).unwrap_or(serde_json::Value::Null);
+        let owned_components = components.iter().filter(|component| {
+            component.owner.path_id == game_object.path_id
+                && component.owner.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
+                    &game_object.file_path.replace('\\\\', "/")
+                )
+        }).map(|component| serde_json::to_value(component).unwrap_or(serde_json::Value::Null))
+            .collect::<Vec<_>>();
+        value["components"] = serde_json::Value::Array(owned_components);
+        value
+    }).collect::<Vec<_>>();
+    let removed_component_targets = prefab.removed_components.iter().map(|reference| {
+        serde_json::json!({
+            "target": reference,
+            "resolved": components.iter().any(|component| component.path_id == reference.path_id
+                && component.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace('\\\\', "/")
+                ))
+        })
+    }).collect::<Vec<_>>();
+    let removed_game_object_targets = prefab.removed_game_objects.iter().map(|reference| {
+        serde_json::json!({
+            "target": reference,
+            "resolved": game_objects.iter().any(|game_object| game_object.path_id == reference.path_id
+                && game_object.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace('\\\\', "/")
+                ))
+        })
+    }).collect::<Vec<_>>();
+
     if let Some(object) = exported.as_object_mut() {
         object.insert("component_overlays".into(), serde_json::Value::Array(component_overlays.into_values().collect()));
         object.insert("object_overlays".into(), serde_json::Value::Array(object_overlays.into_values().collect()));
+        object.insert("instance_operations".into(), serde_json::json!({
+            "added_components": added_component_nodes,
+            "added_game_objects": added_game_object_nodes,
+            "removed_components": removed_component_targets,
+            "removed_game_objects": removed_game_object_targets,
+            "fully_materialized": false
+        }));
         object.insert("unapplied_overrides".into(), serde_json::Value::Array(unapplied));
     }
     exported
@@ -2120,6 +2174,38 @@ mod tests {
         // Instance overlays are copies: the shared hierarchy remains unchanged.
         assert_eq!(game_object.name.as_deref(), Some("Original"));
         assert_eq!(game_object.local_position, Some([0.0, 1.0, 2.0]));
+    }
+
+    #[test]
+    fn exports_resolved_prefab_add_remove_operations_without_mutating_sources() {
+        use reconstruction_analysis::{UnityAssetObjectReference as Ref, UnityComponentNode as Component, UnityGameObjectHierarchyNode as GameObject, UnityPrefabInstanceNode as Prefab};
+        let added_go_ref = Ref { file_path: "level0".into(), path_id: 44 };
+        let removed_component_ref = Ref { file_path: "sharedassets0.assets".into(), path_id: 88 };
+        let game_object = GameObject {
+            file_path: added_go_ref.file_path.clone(), path_id: added_go_ref.path_id,
+            transform: None, components: Vec::new(), parent: None, children: Vec::new(),
+            name: Some("Added".into()), layer: Some(0), tag: Some("Untagged".into()),
+            active: Some(true), scene_file: Some("level0".into()), local_position: None,
+            local_rotation: None, local_scale: None,
+        };
+        let component = Component {
+            file_path: removed_component_ref.file_path.clone(), path_id: removed_component_ref.path_id,
+            owner: Ref { file_path: "level0".into(), path_id: 44 },
+            class_id: Some(23), type_name: Some("MeshRenderer".into()), kind: "MeshRenderer".into(),
+            enabled: Some(true), properties: Vec::new(), references: Vec::new(),
+        };
+        let prefab = Prefab {
+            file_path: "level0".into(), path_id: 999, source_prefab: None, transform_parent: None,
+            modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: vec![added_go_ref], removed_components: vec![removed_component_ref],
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+        };
+        let exported = build_unity_prefab_instance_export(&prefab, &[component], &[game_object.clone()]);
+        assert_eq!(exported["instance_operations"]["added_game_objects"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["instance_operations"]["added_game_objects"][0]["name"], "Added");
+        assert_eq!(exported["instance_operations"]["removed_components"][0]["resolved"], true);
+        assert_eq!(exported["instance_operations"]["fully_materialized"], false);
+        assert_eq!(game_object.name.as_deref(), Some("Added"));
     }
 
     #[test]
