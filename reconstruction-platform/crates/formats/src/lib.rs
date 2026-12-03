@@ -594,6 +594,140 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
     }))
 }
 
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractionOptions {
+    pub max_files: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for ExtractionOptions {
+    fn default() -> Self {
+        Self { max_files: 250_000, max_file_bytes: 2 * 1024 * 1024 * 1024, max_total_bytes: 8 * 1024 * 1024 * 1024 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractionReport {
+    pub files_extracted: usize,
+    pub bytes_extracted: u64,
+    pub output_directory: PathBuf,
+}
+
+fn safe_godot_relative_path(raw: &str) -> Result<PathBuf, FormatError> {
+    let relative = raw.strip_prefix("res://").unwrap_or(raw);
+    if relative.is_empty() || relative.starts_with('/') || relative.contains('\\')
+        || relative.contains(':') || relative.contains('\0') {
+        return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: format!("unsafe extraction path {raw:?}") });
+    }
+    let mut output = PathBuf::new();
+    for component in relative.split('/') {
+        if component.is_empty() || component == "." || component == ".."
+            || component.ends_with('.') || component.ends_with(' ') {
+            return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: format!("unsafe extraction path {raw:?}") });
+        }
+        let stem = component.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9") {
+            return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: format!("Windows-reserved extraction path {raw:?}") });
+        }
+        output.push(component);
+    }
+    Ok(output)
+}
+
+/// Extract a non-encrypted, non-sparse Godot PCK into a new staging directory.
+/// The destination must not exist. Files are streamed, size-limited and MD5-verified.
+pub fn extract_godot_pck(
+    pack_path: impl AsRef<Path>,
+    output_directory: impl AsRef<Path>,
+    options: &ExtractionOptions,
+) -> Result<ExtractionReport, FormatError> {
+    use md5::{Digest, Md5};
+    use std::{collections::HashSet, fs::{self, OpenOptions}, io::Write};
+
+    let pack_path = pack_path.as_ref();
+    let output_directory = output_directory.as_ref();
+    let inspection = inspect_container(pack_path)?;
+    let FormatInspection::GodotPck(header) = inspection else { return Err(FormatError::UnknownFormat) };
+    if header.pack_format_version < 2 {
+        return Err(FormatError::UnsupportedVersion { format: "Godot PCK extraction", version: header.pack_format_version });
+    }
+    if header.directory_encrypted {
+        return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: "encrypted directories cannot be extracted".into() });
+    }
+    if header.flags.is_some_and(|flags| flags & 4 != 0) {
+        return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: "sparse bundles require external data and are not supported by this extractor".into() });
+    }
+    if header.entries.len() > options.max_files {
+        return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: "entry count exceeds extraction limit".into() });
+    }
+
+    let mut seen = HashSet::with_capacity(header.entries.len());
+    let mut planned = Vec::with_capacity(header.entries.len());
+    let mut total = 0_u64;
+    for entry in &header.entries {
+        if entry.encrypted || entry.removal {
+            return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: format!("entry {:?} is encrypted or a removal marker", entry.path) });
+        }
+        if entry.size > options.max_file_bytes {
+            return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: format!("entry {:?} exceeds the per-file extraction limit", entry.path) });
+        }
+        total = total.checked_add(entry.size).ok_or_else(|| FormatError::InvalidHeader { format: "Godot PCK", reason: "total extraction size overflow".into() })?;
+        if total > options.max_total_bytes {
+            return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: "total extraction size exceeds configured limit".into() });
+        }
+        let relative = safe_godot_relative_path(&entry.path)?;
+        let collision_key = relative.to_string_lossy().to_lowercase();
+        if !seen.insert(collision_key) {
+            return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: format!("duplicate or case-colliding path {:?}", entry.path) });
+        }
+        let offset = entry.absolute_offset.ok_or_else(|| FormatError::InvalidHeader { format: "Godot PCK", reason: format!("entry {:?} has no valid data offset", entry.path) })?;
+        let end = offset.checked_add(entry.size).ok_or_else(|| FormatError::InvalidHeader { format: "Godot PCK", reason: "entry range overflow".into() })?;
+        if end > header.actual_size {
+            return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: format!("entry {:?} exceeds pack bounds", entry.path) });
+        }
+        planned.push((relative, offset, entry.size, entry.md5.clone(), entry.path.clone()));
+    }
+
+    fs::create_dir(output_directory).map_err(|error| io_error(output_directory, error))?;
+    let result = (|| {
+        let mut source = File::open(pack_path).map_err(|error| io_error(pack_path, error))?;
+        let mut bytes_extracted = 0_u64;
+        for (relative, offset, size, expected_md5, original_path) in &planned {
+            let destination = output_directory.join(relative);
+            let parent = destination.parent().ok_or_else(|| FormatError::InvalidHeader { format: "Godot PCK", reason: "invalid output parent".into() })?;
+            fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+            let mut output = OpenOptions::new().write(true).create_new(true).open(&destination)
+                .map_err(|error| io_error(&destination, error))?;
+            source.seek(SeekFrom::Start(*offset)).map_err(|error| io_error(pack_path, error))?;
+            let mut remaining = *size;
+            let mut hasher = Md5::new();
+            let mut buffer = [0_u8; 64 * 1024];
+            while remaining > 0 {
+                let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+                source.read_exact(&mut buffer[..wanted]).map_err(|error| io_error(pack_path, error))?;
+                output.write_all(&buffer[..wanted]).map_err(|error| io_error(&destination, error))?;
+                hasher.update(&buffer[..wanted]);
+                remaining -= wanted as u64;
+            }
+            output.flush().map_err(|error| io_error(&destination, error))?;
+            let actual_md5 = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            if !expected_md5.eq_ignore_ascii_case(&actual_md5) {
+                return Err(FormatError::InvalidHeader { format: "Godot PCK", reason: format!("MD5 mismatch for entry {original_path:?}") });
+            }
+            bytes_extracted = bytes_extracted.checked_add(*size).ok_or_else(|| FormatError::InvalidHeader { format: "Godot PCK", reason: "extracted byte count overflow".into() })?;
+        }
+        Ok(ExtractionReport { files_extracted: planned.len(), bytes_extracted, output_directory: output_directory.to_path_buf() })
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_dir_all(output_directory);
+    }
+    result
+}
+
+
 /// Inspect only validated container metadata. No file contents are extracted.
 pub fn inspect_container(path: impl AsRef<Path>) -> Result<FormatInspection, FormatError> {
     let path = path.as_ref();
