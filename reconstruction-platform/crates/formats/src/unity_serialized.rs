@@ -262,6 +262,7 @@ pub fn inspect_unity_serialized_file(
         endianness,
         unity_version,
         target_platform,
+        endianness: header.endianness,
         enable_type_tree,
         header_size,
         metadata_offset,
@@ -552,6 +553,7 @@ pub struct UnitySharedTypeTree {
 pub struct UnitySerializedFileObjects {
     pub unity_version: String,
     pub target_platform: i32,
+    pub endianness: MetadataEndianness,
     pub enable_type_tree: bool,
     pub types: Vec<UnitySerializedType>,
     pub objects: Vec<UnitySerializedObject>,
