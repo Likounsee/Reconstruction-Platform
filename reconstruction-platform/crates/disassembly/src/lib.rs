@@ -52,6 +52,21 @@ pub struct CodeReference {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ControlFlowEdge {
+    pub kind: String,
+    pub target_address: Option<u64>,
+    pub target_block: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BasicBlock {
+    pub address: u64,
+    pub end_address: u64,
+    pub instruction_addresses: Vec<u64>,
+    pub successors: Vec<ControlFlowEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DisassembledFunction {
     pub name: String,
     pub section: String,
@@ -60,6 +75,7 @@ pub struct DisassembledFunction {
     pub declared_size: Option<u64>,
     pub recovered_from: String,
     pub instructions: Vec<DisassembledInstruction>,
+    pub basic_blocks: Vec<BasicBlock>,
     pub references: Vec<CodeReference>,
     pub truncated: bool,
 }
@@ -106,6 +122,117 @@ where
             recovered_from: "symbol_table".to_owned(),
         });
     }
+}
+
+fn build_control_flow(instructions: &[DisassembledInstruction]) -> Vec<BasicBlock> {
+    use std::collections::{BTreeSet, HashMap};
+
+    if instructions.is_empty() {
+        return Vec::new();
+    }
+
+    let instruction_indices = instructions
+        .iter()
+        .enumerate()
+        .map(|(index, instruction)| (instruction.address, index))
+        .collect::<HashMap<_, _>>();
+    let mut leaders = BTreeSet::from([0usize]);
+
+    for (index, instruction) in instructions.iter().enumerate() {
+        if let Some(target) = instruction.branch_target {
+            if let Some(target_index) = instruction_indices.get(&target) {
+                leaders.insert(*target_index);
+            }
+        }
+        if matches!(
+            instruction.flow.as_str(),
+            "ConditionalBranch" | "UnconditionalBranch" | "IndirectBranch" | "Return"
+        ) && index + 1 < instructions.len()
+        {
+            leaders.insert(index + 1);
+        }
+    }
+
+    let leader_indices = leaders.into_iter().collect::<Vec<_>>();
+    let mut blocks = Vec::with_capacity(leader_indices.len());
+    let mut block_by_address = HashMap::new();
+
+    for (block_index, start_index) in leader_indices.iter().copied().enumerate() {
+        let end_index = leader_indices
+            .get(block_index + 1)
+            .copied()
+            .unwrap_or(instructions.len());
+        let block_instructions = &instructions[start_index..end_index];
+        let first = &block_instructions[0];
+        let last = block_instructions.last().expect("non-empty basic block");
+        let end_address = last.address.saturating_add(u64::from(last.size));
+        block_by_address.insert(first.address, block_index);
+        blocks.push(BasicBlock {
+            address: first.address,
+            end_address,
+            instruction_addresses: block_instructions
+                .iter()
+                .map(|instruction| instruction.address)
+                .collect(),
+            successors: Vec::new(),
+        });
+    }
+
+    for block_index in 0..blocks.len() {
+        let last_address = *blocks[block_index]
+            .instruction_addresses
+            .last()
+            .expect("non-empty basic block");
+        let last_index = instruction_indices[&last_address];
+        let instruction = &instructions[last_index];
+        let fallthrough = blocks.get(block_index + 1).map(|next| next.address);
+        let mut edges = Vec::new();
+
+        let mut add_edge = |kind: &str, target: Option<u64>| {
+            let target_block = target.and_then(|address| {
+                block_by_address.get(&address).map(|_| address)
+            });
+            edges.push(ControlFlowEdge {
+                kind: kind.to_owned(),
+                target_address: target,
+                target_block,
+            });
+        };
+
+        match instruction.flow.as_str() {
+            "ConditionalBranch" => {
+                if let Some(target) = instruction.branch_target {
+                    add_edge("conditional", Some(target));
+                } else {
+                    add_edge("conditional_indirect", None);
+                }
+                if let Some(target) = fallthrough {
+                    add_edge("fallthrough", Some(target));
+                }
+            }
+            "UnconditionalBranch" => {
+                add_edge("unconditional", instruction.branch_target);
+            }
+            "IndirectBranch" => add_edge("indirect", None),
+            "Return" => {}
+            _ => {
+                if let Some(target) = fallthrough {
+                    add_edge("fallthrough", Some(target));
+                }
+            }
+        }
+
+        edges.sort_by(|left, right| {
+            (left.kind.as_str(), left.target_address)
+                .cmp(&(right.kind.as_str(), right.target_address))
+        });
+        edges.dedup_by(|left, right| {
+            left.kind == right.kind && left.target_address == right.target_address
+        });
+        blocks[block_index].successors = edges;
+    }
+
+    blocks
 }
 
 fn attach_references(functions: &mut [DisassembledFunction]) {
@@ -379,6 +506,7 @@ pub fn disassemble_binary_bytes(
                 range_end: end_address,
                 declared_size: candidate.declared_size,
                 recovered_from: candidate.recovered_from.clone(),
+                basic_blocks: build_control_flow(&instructions),
                 instructions,
                 references: Vec::new(),
                 truncated,
@@ -467,6 +595,7 @@ mod tests {
                 declared_size: Some(0x100),
                 recovered_from: "symbol_table".to_owned(),
                 instructions: vec![instruction],
+                basic_blocks: Vec::new(),
                 references: Vec::new(),
                 truncated: false,
             },
@@ -478,6 +607,7 @@ mod tests {
                 declared_size: Some(0x100),
                 recovered_from: "symbol_table".to_owned(),
                 instructions: Vec::new(),
+                basic_blocks: Vec::new(),
                 references: Vec::new(),
                 truncated: false,
             },
@@ -491,6 +621,41 @@ mod tests {
             Some("callee")
         );
         assert_eq!(functions[0].references[0].kind, "Call");
+    }
+
+    #[test]
+    fn builds_conditional_and_unconditional_control_flow_edges() {
+        let make = |address, flow: &str, target| DisassembledInstruction {
+            address,
+            size: 1,
+            bytes: "90".to_owned(),
+            mnemonic: "test".to_owned(),
+            operands: String::new(),
+            flow: flow.to_owned(),
+            branch_target: target,
+            valid: true,
+        };
+        let instructions = vec![
+            make(0x1000, "ConditionalBranch", Some(0x1003)),
+            make(0x1001, "Next", None),
+            make(0x1002, "UnconditionalBranch", Some(0x1004)),
+            make(0x1003, "Next", None),
+            make(0x1004, "Return", None),
+        ];
+
+        let blocks = build_control_flow(&instructions);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].address, 0x1000);
+        assert!(blocks[0].successors.iter().any(|edge| {
+            edge.kind == "conditional" && edge.target_block == Some(0x1003)
+        }));
+        assert!(blocks[0].successors.iter().any(|edge| {
+            edge.kind == "fallthrough" && edge.target_block == Some(0x1001)
+        }));
+        assert!(blocks[2].successors.iter().any(|edge| {
+            edge.kind == "unconditional" && edge.target_block == Some(0x1004)
+        }));
+        assert!(blocks[3].successors.is_empty());
     }
 
     #[test]
