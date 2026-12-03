@@ -2,7 +2,9 @@
 //!
 //! The decoder consumes the vertex/index buffers and channel/stream/submesh
 //! tables decoded from a Unity TypeTree. Compressed mesh layouts are rejected.
+use crate::{read_unity_object_decoded_data, MetadataEndianness, UnityObjectDecodedData, UnityScalarValue};
 use serde_json::{json, Value};
+use std::path::Path;
 use thiserror::Error;
 
 const MAX_VERTICES: u32 = 4_000_000;
@@ -246,6 +248,207 @@ fn decode_indices(input: &UnityMeshDecodeInput<'_>) -> Result<Vec<UnityMeshPrimi
         primitives.push(UnityMeshPrimitive { indices, mode });
     }
     Ok(primitives)
+}
+
+fn property_unsigned(properties: &[crate::UnityObjectProperty], path: &str) -> Option<u64> {
+    properties.iter().find(|property| property.property_path == path).and_then(|property| {
+        match property.value {
+            UnityScalarValue::Unsigned(value) => Some(value),
+            UnityScalarValue::Signed(value) if value >= 0 => Some(value as u64),
+            _ => None,
+        }
+    })
+}
+
+fn indexed_property(
+    properties: &[crate::UnityObjectProperty],
+    prefix: &str,
+    field: &str,
+) -> Vec<(usize, u64)> {
+    let mut values = properties.iter().filter_map(|property| {
+        let rest = property.property_path.strip_prefix(prefix)?;
+        let (index, suffix) = rest.split_once("].")?;
+        if suffix != field || index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let index = index.parse::<usize>().ok()?;
+        let value = match property.value {
+            UnityScalarValue::Unsigned(value) => value,
+            UnityScalarValue::Signed(value) if value >= 0 => value as u64,
+            _ => return None,
+        };
+        Some((index, value))
+    }).collect::<Vec<_>>();
+    values.sort_by_key(|(index, _)| *index);
+    values
+}
+
+fn binary_property<'a>(data: &'a UnityObjectDecodedData, path: &str) -> Option<&'a [u8]> {
+    data.binary_properties.iter()
+        .find(|property| property.property_path == path)
+        .map(|property| property.bytes.as_slice())
+}
+
+fn indexed_byte_array(properties: &[crate::UnityObjectProperty], prefix: &str) -> Result<Vec<u8>, UnityMeshError> {
+    let mut values = indexed_property(properties, prefix, "");
+    if values.is_empty() {
+        let mut indexed = properties.iter().filter_map(|property| {
+            let index = property.property_path.strip_prefix(prefix)?
+                .strip_prefix("[")?.strip_suffix("]")?.parse::<usize>().ok()?;
+            let value = match property.value {
+                UnityScalarValue::Unsigned(value) => u8::try_from(value).ok()?,
+                _ => return None,
+            };
+            Some((index, value))
+        }).collect::<Vec<_>>();
+        indexed.sort_by_key(|(index, _)| *index);
+        if indexed.is_empty() { return Err(UnityMeshError::InvalidLayout(format!("{prefix} byte data is missing"))); }
+        if indexed.len() > MAX_BUFFER_BYTES { return Err(UnityMeshError::LimitExceeded("byte array exceeds mesh buffer limit".into())); }
+        let mut bytes = Vec::with_capacity(indexed.len());
+        for (expected, (index, value)) in indexed.into_iter().enumerate() {
+            if index != expected { return Err(UnityMeshError::InvalidLayout(format!("{prefix} byte array contains an index gap"))); }
+            bytes.push(value);
+        }
+        return Ok(bytes);
+    }
+    Err(UnityMeshError::InvalidLayout(format!("{prefix} byte array uses an unsupported TypeTree layout")))
+}
+
+/// Decode one Mesh object directly from a Unity SerializedFile using its inline TypeTree.
+/// The initial direct reader supports one interleaved vertex stream and uncompressed data;
+/// compressed meshes and multi-stream layouts are rejected rather than guessed.
+pub fn decode_unity_mesh_serialized_object(
+    path: impl AsRef<Path>,
+    path_id: i64,
+) -> Result<UnityDecodedMesh, UnityMeshError> {
+    let data = read_unity_object_decoded_data(path, path_id)
+        .map_err(|error| UnityMeshError::InvalidLayout(format!("Unity object decode failed: {error}")))?;
+    decode_unity_mesh_decoded_data(&data)
+}
+
+fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<UnityDecodedMesh, UnityMeshError> {
+    let properties = &data.properties;
+    let vertex_count = u32::try_from(property_unsigned(properties, "m_VertexData.m_VertexCount")
+        .ok_or_else(|| UnityMeshError::InvalidLayout("m_VertexData.m_VertexCount is missing".into()))?)
+        .map_err(|_| UnityMeshError::LimitExceeded("vertex count does not fit u32".into()))?;
+    if vertex_count == 0 || vertex_count > MAX_VERTICES {
+        return Err(UnityMeshError::LimitExceeded(format!("vertex count must be in 1..={MAX_VERTICES}")));
+    }
+    let index_format = u32::try_from(property_unsigned(properties, "m_IndexFormat").unwrap_or(0))
+        .map_err(|_| UnityMeshError::UnsupportedIndexFormat(u32::MAX))?;
+    let vertex_data = binary_property(data, "m_VertexData.m_Data")
+        .ok_or_else(|| UnityMeshError::InvalidLayout("m_VertexData.m_Data TypelessData is missing".into()))?;
+    let mut index_buffer = binary_property(data, "m_IndexBuffer").map(ToOwned::to_owned)
+        .map(Ok)
+        .unwrap_or_else(|| indexed_byte_array(properties, "m_IndexBuffer"))?;
+    if vertex_data.len() > MAX_BUFFER_BYTES || index_buffer.len() > MAX_BUFFER_BYTES {
+        return Err(UnityMeshError::LimitExceeded("serialized Mesh buffer exceeds 512 MiB".into()));
+    }
+
+    let channel_streams = indexed_property(properties, "m_VertexData.m_Channels[", "stream");
+    let channel_offsets = indexed_property(properties, "m_VertexData.m_Channels[", "offset");
+    let channel_formats = indexed_property(properties, "m_VertexData.m_Channels[", "format");
+    let channel_dimensions = indexed_property(properties, "m_VertexData.m_Channels[", "dimension");
+    if channel_streams.is_empty() || channel_streams.len() != channel_offsets.len()
+        || channel_streams.len() != channel_formats.len() || channel_streams.len() != channel_dimensions.len()
+    {
+        return Err(UnityMeshError::InvalidLayout("Unity Mesh channel descriptors are incomplete".into()));
+    }
+
+    let mut channels = Vec::new();
+    let mut stride = 0_usize;
+    for ((index, stream), ((offset_index, offset), ((format_index, format), (dimension_index, dimension)))) in
+        channel_streams.iter().zip(&channel_offsets).zip(channel_formats.iter().zip(&channel_dimensions))
+    {
+        if index != offset_index || index != format_index || index != dimension_index {
+            return Err(UnityMeshError::InvalidLayout("Unity Mesh channel descriptor indices do not match".into()));
+        }
+        if *dimension == 0 { continue; }
+        if *stream != 0 {
+            return Err(UnityMeshError::InvalidLayout("multi-stream Unity Mesh layouts are not yet supported".into()));
+        }
+        let format = UnityVertexFormat::from_unity(u32::try_from(*format)
+            .map_err(|_| UnityMeshError::UnsupportedVertexFormat(u32::MAX))?)
+            .ok_or_else(|| UnityMeshError::UnsupportedVertexFormat(u32::try_from(*format).unwrap_or(u32::MAX)))?;
+        let dimension = u8::try_from(*dimension)
+            .map_err(|_| UnityMeshError::InvalidLayout("vertex channel dimension does not fit u8".into()))?;
+        let offset = u32::try_from(*offset)
+            .map_err(|_| UnityMeshError::InvalidLayout("vertex channel offset does not fit u32".into()))?;
+        let end = (offset as usize).checked_add(format.component_size().checked_mul(usize::from(dimension))
+            .ok_or_else(|| UnityMeshError::LimitExceeded("vertex channel size overflow".into()))?)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("vertex channel end overflow".into()))?;
+        stride = stride.max(end);
+        channels.push(UnityMeshVertexChannel {
+            channel: u8::try_from(*index).map_err(|_| UnityMeshError::InvalidLayout("channel index exceeds u8".into()))?,
+            offset, format, dimension, stream: 0,
+        });
+    }
+    if channels.is_empty() || stride == 0 {
+        return Err(UnityMeshError::InvalidLayout("Unity Mesh has no active vertex channels".into()));
+    }
+    stride = stride.checked_add(3).map(|value| value & !3)
+        .ok_or_else(|| UnityMeshError::LimitExceeded("vertex stride alignment overflow".into()))?;
+    let expected_vertex_bytes = stride.checked_mul(vertex_count as usize)
+        .ok_or_else(|| UnityMeshError::LimitExceeded("vertex buffer size overflow".into()))?;
+    if expected_vertex_bytes > vertex_data.len() {
+        return Err(UnityMeshError::Truncated("Unity Mesh vertex data is shorter than its channel layout".into()));
+    }
+    let streams = vec![UnityMeshVertexStream { offset: 0, stride: u32::try_from(stride)
+        .map_err(|_| UnityMeshError::LimitExceeded("vertex stride does not fit u32".into()))? }];
+
+    let submesh_counts = indexed_property(properties, "m_SubMeshes[", "indexCount");
+    if submesh_counts.is_empty() { return Err(UnityMeshError::InvalidLayout("Unity Mesh submesh table is missing".into())); }
+    let submesh_fields = [
+        indexed_property(properties, "m_SubMeshes[", "firstByte"),
+        indexed_property(properties, "m_SubMeshes[", "topology"),
+        indexed_property(properties, "m_SubMeshes[", "baseVertex"),
+        indexed_property(properties, "m_SubMeshes[", "firstVertex"),
+        indexed_property(properties, "m_SubMeshes[", "vertexCount"),
+    ];
+    let mut submeshes = Vec::new();
+    for (index, count) in &submesh_counts {
+        let get = |field: usize| submesh_fields[field].iter().find(|(i, _)| i == index).map(|(_, v)| *v);
+        let first_byte = get(0).ok_or_else(|| UnityMeshError::InvalidLayout(format!("submesh {index} firstByte is missing")))?;
+        let topology = get(1).ok_or_else(|| UnityMeshError::InvalidLayout(format!("submesh {index} topology is missing")))?;
+        let base_vertex = properties.iter().find(|property| property.property_path == format!("m_SubMeshes[{index}].baseVertex"))
+            .and_then(|property| match property.value { UnityScalarValue::Signed(v) => i32::try_from(v).ok(), UnityScalarValue::Unsigned(v) => i32::try_from(v).ok(), _ => None })
+            .unwrap_or(0);
+        let first_vertex = get(3).unwrap_or(0);
+        let vertex_count = get(4).unwrap_or(u64::from(vertex_count));
+        submeshes.push(UnityMeshSubMesh {
+            first_byte: u32::try_from(first_byte).map_err(|_| UnityMeshError::LimitExceeded("submesh firstByte overflow".into()))?,
+            index_count: u32::try_from(*count).map_err(|_| UnityMeshError::LimitExceeded("submesh indexCount overflow".into()))?,
+            topology: u32::try_from(topology).map_err(|_| UnityMeshError::InvalidLayout("submesh topology overflow".into()))?,
+            base_vertex,
+            first_vertex: u32::try_from(first_vertex).map_err(|_| UnityMeshError::LimitExceeded("submesh firstVertex overflow".into()))?,
+            vertex_count: u32::try_from(vertex_count).map_err(|_| UnityMeshError::LimitExceeded("submesh vertexCount overflow".into()))?,
+        });
+    }
+
+    let mut vertex_data = vertex_data.to_vec();
+    if data.endianness == MetadataEndianness::Big {
+        for vertex in 0..vertex_count as usize {
+            for channel in &channels {
+                let size = channel.format.component_size();
+                for component in 0..usize::from(channel.dimension) {
+                    let start = vertex * stride + channel.offset as usize + component * size;
+                    vertex_data[start..start + size].reverse();
+                }
+            }
+        }
+        let index_size = match index_format { 0 => 2, 1 => 4, other => return Err(UnityMeshError::UnsupportedIndexFormat(other)) };
+        for index in index_buffer.chunks_exact_mut(index_size) { index.reverse(); }
+    }
+
+    decode_unity_mesh(UnityMeshDecodeInput {
+        vertex_data: &vertex_data,
+        index_buffer: &index_buffer,
+        vertex_count,
+        index_format,
+        channels: &channels,
+        streams: &streams,
+        submeshes: &submeshes,
+    })
 }
 
 /// Decode common uncompressed Unity Mesh vertex and index data.
