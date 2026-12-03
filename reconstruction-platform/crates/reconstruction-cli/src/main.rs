@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_inventory, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
+use reconstruction_formats::inspect_container;
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, path::PathBuf, process::ExitCode};
 
@@ -17,6 +18,8 @@ enum Command {
     ValidateFootprint { path: PathBuf },
     /// Validate a binary Playbook.
     ValidatePlaybook { path: PathBuf },
+    /// Inspect a supported game container header without extracting or decrypting it.
+    InspectFormat { path: PathBuf },
     /// Discover locally installed games from supported platform manifests.
     Discover,
     /// Analyze a game directory, inventory its files and rank likely engine families.
@@ -77,6 +80,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(path)?;
             let playbook = decode_playbook(&bytes)?;
             println!("valid Playbook: {}", playbook.id);
+        }
+        Command::InspectFormat { path } => {
+            let inspection = inspect_container(path)?;
+            print_json(&inspection)?;
         }
         Command::Discover => {
             let candidates = discover_installations();
