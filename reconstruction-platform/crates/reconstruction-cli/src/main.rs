@@ -2204,8 +2204,17 @@ mod tests {
                 property_path: "m_Enabled".into(),
                 value: reconstruction_formats::UnityScalarValue::Bool(true),
             }],
-            references: Vec::new(),
+            references: vec![reconstruction_analysis::UnityAssetObjectDependency {
+                source_file: target.file_path.clone(), source_path_id: target.path_id,
+                property_path: "m_Materials.Array.data[0]".into(), target_file_id: 1,
+                target_file_path: Some("sharedassets0.assets".into()), target_path_id: 600,
+                target_resolved: true,
+            }],
         };
+        let mut instance_component = component.clone();
+        instance_component.file_path = "level0".into();
+        instance_component.path_id = 502;
+        instance_component.owner.file_path = "level0".into();
         let prefab = reconstruction_analysis::UnityPrefabInstanceNode {
             file_path: "level0".into(), path_id: 900,
             source_prefab: None, transform_parent: None,
@@ -2248,7 +2257,7 @@ mod tests {
             class_id: Some(23),
         }];
         let exported = build_unity_prefab_instance_export(
-            &prefab, &[component.clone()], &[], &indexed_objects, &mappings
+            &prefab, &[component.clone(), instance_component.clone()], &[], &indexed_objects, &mappings
         );
         assert_eq!(exported["component_overlays"].as_array().unwrap().len(), 1);
         assert_eq!(exported["component_overlays"][0]["target"]["path_id"], 502);
@@ -2257,10 +2266,15 @@ mod tests {
         assert_eq!(exported["component_overlays"][0]["component"]["properties"][0]["value"], serde_json::json!({"Bool":false}));
         assert_eq!(exported["component_overlays"][0]["applied_properties"].as_array().unwrap().len(), 1);
         assert_eq!(exported["component_overlays"][0]["reference_overrides"][0]["resolved"], true);
+        assert_eq!(exported["component_overlays"][0]["reference_overrides"][0]["applied"], true);
         assert_eq!(exported["component_overlays"][0]["reference_overrides"][0]["target_object"]["class_id"], 21);
+        assert_eq!(exported["component_overlays"][0]["component"]["references"][0]["target_path_id"], 700);
+        assert_eq!(exported["component_overlays"][0]["component"]["references"][0]["target_resolved"], true);
         assert!(exported["unapplied_overrides"].as_array().unwrap().is_empty());
-        // The shared source component remains unchanged.
+        // Both shared source data and the indexed instance input remain unchanged.
         assert_eq!(component.properties[0].value, reconstruction_formats::UnityScalarValue::Bool(true));
+        assert_eq!(component.references[0].target_path_id, 600);
+        assert_eq!(instance_component.references[0].target_path_id, 600);
     }
 
     #[test]
