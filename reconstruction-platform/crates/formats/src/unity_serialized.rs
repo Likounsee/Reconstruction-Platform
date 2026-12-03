@@ -398,6 +398,36 @@ mod tests {
     }
 
     #[test]
+    fn omits_enable_type_tree_for_pre_v13_files() {
+        let path = temp_file(&fixture(MetadataEndianness::Little, 12));
+        let result = inspect_unity_serialized_file(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(result.enable_type_tree, None);
+    }
+
+    #[test]
+    fn accepts_legacy_unknown_file_size_sentinel() {
+        let mut bytes = fixture(MetadataEndianness::Little, 17);
+        bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        let path = temp_file(&bytes);
+        let result = inspect_unity_serialized_file(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(result.file_size, bytes.len() as u64);
+    }
+
+    #[test]
+    fn rejects_nonzero_modern_reserved_prefix_bytes() {
+        let mut bytes = fixture(MetadataEndianness::Little, 22);
+        bytes[12] = 1;
+        let path = temp_file(&bytes);
+        assert!(matches!(
+            inspect_unity_serialized_file(&path),
+            Err(UnitySerializedFileError::InvalidFile(_))
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn rejects_metadata_strings_that_cross_the_metadata_boundary() {
         let mut bytes = fixture(MetadataEndianness::Little, 17);
         // The Unity version C-string begins at byte 20; remove its terminator.
