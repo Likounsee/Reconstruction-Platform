@@ -1793,8 +1793,8 @@ fn reconcile_unity_scene_transform_hierarchy(
     for (child_key, parent_key) in &links {
         let Some(&parent_index) = owners.get(parent_key) else { continue };
         let Some(child_index) = owners.get(child_key) else { continue };
-        let child_file = game_objects[child_index]["file_path"].as_str().unwrap_or("").to_owned();
-        let child_id = game_objects[child_index]["transform"]["path_id"].as_i64().unwrap_or_default();
+        let child_file = game_objects[*child_index]["file_path"].as_str().unwrap_or("").to_owned();
+        let child_id = game_objects[*child_index]["transform"]["path_id"].as_i64().unwrap_or_default();
         let children = game_objects[parent_index]["transform"]["children"]
             .as_array_mut();
         if let Some(children) = children {
