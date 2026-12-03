@@ -56,7 +56,7 @@ pub struct TechnologyEvidence {
     pub category: String,
     pub technology: String,
     pub marker: String,
-    pub offset: u64,
+    pub offset: Option<u64>,
     pub confidence: String,
 }
 
@@ -235,7 +235,7 @@ pub fn inspect_binary_bytes(
                     category: category.to_owned(),
                     technology: technology.to_owned(),
                     marker: import.library.clone(),
-                    offset: 0,
+                    offset: None,
                     confidence: confidence.to_owned(),
                 });
             }
@@ -252,7 +252,7 @@ pub fn inspect_binary_bytes(
                 category: (*category).to_owned(),
                 technology: (*technology).to_owned(),
                 marker: (*marker).to_owned(),
-                offset: offset as u64,
+                offset: Some(offset as u64),
                 confidence: (*confidence).to_owned(),
             });
         }
