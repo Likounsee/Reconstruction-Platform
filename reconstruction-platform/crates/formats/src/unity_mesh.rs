@@ -1335,6 +1335,34 @@ mod skin_export_tests {
     }
 
     #[test]
+    fn emits_intermediate_nodes_without_changing_skin_joint_indices() {
+        let mut rig = skin();
+        rig.joints[1].intermediates = vec![
+            UnityGltfNodeTransform {
+                name: "ArmatureOffset".into(),
+                translation: [0.0, 2.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            UnityGltfNodeTransform {
+                name: "Socket".into(),
+                translation: [1.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        ];
+        let asset = encode_unity_mesh_gltf_with_skin(&mesh(), &rig).unwrap();
+        let document: Value = serde_json::from_str(&asset.json).unwrap();
+        assert_eq!(document["skins"][0]["joints"], json!([1, 2]));
+        assert_eq!(document["nodes"][1]["children"], json!([3]));
+        assert_eq!(document["nodes"][3]["name"], "ArmatureOffset");
+        assert_eq!(document["nodes"][3]["children"], json!([4]));
+        assert_eq!(document["nodes"][4]["name"], "Socket");
+        assert_eq!(document["nodes"][4]["children"], json!([2]));
+        assert_eq!(document["nodes"][4]["translation"], json!([1.0, 0.0, 0.0]));
+    }
+
+    #[test]
     fn rejects_invalid_joint_count_and_vertex_joint_indices() {
         let mut invalid = skin();
         invalid.inverse_bind_matrices.pop();
