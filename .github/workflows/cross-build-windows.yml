@@ -2,9 +2,9 @@ name: Cross Build Windows
 on:
   push:
     branches: [main]
-    paths: ["reconstruction-platform/**", ".github/workflows/cross-build-windows.yml"]
+    paths: ["reconstruction-platform/Cargo.toml", "reconstruction-platform/Cargo.lock", "reconstruction-platform/crates/**", ".github/workflows/cross-build-windows.yml"]
   pull_request:
-    paths: ["reconstruction-platform/**", ".github/workflows/cross-build-windows.yml"]
+    paths: ["reconstruction-platform/Cargo.toml", "reconstruction-platform/Cargo.lock", "reconstruction-platform/crates/**", ".github/workflows/cross-build-windows.yml"]
   workflow_dispatch:
 permissions:
   contents: read
