@@ -20,8 +20,10 @@
 - [x] Lecture des références MonoScript, références externes, tables SerializeReference et entrées de sous-arbres partagés Unity 6.7.
 - [x] Extraction bornée d'un payload d'objet Unity par PathID (256 Mio maximum), sans exécution ni interprétation du contenu.
 - [x] Index normalisé des fichiers SerializedFile, objets et dépendances externes, avec résolution locale des chemins quand elle est non ambiguë.
-- [ ] Résolution complète de la table des chaînes communes Unity et interprétation des blobs de sous-arbres partagés externalisés.
-- [ ] Décodage sémantique des payloads (PPtr, tableaux, structures, SerializeReference) et graphe de références objet-à-objet.
+- [x] Résolution de la table Unity des chaînes communes TypeTree (114 entrées, offsets vérifiés jusqu'aux types Unity 6.x).
+- [x] Extraction des références PPtr depuis les payloads avec TypeTree inline : primitives usuelles, structures, tableaux, chaînes et données typeless, limites de profondeur/taille et avertissements par objet.
+- [x] Graphe objet-à-objet : fileID/pathID, chemins de propriétés, résolution des fichiers externes et validation de l'existence des objets cibles.
+- [ ] Couverture complète des formes de payload (map, SerializeReference registry Unity 6.7, types inconnus) et interprétation des blobs de sous-arbres partagés externalisés.
 - [ ] Gestionnaire d'outils avec allowlist, hash/signature et sandbox.
 - [ ] Interface GhostEngine 2D et mesure du poids inférieur à 50 Mo.
 
