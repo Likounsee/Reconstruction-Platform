@@ -372,8 +372,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         renderer_matches.iter().map(|(component, objects)| {
                             let renderer_id = component["path_id"].as_i64();
-                            let skin = build_unity_gltf_skin_for_renderer(component, objects, &decoded.bind_poses);
-                            (Some(renderer_id), skin.ok(), skin.err())
+                            match build_unity_gltf_skin_for_renderer(component, objects, &decoded.bind_poses) {
+                                Ok(skin) => (Some(renderer_id), Some(skin), None),
+                                Err(error) => (Some(renderer_id), None, Some(error)),
+                            }
                         }).collect::<Vec<_>>()
                     }
                 } else {
@@ -399,7 +401,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         skinned_vertex_count: None,
                         bind_pose_count: None,
                         skin_exported: false,
-                        skinning_error: skin_error,
+                        skinning_error: skin_error.or_else(|| record.skinning_error.clone()),
                         renderer_path_id: renderer_id.flatten(),
                         error: None,
                     };
@@ -428,7 +430,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     };
                     let directory_name = match variant_record.renderer_path_id {
-                        Some(renderer_id) => format!("{safe_basename}-{}-renderer-{renderer_id}", resource.path_id),
+                        Some(renderer_id) => {
+                            let renderer_file = renderer_matches.iter()
+                                .find(|(component, _)| component["path_id"].as_i64() == Some(renderer_id))
+                                .and_then(|(component, _)| component["file_path"].as_str())
+                                .and_then(|file| Path::new(file).file_name())
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("renderer");
+                            let safe_renderer_file = renderer_file.chars()
+                                .map(|character| if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') { character } else { '_' })
+                                .collect::<String>();
+                            format!("{safe_basename}-{}-renderer-{safe_renderer_file}-{renderer_id}", resource.path_id)
+                        }
                         None => format!("{safe_basename}-{}", resource.path_id),
                     };
                     let mesh_directory = output.join(&directory_name);
