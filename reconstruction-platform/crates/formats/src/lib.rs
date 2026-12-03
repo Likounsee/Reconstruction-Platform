@@ -43,8 +43,21 @@ pub struct GodotPckHeader {
     pub file_base: Option<u64>,
     pub directory_offset: Option<u64>,
     pub directory_encrypted: bool,
+    pub entries: Vec<GodotPckEntry>,
     pub actual_size: u64,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GodotPckEntry {
+    pub path: String,
+    pub relative_offset: u64,
+    pub absolute_offset: Option<u64>,
+    pub size: u64,
+    pub md5: String,
+    pub flags: u32,
+    pub encrypted: bool,
+    pub removal: bool,
 }
 
 #[derive(Debug, Error)]
@@ -216,20 +229,131 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
     };
 
     let directory_encrypted = flags.is_some_and(|value| value & 1 != 0);
+    let sparse_bundle = flags.is_some_and(|value| value & 4 != 0);
     let mut warnings = Vec::new();
-    if let Some(offset) = directory_offset {
+    let mut entries = Vec::new();
+
+    let directory_position = if let Some(offset) = directory_offset {
         if offset >= actual_size {
             return Err(FormatError::InvalidHeader {
                 format: "Godot PCK",
                 reason: "directory offset points beyond the file".into(),
             });
         }
-    }
+        offset
+    } else if pack_format_version == 2 {
+        file.stream_position().map_err(|e| io_error(path, e))?
+            .checked_add(64).ok_or_else(|| FormatError::InvalidHeader {
+                format: "Godot PCK", reason: "directory position overflow".into(),
+            })?
+    } else {
+        0
+    };
+
     if directory_encrypted {
         warnings.push("PCK directory is marked encrypted; inspection does not attempt decryption".into());
+    } else if pack_format_version >= 2 {
+        if directory_position >= actual_size {
+            return Err(FormatError::InvalidHeader {
+                format: "Godot PCK",
+                reason: "directory begins beyond the end of the file".into(),
+            });
+        }
+        file.seek(SeekFrom::Start(directory_position)).map_err(|e| io_error(path, e))?;
+        let file_count = read_u32_le(&mut file, path)?;
+        const MAX_PCK_ENTRIES: u32 = 1_000_000;
+        const MAX_PCK_PATH_BYTES: u32 = 16 * 1024;
+        if file_count > MAX_PCK_ENTRIES {
+            return Err(FormatError::InvalidHeader {
+                format: "Godot PCK",
+                reason: format!("directory entry count {file_count} exceeds safety limit {MAX_PCK_ENTRIES}"),
+            });
+        }
+        entries.reserve(file_count.min(100_000) as usize);
+
+        for index in 0..file_count {
+            let path_len = read_u32_le(&mut file, path)?;
+            if path_len == 0 || path_len > MAX_PCK_PATH_BYTES {
+                return Err(FormatError::InvalidHeader {
+                    format: "Godot PCK",
+                    reason: format!("entry {index} has invalid path length {path_len}"),
+                });
+            }
+            let remaining = actual_size.saturating_sub(file.stream_position().map_err(|e| io_error(path, e))?);
+            if u64::from(path_len).saturating_add(36) > remaining {
+                return Err(FormatError::InvalidHeader {
+                    format: "Godot PCK",
+                    reason: format!("entry {index} extends beyond the directory bounds"),
+                });
+            }
+            let mut path_bytes = vec![0; path_len as usize];
+            file.read_exact(&mut path_bytes).map_err(|e| io_error(path, e))?;
+            while path_bytes.last() == Some(&0) { path_bytes.pop(); }
+            let entry_path = String::from_utf8(path_bytes).map_err(|_| FormatError::InvalidHeader {
+                format: "Godot PCK",
+                reason: format!("entry {index} path is not valid UTF-8"),
+            })?;
+
+            let relative_offset = read_u64_le(&mut file, path)?;
+            let size = read_u64_le(&mut file, path)?;
+            let mut md5_bytes = [0; 16];
+            file.read_exact(&mut md5_bytes).map_err(|e| io_error(path, e))?;
+            let entry_flags = read_u32_le(&mut file, path)?;
+            let encrypted = entry_flags & 1 != 0;
+            let removal = entry_flags & 2 != 0;
+            let absolute_offset = file_base.and_then(|base| base.checked_add(relative_offset));
+
+            if !removal && !sparse_bundle {
+                let Some(start) = absolute_offset else {
+                    return Err(FormatError::InvalidHeader {
+                        format: "Godot PCK",
+                        reason: format!("entry {index} file offset overflow"),
+                    });
+                };
+                let end = start.checked_add(size).ok_or_else(|| FormatError::InvalidHeader {
+                    format: "Godot PCK",
+                    reason: format!("entry {index} file range overflow"),
+                })?;
+                if end > actual_size {
+                    return Err(FormatError::InvalidHeader {
+                        format: "Godot PCK",
+                        reason: format!("entry {index} file range extends beyond the pack"),
+                    });
+                }
+            }
+
+            if entry_path.starts_with('/') || entry_path.contains("../") || entry_path.contains("..\\") {
+                warnings.push(format!("entry {index} contains a path that requires traversal checks before extraction"));
+            }
+            if encrypted {
+                warnings.push(format!("entry {index} is individually encrypted; no decryption is attempted"));
+            }
+            let mut md5 = String::with_capacity(32);
+            for byte in md5_bytes {
+                use std::fmt::Write as _;
+                let _ = write!(md5, "{byte:02x}");
+            }
+            entries.push(GodotPckEntry {
+                path: entry_path,
+                relative_offset,
+                absolute_offset,
+                size,
+                md5,
+                flags: entry_flags,
+                encrypted,
+                removal,
+            });
+        }
     }
-    if pack_format_version == 4 && directory_encrypted {
-        warnings.push("PCK v4 may include an encryption salt; the directory layout is not parsed".into());
+
+    if directory_encrypted && pack_format_version == 4 && sparse_bundle {
+        warnings.push("PCK v4 sparse encrypted packs may include a directory salt; no decryption is attempted".into());
+    }
+    if pack_format_version < 2 {
+        warnings.push("legacy PCK header recognized; directory parsing is not implemented for versions 0 and 1".into());
+    }
+    if sparse_bundle {
+        warnings.push("sparse bundle entries may refer to external files and are not range-checked against this pack".into());
     }
 
     Ok(FormatInspection::GodotPck(GodotPckHeader {
@@ -239,6 +363,7 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
         file_base,
         directory_offset,
         directory_encrypted,
+        entries,
         actual_size,
         warnings,
     }))
