@@ -702,7 +702,7 @@ mod tests {
         payload.extend_from_slice(&4_i32.to_le_bytes());
         payload.extend_from_slice(b"Hero");
         payload.extend_from_slice(&3_i32.to_le_bytes());
-        payload.extend_from_slice(&4_i32.to_le_bytes());
+        payload.extend_from_slice(&6_i32.to_le_bytes());
         payload.extend_from_slice(b"Player");
         payload.extend_from_slice(&[0, 0]);
         payload.push(1);
