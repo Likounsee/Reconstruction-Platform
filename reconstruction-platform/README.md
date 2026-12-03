@@ -60,7 +60,10 @@ Serialized objects now expose their TypeTree root type, script type index, scrip
 and TypeTree format version. GameObject names, layer, tag and active state are
 decoded when TypeTrees are present. Transform/RectTransform local position, rotation and scale are
 reconstructed, and objects stored in `levelN` files are associated with that
-scene file. This is not a full scene serializer: exact scene-root metadata,
+scene file. The graph also indexes typed component attachments, retaining their
+scalar properties and resolved/unresolved asset references. Unity `SceneRoots`
+objects (ClassID 1660057539) provide explicit root Transform and GameObject
+references when their targets are present. This is not a full scene serializer:
 external shared TypeTrees, complete SerializeReference registry decoding,
 all component schemas, resource conversion, gameplay reconstruction, and
 playable game output remain future work. This is still a partial parser, not full Unity asset compatibility.
