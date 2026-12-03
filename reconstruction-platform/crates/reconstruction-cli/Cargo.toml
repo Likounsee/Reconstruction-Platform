@@ -11,6 +11,7 @@ reconstruction-footprints = { path = "../footprints" }
 reconstruction-save-crypto = { path = "../save-crypto" }
 reconstruction-scanner = { path = "../scanner" }
 reconstruction-analysis = { path = "../analysis" }
+reconstruction-formats = { path = "../formats" }
 serde.workspace = true
 serde_json.workspace = true
 [lints]
