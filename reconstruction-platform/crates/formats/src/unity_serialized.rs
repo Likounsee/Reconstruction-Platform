@@ -669,11 +669,44 @@ fn hash128_hex(bytes: &[u8]) -> String {
     output
 }
 
+const UNITY_COMMON_TYPE_TREE_STRINGS: &[&str] = &[
+    "AABB", "AnimationClip", "AnimationCurve", "AnimationState", "Array", "Base",
+    "BitField", "bitset", "bool", "char", "ColorRGBA", "Component", "data", "deque",
+    "double", "dynamic_array", "FastPropertyName", "first", "float", "Font",
+    "GameObject", "Generic Mono", "GradientNEW", "GUID", "GUIStyle", "int", "list",
+    "long long", "map", "Matrix4x4f", "MdFour", "MonoBehaviour", "MonoScript",
+    "m_ByteSize", "m_Curve", "m_EditorClassIdentifier", "m_EditorHideFlags",
+    "m_Enabled", "m_ExtensionPtr", "m_GameObject", "m_Index", "m_IsArray",
+    "m_IsStatic", "m_MetaFlag", "m_Name", "m_ObjectHideFlags", "m_PrefabInternal",
+    "m_PrefabParentObject", "m_Script", "m_StaticEditorFlags", "m_Type", "m_Version",
+    "Object", "pair", "PPtr<Component>", "PPtr<GameObject>", "PPtr<Material>",
+    "PPtr<MonoBehaviour>", "PPtr<MonoScript>", "PPtr<Object>", "PPtr<Prefab>",
+    "PPtr<Sprite>", "PPtr<TextAsset>", "PPtr<Texture>", "PPtr<Texture2D>",
+    "PPtr<Transform>", "Prefab", "Quaternionf", "Rectf", "RectInt", "RectOffset",
+    "second", "set", "short", "size", "SInt16", "SInt32", "SInt64", "SInt8",
+    "staticvector", "string", "TextAsset", "TextMesh", "Texture", "Texture2D",
+    "Transform", "TypelessData", "UInt16", "UInt32", "UInt64", "UInt8",
+    "unsigned int", "unsigned long long", "unsigned short", "vector", "Vector2f",
+    "Vector3f", "Vector4f", "m_ScriptingClassIdentifier", "Gradient", "Type*",
+    "int2_storage", "int3_storage", "BoundsInt", "m_CorrespondingSourceObject",
+    "m_PrefabInstance", "m_PrefabAsset", "FileSize", "Hash128", "RenderingLayerMask",
+    "fixed_array", "EntityId", "LoadableObjectId", "LoadableSceneId",
+];
+
+fn common_type_tree_string(offset: u32) -> Option<String> {
+    let mut current = 0_u32;
+    for value in UNITY_COMMON_TYPE_TREE_STRINGS {
+        if current == offset {
+            return Some((*value).to_owned());
+        }
+        current = current.checked_add(value.len() as u32 + 1)?;
+    }
+    None
+}
+
 fn local_type_tree_string(buffer: &[u8], offset: u32) -> Option<String> {
-    // The high bit selects Unity's global common-string table. Keep its raw
-    // offset available to callers; only local strings are resolved here.
     if offset & 0x8000_0000 != 0 {
-        return None;
+        return common_type_tree_string(offset & 0x7fff_ffff);
     }
     let start = offset as usize;
     let tail = buffer.get(start..)?;
@@ -1238,6 +1271,18 @@ mod object_table_tests {
             Err(UnitySerializedFileError::InvalidFile(_))
         ));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn resolves_common_type_tree_strings() {
+        let empty = [];
+        assert_eq!(local_type_tree_string(&empty, 0x8000_0000).as_deref(), Some("AABB"));
+        assert_eq!(local_type_tree_string(&empty, 0x8000_0176).as_deref(), Some("m_GameObject"));
+        assert_eq!(local_type_tree_string(&empty, 0x8000_0224).as_deref(), Some("PPtr<GameObject>"));
+        assert_eq!(local_type_tree_string(&empty, 0x8000_0491).as_deref(), Some("Hash128"));
+        assert_eq!(local_type_tree_string(&empty, 0x8000_0489).as_deref(), Some("FileSize"));
+        assert_eq!(local_type_tree_string(&empty, 0x8000_04a1).as_deref(), Some("RenderingLayerMask"));
+        assert_eq!(local_type_tree_string(&empty, 0x8000_04ca).as_deref(), Some("LoadableSceneId"));
     }
 
     #[test]
