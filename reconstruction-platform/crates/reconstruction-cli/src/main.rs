@@ -1998,6 +1998,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         // Reconnect added GameObjects to their resolved parent Transform. Unparented
         // additions are exposed as explicit additional scene roots, not silently lost.
         let mut added_root_game_objects = Vec::new();
+        let mut unresolved_added_parent_links = Vec::new();
         let added_objects = game_objects.iter()
             .filter(|value| value.get("prefab_instance_path_id").is_some())
             .cloned()
@@ -2019,8 +2020,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                             candidate.replace('\\', "/").eq_ignore_ascii_case(&parent_file.replace('\\', "/"))
                         })
                 }) {
-                    let children = parent_game_object["transform"]["children"]
-                        .as_array_mut();
+                    let children = parent_game_object["transform"]["children"].as_array_mut();
                     if let Some(children) = children {
                         if !children.iter().any(|value| {
                             value["path_id"].as_i64() == Some(path_id)
@@ -2028,7 +2028,19 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                         }) {
                             children.push(child_transform);
                         }
+                    } else {
+                        unresolved_added_parent_links.push(serde_json::json!({
+                            "game_object": {"file_path": file_path, "path_id": path_id},
+                            "parent_transform": parent,
+                            "reason": "resolved parent GameObject has no exported child list"
+                        }));
                     }
+                } else {
+                    unresolved_added_parent_links.push(serde_json::json!({
+                        "game_object": {"file_path": file_path, "path_id": path_id},
+                        "parent_transform": parent,
+                        "reason": "parent Transform is not owned by an exported scene GameObject"
+                    }));
                 }
             } else {
                 added_root_game_objects.push(serde_json::json!({
@@ -2085,6 +2097,22 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 }
             }
         }
+        for root in &added_root_game_objects {
+            let mut root_transforms = Vec::new();
+            if let (Some(file_path), Some(path_id)) = (
+                root["file_path"].as_str(), root["transform_path_id"].as_i64()
+            ) {
+                root_transforms.push(serde_json::json!({"file_path": file_path, "path_id": path_id}));
+            }
+            roots.push(serde_json::json!({
+                "scene_file": scene_file,
+                "root_game_objects": [{"file_path": root["file_path"], "path_id": root["path_id"]}],
+                "root_transforms": root_transforms,
+                "unresolved_roots": [],
+                "synthetic_prefab_root": true,
+                "prefab_instance_path_id": root["prefab_instance_path_id"]
+            }));
+        }
         serde_json::json!({
             "file_path": scene_file,
             "roots": roots,
@@ -2095,6 +2123,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "removed_mapped_objects": removed_instances.len(),
                 "merged_added_game_objects": prefabs.iter().map(|prefab| prefab["instance_snapshot"]["added_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count())).sum::<usize>(),
                 "added_root_game_objects": added_root_game_objects,
+                "unresolved_added_parent_links": unresolved_added_parent_links,
                 "dangling_removed_hierarchy_edges_pruned": true,
                 "fully_materialized": false,
                 "remaining_work": ["nested Prefabs and variants", "complete Unity runtime component semantics"]
