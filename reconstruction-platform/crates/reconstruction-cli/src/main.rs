@@ -19,9 +19,17 @@ enum Command {
     /// Validate a binary Playbook.
     ValidatePlaybook { path: PathBuf },
     /// Inspect a supported game container header without extracting or decrypting it.
-    InspectFormat { path: PathBuf },
+    InspectFormat {
+        #[arg(long)]
+        path: PathBuf,
+    },
     /// Extract a non-encrypted Godot PCK into a new staging directory.
-    ExtractFormat { path: PathBuf, output: PathBuf },
+    ExtractFormat {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Discover locally installed games from supported platform manifests.
     Discover,
     /// Analyze a game directory, inventory its files and rank likely engine families.

@@ -15,7 +15,7 @@ Plateforme native Rust pour analyser localement des jeux PC éligibles, décrire
 
 Modèles Source/Target Footprint versionnés ; Playbooks Bincode 2 + Zstandard et BLAKE3 ; GhostSave v1 ; jeton de migration à usage unique en mémoire ; CLI de validation ; workflows Actions.
 
-Les extracteurs, pipeline d'assets, déduction comportementale, IA locale, runtimes et intégrations moteur restent à développer. Voir docs/ROADMAP.md.
+Les premiers extracteurs bornés Godot PCK et UnityFS sont disponibles ; le pipeline général d'assets, la déduction comportementale, l'IA locale, les runtimes et les intégrations moteur restent à développer. Voir docs/ROADMAP.md.
 
 ## CLI
 
