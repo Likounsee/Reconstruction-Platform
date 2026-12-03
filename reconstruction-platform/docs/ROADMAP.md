@@ -12,7 +12,8 @@
 - [ ] Analyse des architectures fat/universal Mach-O et des exécutables multi-architecture.
 - [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.
 - [ ] Décodeurs ARM/ARM64/MIPS et autres architectures ; analyse multi-architecture des exécutables Mach-O universels.
-- [ ] Graphe de flot de contrôle, références croisées d'appels et récupération de fonctions pour les binaires dépouillés/optimisés.
+- [x] Construction des premiers blocs de base et arêtes du graphe de flot de contrôle x86/x86-64 (branchements conditionnels/inconditionnels, retours et chemins de continuation).
+- [ ] Parcours récursif depuis les points d'entrée, récupération de fonctions sans symboles, références indirectes et prise en compte des tables d'unwind/debug.
 
 - [x] Workspace Rust Edition 2024 et toolchain verrouillée.
 - [x] Modèles Source/Target Footprint versionnés.
