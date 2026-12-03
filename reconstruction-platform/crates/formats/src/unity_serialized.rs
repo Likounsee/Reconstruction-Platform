@@ -1279,9 +1279,9 @@ mod object_table_tests {
         assert_eq!(local_type_tree_string(&empty, 0x8000_0000).as_deref(), Some("AABB"));
         assert_eq!(local_type_tree_string(&empty, 0x8000_0176).as_deref(), Some("m_GameObject"));
         assert_eq!(local_type_tree_string(&empty, 0x8000_0234).as_deref(), Some("PPtr<GameObject>"));
-        assert_eq!(local_type_tree_string(&empty, 0x8000_0491).as_deref(), Some("Hash128"));
+        assert_eq!(local_type_tree_string(&empty, 0x8000_0489).as_deref(), Some("Hash128"));
         assert_eq!(local_type_tree_string(&empty, 0x8000_0480).as_deref(), Some("FileSize"));
-        assert_eq!(local_type_tree_string(&empty, 0x8000_04a1).as_deref(), Some("RenderingLayerMask"));
+        assert_eq!(local_type_tree_string(&empty, 0x8000_0491).as_deref(), Some("RenderingLayerMask"));
         assert_eq!(local_type_tree_string(&empty, 0x8000_04ca).as_deref(), Some("LoadableSceneId"));
     }
 
