@@ -228,8 +228,7 @@ pub struct UnityAssetFileDependency {
     pub resolved_target: Option<String>,
 }
 
-/// Deterministic Unity file/object index with partial object-level PPtr edges.
-/// Unsupported or missing TypeTrees remain explicit warnings.
+/// A PPtr edge between serialized Unity objects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnityAssetObjectDependency {
     pub source_file: String,
