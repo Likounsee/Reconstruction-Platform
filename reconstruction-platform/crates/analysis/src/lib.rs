@@ -282,9 +282,17 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     let mut path_lookup: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in &inventory.entries {
         let normalized = normalize_asset_path(&entry.relative_path);
-        path_lookup.entry(normalized.clone()).or_default().push(entry.relative_path.clone());
+        let exact = path_lookup.entry(normalized.clone()).or_default();
+        if !exact.contains(&entry.relative_path) {
+            exact.push(entry.relative_path.clone());
+        }
         let basename = normalized.rsplit('/').next().unwrap_or(&normalized);
-        path_lookup.entry(basename.to_string()).or_default().push(entry.relative_path.clone());
+        if basename != normalized {
+            let matches = path_lookup.entry(basename.to_string()).or_default();
+            if !matches.contains(&entry.relative_path) {
+                matches.push(entry.relative_path.clone());
+            }
+        }
     }
 
     for entry in candidates {
@@ -598,6 +606,71 @@ mod tests {
         assert!(report.limitations.iter().any(|value| value.contains("Conflicting Godot engine versions")));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn unity_serialized_fixture(external_path: Option<&str>) -> Vec<u8> {
+        let mut metadata = b"2022.3.1f1\0".to_vec();
+        metadata.extend_from_slice(&13_i32.to_le_bytes());
+        metadata.push(0); // EnableTypeTree
+        metadata.extend_from_slice(&0_i32.to_le_bytes()); // type count
+        metadata.extend_from_slice(&0_i32.to_le_bytes()); // object count
+        metadata.extend_from_slice(&0_i32.to_le_bytes()); // script count
+        match external_path {
+            Some(path) => {
+                metadata.extend_from_slice(&1_i32.to_le_bytes());
+                metadata.push(0); // empty reserved string
+                metadata.extend_from_slice(&[0xAB; 16]);
+                metadata.extend_from_slice(&2_i32.to_le_bytes());
+                metadata.extend_from_slice(path.as_bytes());
+                metadata.push(0);
+            }
+            None => metadata.extend_from_slice(&0_i32.to_le_bytes()),
+        }
+        metadata.extend_from_slice(&0_i32.to_le_bytes()); // ref type count
+
+        let data_offset = 48_u64 + metadata.len() as u64;
+        let mut bytes = vec![0_u8; 48];
+        bytes[8..12].copy_from_slice(&22_u32.to_be_bytes());
+        bytes[16..24].copy_from_slice(&(metadata.len() as u64).to_be_bytes());
+        bytes[24..32].copy_from_slice(&data_offset.to_be_bytes());
+        bytes[32..40].copy_from_slice(&data_offset.to_be_bytes());
+        bytes[40] = 0;
+        bytes.extend_from_slice(&metadata);
+        bytes
+    }
+
+    #[test]
+    fn builds_unity_serialized_file_dependency_graph() {
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("reconstruction-unity-graph-{nonce}"));
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(
+            root.join("Data/main.assets"),
+            unity_serialized_fixture(Some("sharedassets0.assets")),
+        ).unwrap();
+        fs::write(
+            root.join("Data/sharedassets0.assets"),
+            unity_serialized_fixture(None),
+        ).unwrap();
+
+        let entries = vec![
+            entry("Data/main.assets", FileKind::Asset),
+            entry("Data/sharedassets0.assets", FileKind::Asset),
+        ];
+        let mut report = inventory(entries);
+        report.root = root.clone();
+        let graph = build_unity_asset_graph(&report);
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(graph.files.len(), 2);
+        assert_eq!(graph.dependencies.len(), 1);
+        assert_eq!(graph.dependencies[0].source_file, "Data/main.assets");
+        assert_eq!(
+            graph.dependencies[0].resolved_target.as_deref(),
+            Some("Data/sharedassets0.assets")
+        );
     }
 
     #[test]
