@@ -4,6 +4,7 @@
 //! object-table decoding. It validates the file envelope and metadata prefix
 //! without allocating based on untrusted counts or interpreting object payloads.
 
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -15,13 +16,14 @@ const HEADER_SIZE: u64 = 20;
 const MAX_METADATA_SIZE: u32 = 64 * 1024 * 1024;
 const MAX_TYPE_COUNT: u32 = 1_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MetadataEndianness {
     Little,
     Big,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitySerializedFileHeader {
     pub metadata_size: u32,
     pub file_size: u32,
