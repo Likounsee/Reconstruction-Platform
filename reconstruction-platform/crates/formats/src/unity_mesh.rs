@@ -708,20 +708,22 @@ mod tests {
             let mut vertex_data = Vec::new();
             for position in [[0.0_f32,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]] {
                 for component in position {
-                    vertex_data.extend_from_slice(if endianness == MetadataEndianness::Big {
-                        &component.to_be_bytes()
+                    let encoded = if endianness == MetadataEndianness::Big {
+                        component.to_be_bytes()
                     } else {
-                        &component.to_le_bytes()
-                    });
+                        component.to_le_bytes()
+                    };
+                    vertex_data.extend_from_slice(&encoded);
                 }
             }
             for uv in [[0.0_f32,0.0],[1.0,0.0],[0.0,1.0]] {
                 for component in uv {
-                    vertex_data.extend_from_slice(if endianness == MetadataEndianness::Big {
-                        &component.to_be_bytes()
+                    let encoded = if endianness == MetadataEndianness::Big {
+                        component.to_be_bytes()
                     } else {
-                        &component.to_le_bytes()
-                    });
+                        component.to_le_bytes()
+                    };
+                    vertex_data.extend_from_slice(&encoded);
                 }
             }
             let index_data = if endianness == MetadataEndianness::Big {
