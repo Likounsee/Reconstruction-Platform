@@ -256,7 +256,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectBinary { path } => {
             let inspection = inspect_binary(path)?;
             print_json(&inspection)?;
-        }\n        Command::InspectFormat { path } => {
+        }
+        Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
             print_json(&inspection)?;
         }
