@@ -13,6 +13,7 @@ use thiserror::Error;
 pub const MAX_BINARY_SIZE: u64 = 512 * 1024 * 1024;
 pub const MAX_CODE_SECTION_SIZE: usize = 128 * 1024 * 1024;
 pub const MAX_FUNCTIONS: usize = 4096;
+const MAX_FUNCTION_SYMBOLS: usize = 32_768;
 pub const MAX_FUNCTION_BYTES: usize = 1024 * 1024;
 pub const MAX_INSTRUCTIONS: usize = 1_000_000;
 
@@ -43,13 +44,23 @@ pub struct DisassembledInstruction {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CodeReference {
+    pub source_instruction: u64,
+    pub target_address: u64,
+    pub kind: String,
+    pub target_function: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DisassembledFunction {
     pub name: String,
     pub section: String,
     pub address: u64,
+    pub range_end: u64,
     pub declared_size: Option<u64>,
     pub recovered_from: String,
     pub instructions: Vec<DisassembledInstruction>,
+    pub references: Vec<CodeReference>,
     pub truncated: bool,
 }
 
@@ -71,6 +82,63 @@ struct FunctionCandidate {
     address: u64,
     declared_size: Option<u64>,
     recovered_from: String,
+}
+
+fn collect_function_symbols<'data, S, I>(
+    symbols: I,
+    output: &mut Vec<FunctionCandidate>,
+)
+where
+    S: ObjectSymbol<'data>,
+    I: Iterator<Item = S>,
+{
+    for symbol in symbols {
+        if output.len() >= MAX_FUNCTION_SYMBOLS {
+            break;
+        }
+        if symbol.kind() != SymbolKind::Text || symbol.is_undefined() {
+            continue;
+        }
+        output.push(FunctionCandidate {
+            name: symbol.name().unwrap_or("<unnamed-function>").to_owned(),
+            address: symbol.address(),
+            declared_size: (symbol.size() > 0).then_some(symbol.size()),
+            recovered_from: "symbol_table".to_owned(),
+        });
+    }
+}
+
+fn attach_references(functions: &mut [DisassembledFunction]) {
+    let ranges = functions
+        .iter()
+        .map(|function| (function.address, function.range_end, function.name.clone()))
+        .collect::<Vec<_>>();
+
+    for function in functions {
+        for instruction in &function.instructions {
+            let Some(target_address) = instruction.branch_target else {
+                continue;
+            };
+            let target_function = ranges
+                .iter()
+                .find(|(start, end, _)| target_address >= *start && target_address < *end)
+                .map(|(_, _, name)| name.clone());
+            function.references.push(CodeReference {
+                source_instruction: instruction.address,
+                target_address,
+                kind: instruction.flow.clone(),
+                target_function,
+            });
+        }
+        function.references.sort_by_key(|reference| {
+            (reference.source_instruction, reference.target_address)
+        });
+        function.references.dedup_by(|left, right| {
+            left.source_instruction == right.source_instruction
+                && left.target_address == right.target_address
+                && left.kind == right.kind
+        });
+    }
 }
 
 fn decode_x86(
@@ -207,6 +275,32 @@ pub fn disassemble_binary_bytes(
 
     let mut functions = Vec::new();
     let mut limitations = Vec::new();
+    let mut function_symbols = Vec::new();
+    collect_function_symbols(
+        file.symbols().take(MAX_FUNCTION_SYMBOLS),
+        &mut function_symbols,
+    );
+    if function_symbols.len() < MAX_FUNCTION_SYMBOLS {
+        let remaining = MAX_FUNCTION_SYMBOLS - function_symbols.len();
+        collect_function_symbols(file.dynamic_symbols().take(remaining), &mut function_symbols);
+    }
+    function_symbols.sort_by_key(|candidate| candidate.address);
+    function_symbols.dedup_by(|left, right| {
+        if left.address == right.address {
+            if left.name.len() < right.name.len() {
+                left.name = right.name.clone();
+            }
+            left.declared_size = left.declared_size.or(right.declared_size);
+            true
+        } else {
+            false
+        }
+    });
+    if function_symbols.len() == MAX_FUNCTION_SYMBOLS {
+        limitations.push(format!(
+            "function symbol input capped at {MAX_FUNCTION_SYMBOLS} entries"
+        ));
+    }
     if !oversized_code_sections.is_empty() {
         limitations.push(format!(
             "skipped code sections larger than {MAX_CODE_SECTION_SIZE} bytes: {}",
@@ -220,37 +314,11 @@ pub fn disassemble_binary_bytes(
             break;
         }
         let section_end = section_address.saturating_add(section_data.len() as u64);
-        let mut candidates = Vec::new();
-
-        for symbol in file.symbols() {
-            if symbol.kind() != SymbolKind::Text || symbol.is_undefined() {
-                continue;
-            }
-            let address = symbol.address();
-            if address < *section_address || address >= section_end {
-                continue;
-            }
-            let name = symbol.name().unwrap_or("<unnamed-function>").to_owned();
-            candidates.push(FunctionCandidate {
-                name,
-                address,
-                declared_size: (symbol.size() > 0).then_some(symbol.size()),
-                recovered_from: "symbol_table".to_owned(),
-            });
-        }
-
-        candidates.sort_by_key(|candidate| candidate.address);
-        candidates.dedup_by(|left, right| {
-            if left.address == right.address {
-                if left.name.len() < right.name.len() {
-                    left.name = right.name.clone();
-                }
-                left.declared_size = left.declared_size.or(right.declared_size);
-                true
-            } else {
-                false
-            }
-        });
+        let start_index = function_symbols
+            .partition_point(|candidate| candidate.address < *section_address);
+        let end_index = function_symbols
+            .partition_point(|candidate| candidate.address < section_end);
+        let mut candidates = function_symbols[start_index..end_index].to_vec();
 
         if entry_point >= *section_address
             && entry_point < section_end
@@ -308,9 +376,11 @@ pub fn disassemble_binary_bytes(
                 name: candidate.name.clone(),
                 section: section_name.clone(),
                 address: candidate.address,
+                range_end: end_address,
                 declared_size: candidate.declared_size,
                 recovered_from: candidate.recovered_from.clone(),
                 instructions,
+                references: Vec::new(),
                 truncated,
             });
         }
@@ -327,13 +397,14 @@ pub fn disassemble_binary_bytes(
     if functions.len() == MAX_FUNCTIONS {
         limitations.push(format!("function output capped at {MAX_FUNCTIONS} functions"));
     }
-    if !file.symbols().any(|symbol| symbol.kind() == SymbolKind::Text && !symbol.is_undefined()) {
+    if function_symbols.is_empty() {
         limitations.push("no function symbols found; only the executable entry point can be used as a fallback".to_owned());
     }
     limitations.push("symbol-derived function boundaries are best-effort; optimized, stripped, obfuscated and hand-written code may not expose complete function boundaries".to_owned());
     limitations.push("only little-endian x86 and x86-64 are decoded in this version; ARM, ARM64, MIPS and other architectures are not yet supported".to_owned());
     limitations.push("linear decoding can interpret embedded data as instructions; control-flow analysis and recursive traversal are future stages".to_owned());
 
+    attach_references(&mut functions);
     let decoded_instructions = functions.iter().map(|function| function.instructions.len()).sum();
     Ok(DisassemblyReport {
         path: display_path.into(),
