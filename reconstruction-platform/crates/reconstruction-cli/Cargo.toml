@@ -10,6 +10,7 @@ toml.workspace = true
 reconstruction-footprints = { path = "../footprints" }
 reconstruction-save-crypto = { path = "../save-crypto" }
 reconstruction-scanner = { path = "../scanner" }
+reconstruction-analysis = { path = "../analysis" }
 serde.workspace = true
 serde_json.workspace = true
 [lints]
