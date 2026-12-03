@@ -1742,7 +1742,7 @@ fn reconcile_unity_scene_transform_hierarchy(
     use std::collections::{BTreeMap, BTreeSet};
 
     let key = |file_path: &str, path_id: i64| {
-        (file_path.replace('\\\\', "/").to_ascii_lowercase(), path_id)
+        (file_path.replace('\\', "/").to_ascii_lowercase(), path_id)
     };
     let mut owners = BTreeMap::<(String, i64), usize>::new();
     for (index, object) in game_objects.iter().enumerate() {
@@ -2519,6 +2519,52 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+
+    #[test]
+    fn reconciles_prefab_transform_parent_child_links_and_detects_cycles() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0",
+                "path_id": 1,
+                "transform": {
+                    "path_id": 10,
+                    "parent": null,
+                    "children": [{"file_path":"level0","path_id":20}]
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0",
+                "path_id": 2,
+                "transform": {
+                    "path_id": 20,
+                    "parent": {"file_path":"level0","path_id":10},
+                    "children": []
+                }
+            }),
+        ];
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["reconciled"], true);
+        assert_eq!(report["parent_child_links_rebuilt"], 1);
+        assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 1);
+        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 20);
+
+        // A parent override must remove the stale edge from the old parent and
+        // rebuild the new parent's child list exactly once.
+        objects[1]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":30});
+        objects.push(serde_json::json!({
+            "file_path":"level0","path_id":3,
+            "transform":{"path_id":30,"parent":null,"children":[]}
+        }));
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 0);
+        assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
+        assert_eq!(report["warnings"].as_array().unwrap().len(), 0);
+
+        objects[0]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":30});
+        objects[2]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":10});
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert!(report["warnings"].as_array().unwrap().iter().any(|warning| warning["kind"] == "transform_parent_cycle"));
+    }
 
     #[test]
     fn merges_prefab_game_object_and_transform_overrides_into_scene_export() {
