@@ -657,6 +657,7 @@ pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset,
     if let Some(v)=&mesh.texcoord6 { add_attribute("TEXCOORD_6",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
     if let Some(v)=&mesh.texcoord7 { add_attribute("TEXCOORD_7",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
     if let Some(v)=&mesh.colors0 { add_attribute("COLOR_0",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC4",None)?; }
+    drop(add_attribute);
     if let Some(joints)=&mesh.joints0 {
         align4(&mut binary);
         let offset=binary.len();
@@ -671,9 +672,14 @@ pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset,
         attributes.insert("JOINTS_0".to_owned(),json!(accessor));
     }
     if let Some(weights)=&mesh.weights0 {
-        add_attribute("WEIGHTS_0",weights.iter().flat_map(|values|values.iter().copied()).collect(),"VEC4",None)?;
+        let values=weights.iter().flat_map(|values|values.iter().copied()).collect::<Vec<_>>();
+        let (offset,length)=append_f32(&mut binary,values.into_iter())?;
+        let view=views.len();
+        views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":length,"target":34962}));
+        let accessor=accessors.len();
+        accessors.push(json!({"bufferView":view,"byteOffset":0,"componentType":5126,"count":count,"type":"VEC4"}));
+        attributes.insert("WEIGHTS_0".to_owned(),json!(accessor));
     }
-    drop(add_attribute);
 
     let mut primitives = Vec::with_capacity(mesh.primitives.len());
     let mut total_indices = 0_u64;
