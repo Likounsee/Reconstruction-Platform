@@ -9,5 +9,8 @@ clap.workspace = true
 toml.workspace = true
 reconstruction-footprints = { path = "../footprints" }
 reconstruction-save-crypto = { path = "../save-crypto" }
+reconstruction-scanner = { path = "../scanner" }
+serde.workspace = true
+serde_json.workspace = true
 [lints]
 workspace = true
