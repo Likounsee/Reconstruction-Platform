@@ -1055,6 +1055,70 @@ mod tests {
         assert_eq!(header.nodes[0].size, 4);
     }
 
+    fn unityfs_extraction_fixture(payload: &[u8], compression_mode: u16, node_path: &str) -> Vec<u8> {
+        let compressed = match compression_mode {
+            0 => payload.to_vec(),
+            2 | 3 => lz4_flex::block::compress(payload),
+            _ => panic!("unsupported test compression mode"),
+        };
+        let mut info = Vec::new();
+        info.extend_from_slice(&[0xAA; 16]);
+        info.extend_from_slice(&1_u32.to_be_bytes());
+        info.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        info.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        info.extend_from_slice(&compression_mode.to_be_bytes());
+        info.extend_from_slice(&1_u32.to_be_bytes());
+        info.extend_from_slice(&0_u64.to_be_bytes());
+        info.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        info.extend_from_slice(&0_u32.to_be_bytes());
+        info.extend_from_slice(node_path.as_bytes());
+        info.push(0);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"UnityFS\0");
+        bytes.extend_from_slice(&6_u32.to_be_bytes());
+        bytes.extend_from_slice(b"2022.3\0");
+        bytes.extend_from_slice(b"2022.3.1f1\0");
+        bytes.extend_from_slice(&0_u64.to_be_bytes());
+        bytes.extend_from_slice(&(info.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&(info.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&0_u32.to_be_bytes());
+        let aligned_header_end = (bytes.len() + 15) & !15;
+        bytes.resize(aligned_header_end, 0);
+        bytes.extend_from_slice(&info);
+        bytes.extend_from_slice(&compressed);
+        let size = bytes.len() as u64;
+        let size_offset = 8 + 4 + 7 + 11;
+        bytes[size_offset..size_offset + 8].copy_from_slice(&size.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn extracts_raw_and_lz4_unityfs_nodes() {
+        for mode in [0_u16, 2, 3] {
+            let bundle = temp_file("unityfs-extract", &unityfs_extraction_fixture(b"DATA", mode, "assets/data.bin"));
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let output = std::env::temp_dir().join(format!("reconstruction-unityfs-output-{mode}-{nonce}"));
+            let report = extract_unityfs(&bundle, &output, &ExtractionOptions::default()).unwrap();
+            assert_eq!(report.files_extracted, 1);
+            assert_eq!(report.bytes_extracted, 4);
+            assert_eq!(fs::read(output.join("assets/data.bin")).unwrap(), b"DATA");
+            assert!(!output.join(".reconstruction-blocks").exists());
+            fs::remove_dir_all(output).unwrap();
+            fs::remove_file(bundle).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_unityfs_path_traversal_before_creating_output() {
+        let bundle = temp_file("unityfs-traversal", &unityfs_extraction_fixture(b"DATA", 0, "../outside.bin"));
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output = std::env::temp_dir().join(format!("reconstruction-unityfs-rejected-{nonce}"));
+        assert!(extract_unityfs(&bundle, &output, &ExtractionOptions::default()).is_err());
+        assert!(!output.exists());
+        fs::remove_file(bundle).unwrap();
+    }
+
     #[test]
     fn rejects_unityfs_block_table_outside_file() {
         let bytes = unityfs_fixture(6, 0, 0);
