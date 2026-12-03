@@ -1517,7 +1517,7 @@ fn build_unity_prefab_instance_export(
             let component = components.iter().find(|value| {
                 value.path_id == mapping.instance_object.path_id
                     && value.file_path.replace('\\', "/").eq_ignore_ascii_case(
-                        &mapping.instance_object.file_path.replace('\\', "/')
+                        &mapping.instance_object.file_path.replace('\\', "/")
                     )
             });
             serde_json::json!({
