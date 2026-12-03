@@ -1733,6 +1733,119 @@ fn apply_unity_transform_override(
     true
 }
 
+/// Reconcile the exported Transform graph after Prefab overrides. A child's
+/// parent pointer is authoritative; child arrays are rebuilt for transforms
+/// represented in this scene while references to external files are preserved.
+fn reconcile_unity_scene_transform_hierarchy(
+    game_objects: &mut [serde_json::Value],
+) -> serde_json::Value {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let key = |file_path: &str, path_id: i64| {
+        (file_path.replace('\\\\', "/").to_ascii_lowercase(), path_id)
+    };
+    let mut owners = BTreeMap::<(String, i64), usize>::new();
+    for (index, object) in game_objects.iter().enumerate() {
+        if let (Some(file), Some(path_id)) = (
+            object["file_path"].as_str(), object["transform"]["path_id"].as_i64()
+        ) {
+            owners.insert(key(file, path_id), index);
+        }
+    }
+
+    // Remove stale in-scene child edges. External references are retained.
+    for object in game_objects.iter_mut() {
+        if let Some(children) = object["transform"]["children"].as_array_mut() {
+            children.retain(|child| {
+                let (Some(file), Some(path_id)) = (
+                    child["file_path"].as_str(), child["path_id"].as_i64()
+                ) else { return true };
+                !owners.contains_key(&key(file, path_id))
+            });
+        }
+    }
+
+    let mut parent_edges = BTreeMap::<(String, i64), (String, i64)>::new();
+    let mut warnings = Vec::new();
+    let mut links = Vec::new();
+    for child in game_objects.iter() {
+        let (Some(child_file), Some(child_id), Some(parent_file), Some(parent_id)) = (
+            child["file_path"].as_str(),
+            child["transform"]["path_id"].as_i64(),
+            child["transform"]["parent"]["file_path"].as_str(),
+            child["transform"]["parent"]["path_id"].as_i64(),
+        ) else { continue };
+        let child_key = key(child_file, child_id);
+        let parent_key = key(parent_file, parent_id);
+        if child_key == parent_key {
+            warnings.push(serde_json::json!({
+                "kind": "self_parent",
+                "transform": {"file_path": child_file, "path_id": child_id}
+            }));
+            continue;
+        }
+        if owners.contains_key(&parent_key) {
+            parent_edges.insert(child_key.clone(), parent_key.clone());
+            links.push((child_key, parent_key));
+        }
+    }
+
+    for (child_key, parent_key) in &links {
+        let Some(&parent_index) = owners.get(parent_key) else { continue };
+        let Some(child_index) = owners.get(child_key) else { continue };
+        let child_file = game_objects[child_index]["file_path"].as_str().unwrap_or("").to_owned();
+        let child_id = game_objects[child_index]["transform"]["path_id"].as_i64().unwrap_or_default();
+        let children = game_objects[parent_index]["transform"]["children"]
+            .as_array_mut();
+        if let Some(children) = children {
+            if !children.iter().any(|entry| {
+                entry["path_id"].as_i64() == Some(child_id)
+                    && entry["file_path"].as_str().is_some_and(|file| {
+                        key(file, child_id).0 == key(&child_file, child_id).0
+                    })
+            }) {
+                children.push(serde_json::json!({"file_path": child_file, "path_id": child_id}));
+            }
+        } else {
+            warnings.push(serde_json::json!({
+                "kind": "missing_children_array",
+                "parent_transform": {"file_path": game_objects[parent_index]["file_path"], "path_id": game_objects[parent_index]["transform"]["path_id"]}
+            }));
+        }
+    }
+
+    // Detect cycles in the reconciled parent graph without recursion.
+    let mut globally_seen = BTreeSet::new();
+    for start in parent_edges.keys() {
+        if globally_seen.contains(start) { continue; }
+        let mut path = Vec::new();
+        let mut local = BTreeMap::<(String, i64), usize>::new();
+        let mut cursor = start.clone();
+        loop {
+            if let Some(&cycle_start) = local.get(&cursor) {
+                let cycle = path[cycle_start..].iter().map(|(file, id)| {
+                    serde_json::json!({"file_path": file, "path_id": id})
+                }).collect::<Vec<_>>();
+                warnings.push(serde_json::json!({"kind": "transform_parent_cycle", "transforms": cycle}));
+                break;
+            }
+            if globally_seen.contains(&cursor) { break; }
+            local.insert(cursor.clone(), path.len());
+            path.push(cursor.clone());
+            let Some(parent) = parent_edges.get(&cursor) else { break };
+            cursor = parent.clone();
+        }
+        globally_seen.extend(path);
+    }
+
+    serde_json::json!({
+        "reconciled": true,
+        "scene_transform_count": owners.len(),
+        "parent_child_links_rebuilt": links.len(),
+        "warnings": warnings
+    })
+}
+
 fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
     let mut scene_files = BTreeSet::new();
@@ -2057,6 +2170,8 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }
         }
 
+        let transform_hierarchy = reconcile_unity_scene_transform_hierarchy(&mut game_objects);
+
         // Rebuild resource links from the final component copies, after Prefab overrides.
         for game_object in &mut game_objects {
             let components = game_object["components"].as_array().cloned().unwrap_or_default();
@@ -2129,6 +2244,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "merged_added_game_objects": prefabs.iter().map(|prefab| prefab["instance_snapshot"]["added_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count())).sum::<usize>(),
                 "added_root_game_objects": added_root_game_objects,
                 "unresolved_added_parent_links": unresolved_added_parent_links,
+                "transform_hierarchy": transform_hierarchy,
                 "dangling_removed_hierarchy_edges_pruned": true,
                 "fully_materialized": false,
                 "remaining_work": ["nested Prefabs and variants", "complete Unity runtime component semantics"]
