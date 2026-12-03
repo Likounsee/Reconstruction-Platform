@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_installation, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{extract_godot_pck, inspect_container, ExtractionOptions};
+use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, ExtractionOptions, FormatInspection};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, path::PathBuf, process::ExitCode};
 
@@ -88,7 +88,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_json(&inspection)?;
         }
         Command::ExtractFormat { path, output } => {
-            let report = extract_godot_pck(path, output, &ExtractionOptions::default())?;
+            let inspection = inspect_container(&path)?;
+            let report = match inspection {
+                FormatInspection::GodotPck(_) => extract_godot_pck(path, output, &ExtractionOptions::default())?,
+                FormatInspection::UnityFs(_) => extract_unityfs(path, output, &ExtractionOptions::default())?,
+            };
             print_json(&report)?;
         }
         Command::Discover => {

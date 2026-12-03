@@ -728,6 +728,205 @@ pub fn extract_godot_pck(
 }
 
 
+
+fn safe_unityfs_relative_path(raw: &str) -> Result<PathBuf, FormatError> {
+    if raw.is_empty() || raw.starts_with('/') || raw.starts_with('\\')
+        || raw.contains('\\') || raw.contains(':') || raw.contains('\0') {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("unsafe extraction path {raw:?}") });
+    }
+    let mut output = PathBuf::new();
+    for component in raw.split('/') {
+        if component.is_empty() || component == "." || component == ".."
+            || component.ends_with('.') || component.ends_with(' ') {
+            return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("unsafe extraction path {raw:?}") });
+        }
+        let stem = component.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9") {
+            return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("Windows-reserved extraction path {raw:?}") });
+        }
+        output.push(component);
+    }
+    if output.components().next().is_some_and(|component| component.as_os_str() == ".reconstruction-blocks") {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "node path collides with internal staging directory".into() });
+    }
+    Ok(output)
+}
+
+/// Extracts UnityFS nodes from raw and LZ4/LZ4HC blocks into a new staging directory.
+/// LZMA, LZHAM, encrypted bundles and unknown block compression modes are rejected.
+pub fn extract_unityfs(
+    bundle_path: impl AsRef<Path>,
+    output_directory: impl AsRef<Path>,
+    options: &ExtractionOptions,
+) -> Result<ExtractionReport, FormatError> {
+    use std::{collections::HashSet, fs::{self, OpenOptions}, io::Write};
+
+    const MAX_BLOCK_BYTES: u64 = 256 * 1024 * 1024;
+    let bundle_path = bundle_path.as_ref();
+    let output_directory = output_directory.as_ref();
+    let inspection = inspect_container(bundle_path)?;
+    let FormatInspection::UnityFs(header) = inspection else { return Err(FormatError::UnknownFormat) };
+    if !header.metadata_decoded {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "block metadata is unavailable or protected".into() });
+    }
+    if header.flags & 0x200 != 0 || header.flags & 0x400 != 0 || header.flags & 0x1000 != 0 {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "padding/encryption-related flags prevent safe extraction".into() });
+    }
+    if header.nodes.len() > options.max_files {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "node count exceeds extraction limit".into() });
+    }
+
+    let mut planned_nodes = Vec::with_capacity(header.nodes.len());
+    let mut seen = HashSet::with_capacity(header.nodes.len());
+    let mut total_node_bytes = 0_u64;
+    for node in &header.nodes {
+        let relative = safe_unityfs_relative_path(&node.path)?;
+        let key = relative.to_string_lossy().to_lowercase();
+        if !seen.insert(key) {
+            return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("duplicate or case-colliding node path {:?}", node.path) });
+        }
+        if node.size > options.max_file_bytes {
+            return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("node {:?} exceeds the per-file extraction limit", node.path) });
+        }
+        total_node_bytes = total_node_bytes.checked_add(node.size).ok_or_else(|| FormatError::InvalidHeader {
+            format: "UnityFS", reason: "total node size overflow".into(),
+        })?;
+        if total_node_bytes > options.max_total_bytes {
+            return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "total extracted size exceeds configured limit".into() });
+        }
+        planned_nodes.push((relative, node.offset, node.size, node.path.clone()));
+    }
+
+    let mut block_uncompressed_starts = Vec::with_capacity(header.blocks.len());
+    let mut total_uncompressed = 0_u64;
+    let mut total_compressed = 0_u64;
+    for block in &header.blocks {
+        if u64::from(block.uncompressed_size) > MAX_BLOCK_BYTES || u64::from(block.compressed_size) > MAX_BLOCK_BYTES {
+            return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "block exceeds the 256 MiB per-block safety limit".into() });
+        }
+        let mode = block.flags & 0x3f;
+        if !matches!(mode, 0 | 2 | 3) {
+            let name = match mode { 1 => "LZMA", 4 => "LZHAM", _ => "unknown" };
+            return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("{name} block compression is not supported by this extractor") });
+        }
+        if mode == 0 && block.compressed_size != block.uncompressed_size {
+            return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "raw block has inconsistent compressed and uncompressed sizes".into() });
+        }
+        block_uncompressed_starts.push(total_uncompressed);
+        total_uncompressed = total_uncompressed.checked_add(u64::from(block.uncompressed_size)).ok_or_else(|| FormatError::InvalidHeader {
+            format: "UnityFS", reason: "total uncompressed block size overflow".into(),
+        })?;
+        total_compressed = total_compressed.checked_add(u64::from(block.compressed_size)).ok_or_else(|| FormatError::InvalidHeader {
+            format: "UnityFS", reason: "total compressed block size overflow".into(),
+        })?;
+    }
+    if total_uncompressed > options.max_total_bytes {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "uncompressed bundle exceeds configured extraction limit".into() });
+    }
+    if planned_nodes.iter().any(|(_, offset, size, _)| offset.checked_add(*size).is_none_or(|end| end > total_uncompressed)) {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "node range exceeds uncompressed block data".into() });
+    }
+
+    let data_start = if header.block_info_at_end {
+        header.aligned_header_end
+    } else {
+        header.block_info_offset.checked_add(u64::from(header.compressed_blocks_info_size)).ok_or_else(|| FormatError::InvalidHeader {
+            format: "UnityFS", reason: "data start offset overflow".into(),
+        })?
+    };
+    let data_end = data_start.checked_add(total_compressed).ok_or_else(|| FormatError::InvalidHeader {
+        format: "UnityFS", reason: "compressed data range overflow".into(),
+    })?;
+    let data_limit = if header.block_info_at_end { header.block_info_offset } else { header.actual_size };
+    if data_end > data_limit {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "compressed block data overlaps metadata or exceeds bundle bounds".into() });
+    }
+
+    fs::create_dir(output_directory).map_err(|error| io_error(output_directory, error))?;
+    let result = (|| {
+        let block_directory = output_directory.join(".reconstruction-blocks");
+        fs::create_dir(&block_directory).map_err(|error| io_error(&block_directory, error))?;
+        let mut source = File::open(bundle_path).map_err(|error| io_error(bundle_path, error))?;
+        let mut compressed_offset = data_start;
+        for (index, block) in header.blocks.iter().enumerate() {
+            let compressed_len = block.compressed_size as usize;
+            let uncompressed_len = block.uncompressed_size as usize;
+            let mut compressed = vec![0_u8; compressed_len];
+            source.seek(SeekFrom::Start(compressed_offset)).map_err(|error| io_error(bundle_path, error))?;
+            source.read_exact(&mut compressed).map_err(|error| io_error(bundle_path, error))?;
+            let mode = block.flags & 0x3f;
+            let decoded = if mode == 0 {
+                compressed
+            } else {
+                let mut output = vec![0_u8; uncompressed_len];
+                let written = lz4_flex::block::decompress_into(&compressed, &mut output)
+                    .map_err(|error| FormatError::InvalidHeader { format: "UnityFS", reason: format!("invalid LZ4 block {index}: {error}") })?;
+                if written != output.len() {
+                    return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("LZ4 block {index} output size mismatch") });
+                }
+                output
+            };
+            if decoded.len() != uncompressed_len {
+                return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("block {index} decoded to an unexpected size") });
+            }
+            let block_path = block_directory.join(format!("{index:08}.bin"));
+            let mut block_file = OpenOptions::new().write(true).create_new(true).open(&block_path)
+                .map_err(|error| io_error(&block_path, error))?;
+            block_file.write_all(&decoded).map_err(|error| io_error(&block_path, error))?;
+            compressed_offset = compressed_offset.checked_add(u64::from(block.compressed_size)).ok_or_else(|| FormatError::InvalidHeader {
+                format: "UnityFS", reason: "compressed block cursor overflow".into(),
+            })?;
+        }
+
+        let mut bytes_extracted = 0_u64;
+        for (relative, node_offset, node_size, original_path) in &planned_nodes {
+            let destination = output_directory.join(relative);
+            let parent = destination.parent().ok_or_else(|| FormatError::InvalidHeader { format: "UnityFS", reason: "invalid output parent".into() })?;
+            fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+            let mut output = OpenOptions::new().write(true).create_new(true).open(&destination)
+                .map_err(|error| io_error(&destination, error))?;
+            let node_end = node_offset.checked_add(*node_size).ok_or_else(|| FormatError::InvalidHeader {
+                format: "UnityFS", reason: "node range overflow".into(),
+            })?;
+            let mut cursor = *node_offset;
+            for (index, block) in header.blocks.iter().enumerate() {
+                let block_start = block_uncompressed_starts[index];
+                let block_end = block_start + u64::from(block.uncompressed_size);
+                let copy_start = cursor.max(block_start);
+                let copy_end = node_end.min(block_end);
+                if copy_start >= copy_end { continue; }
+                let block_path = block_directory.join(format!("{index:08}.bin"));
+                let mut block_file = File::open(&block_path).map_err(|error| io_error(&block_path, error))?;
+                block_file.seek(SeekFrom::Start(copy_start - block_start)).map_err(|error| io_error(&block_path, error))?;
+                let mut remaining = copy_end - copy_start;
+                let mut buffer = [0_u8; 64 * 1024];
+                while remaining > 0 {
+                    let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+                    block_file.read_exact(&mut buffer[..wanted]).map_err(|error| io_error(&block_path, error))?;
+                    output.write_all(&buffer[..wanted]).map_err(|error| io_error(&destination, error))?;
+                    remaining -= wanted as u64;
+                }
+                cursor = copy_end;
+                if cursor == node_end { break; }
+            }
+            if cursor != node_end {
+                return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("could not reconstruct complete node {original_path:?}") });
+            }
+            output.flush().map_err(|error| io_error(&destination, error))?;
+            bytes_extracted = bytes_extracted.checked_add(*node_size).ok_or_else(|| FormatError::InvalidHeader {
+                format: "UnityFS", reason: "extracted byte count overflow".into(),
+            })?;
+        }
+        fs::remove_dir_all(&block_directory).map_err(|error| io_error(&block_directory, error))?;
+        Ok(ExtractionReport { files_extracted: planned_nodes.len(), bytes_extracted, output_directory: output_directory.to_path_buf() })
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_dir_all(output_directory);
+    }
+    result
+}
+
 /// Inspect only validated container metadata. No file contents are extracted.
 pub fn inspect_container(path: impl AsRef<Path>) -> Result<FormatInspection, FormatError> {
     let path = path.as_ref();
