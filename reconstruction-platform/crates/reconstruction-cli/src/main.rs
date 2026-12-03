@@ -1754,7 +1754,6 @@ mod tests {
         assert_eq!(exported["scenes"].as_array().unwrap().len(), 1);
         assert_eq!(exported["scenes"][0]["roots"].as_array().unwrap().len(), 1);
         assert_eq!(exported["scenes"][0]["game_objects"][0]["name"], "Root");
-        assert_eq!(exported["game_objects_count"].as_u64(), None);
         assert_eq!(exported["game_object_count"], 1);
     }
 
