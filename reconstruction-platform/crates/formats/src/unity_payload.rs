@@ -1,0 +1,491 @@
+//! Bounded semantic inspection of Unity object payloads using their TypeTrees.
+//!
+//! This module extracts object-to-object PPtr edges without instantiating Unity
+//! classes, executing scripts, or attempting to resolve encrypted content.
+
+use crate::{
+    read_unity_serialized_objects, MetadataEndianness, UnitySerializedFileError,
+    UnitySerializedType, UnityTypeTreeNode,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+use thiserror::Error;
+
+const MAX_OBJECT_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STRING_OR_BLOB_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ARRAY_ELEMENTS: usize = 1_000_000;
+const MAX_TREE_DEPTH: usize = 256;
+const MAX_REFERENCES_PER_OBJECT: usize = 1_000_000;
+const ALIGN_BYTES: i32 = 0x4000;
+const ANY_CHILD_USES_ALIGN_BYTES: i32 = 0x8000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityObjectReference {
+    /// External file index (0 = this SerializedFile, positive = 1-based external reference).
+    pub file_id: i32,
+    /// Local object identifier in the selected SerializedFile.
+    pub path_id: i64,
+    /// TypeTree property path, including array indices where applicable.
+    pub property_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityObjectReferenceScan {
+    pub source_path_id: i64,
+    pub references: Vec<UnityObjectReference>,
+    /// A per-object warning does not invalidate references found in other objects.
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityReferenceScan {
+    pub unity_version: String,
+    pub objects: Vec<UnityObjectReferenceScan>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum UnityPayloadError {
+    #[error(transparent)]
+    SerializedFile(#[from] UnitySerializedFileError),
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+struct PayloadReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+    endianness: MetadataEndianness,
+}
+
+impl<'a> PayloadReader<'a> {
+    fn new(bytes: &'a [u8], endianness: MetadataEndianness) -> Self {
+        Self { bytes, position: 0, endianness }
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let end = self.position.checked_add(length)
+            .ok_or_else(|| "payload cursor overflow".to_string())?;
+        let value = self.bytes.get(self.position..end)
+            .ok_or_else(|| "TypeTree read exceeds the object's payload".to_string())?;
+        self.position = end;
+        Ok(value)
+    }
+
+    fn skip(&mut self, length: usize) -> Result<(), String> {
+        self.take(length).map(|_| ())
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().expect("fixed four-byte slice");
+        Ok(match self.endianness {
+            MetadataEndianness::Little => i32::from_le_bytes(bytes),
+            MetadataEndianness::Big => i32::from_be_bytes(bytes),
+        })
+    }
+
+    fn read_i64(&mut self) -> Result<i64, String> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().expect("fixed eight-byte slice");
+        Ok(match self.endianness {
+            MetadataEndianness::Little => i64::from_le_bytes(bytes),
+            MetadataEndianness::Big => i64::from_be_bytes(bytes),
+        })
+    }
+
+    fn align_to_4(&mut self) -> Result<(), String> {
+        let padding = (4 - (self.position & 3)) & 3;
+        self.skip(padding)
+    }
+}
+
+fn subtree_end(nodes: &[UnityTypeTreeNode], index: usize) -> usize {
+    let level = nodes[index].level;
+    let mut end = index + 1;
+    while end < nodes.len() && nodes[end].level > level {
+        end += 1;
+    }
+    end
+}
+
+fn direct_children(nodes: &[UnityTypeTreeNode], index: usize) -> Vec<usize> {
+    let child_level = nodes[index].level.saturating_add(1);
+    let mut children = Vec::new();
+    let mut cursor = index + 1;
+    let end = subtree_end(nodes, index);
+    while cursor < end {
+        if nodes[cursor].level == child_level {
+            children.push(cursor);
+            cursor = subtree_end(nodes, cursor);
+        } else {
+            cursor += 1;
+        }
+    }
+    children
+}
+
+fn append_path(parent: &str, field: Option<&str>) -> String {
+    match (parent.is_empty(), field.filter(|value| !value.is_empty())) {
+        (true, Some(field)) => field.to_owned(),
+        (false, Some(field)) => format!("{parent}.{field}"),
+        (_, None) => parent.to_owned(),
+    }
+}
+
+fn primitive_size(type_name: &str) -> Option<usize> {
+    match type_name {
+        "bool" | "char" | "SInt8" | "UInt8" => Some(1),
+        "short" | "SInt16" | "UInt16" => Some(2),
+        "int" | "SInt32" | "UInt32" | "unsigned int" | "float" => Some(4),
+        "long long" | "SInt64" | "UInt64" | "unsigned long long" | "double" | "FileSize" => Some(8),
+        "Hash128" => Some(16),
+        _ => None,
+    }
+}
+
+fn apply_node_alignment(node: &UnityTypeTreeNode, reader: &mut PayloadReader<'_>) -> Result<(), String> {
+    if node.meta_flags & (ALIGN_BYTES | ANY_CHILD_USES_ALIGN_BYTES) != 0 {
+        reader.align_to_4()?;
+    }
+    Ok(())
+}
+
+fn parse_node(
+    nodes: &[UnityTypeTreeNode],
+    index: usize,
+    reader: &mut PayloadReader<'_>,
+    references: &mut Vec<UnityObjectReference>,
+    parent_path: &str,
+    depth: usize,
+) -> Result<usize, String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err("TypeTree nesting exceeds the 256-level safety limit".into());
+    }
+    let node = nodes.get(index).ok_or_else(|| "TypeTree node index is invalid".to_string())?;
+    let end = subtree_end(nodes, index);
+    let children = direct_children(nodes, index);
+    let type_name = node.type_name.as_deref().unwrap_or("");
+    let path = append_path(parent_path, node.field_name.as_deref());
+
+    if type_name.starts_with("PPtr<") {
+        if children.len() < 2
+            || nodes[children[0]].field_name.as_deref() != Some("m_FileID")
+            || nodes[children[1]].field_name.as_deref() != Some("m_PathID")
+        {
+            return Err(format!("{} has an unsupported PPtr TypeTree layout", if path.is_empty() { type_name } else { &path }));
+        }
+        let file_id = reader.read_i32()?;
+        let path_id = reader.read_i64()?;
+        if path_id != 0 {
+            if references.len() >= MAX_REFERENCES_PER_OBJECT {
+                return Err("object reference count exceeds the safety limit".into());
+            }
+            references.push(UnityObjectReference {
+                file_id,
+                path_id,
+                property_path: path,
+            });
+        }
+        apply_node_alignment(node, reader)?;
+        return Ok(end);
+    }
+
+    if type_name == "Array" {
+        if children.len() < 2 || nodes[children[0]].field_name.as_deref() != Some("size") {
+            return Err("Array TypeTree node does not contain size and data children".into());
+        }
+        let count = reader.read_i32()?;
+        if count < 0 || count as usize > MAX_ARRAY_ELEMENTS {
+            return Err(format!("array length {count} is outside the supported range"));
+        }
+        let data_index = children[1];
+        for element in 0..count as usize {
+            let element_path = if path.is_empty() {
+                format!("[{element}]")
+            } else {
+                format!("{path}[{element}]")
+            };
+            parse_node(nodes, data_index, reader, references, &element_path, depth + 1)?;
+        }
+        apply_node_alignment(node, reader)?;
+        return Ok(end);
+    }
+
+    if type_name == "string" || type_name == "TypelessData" {
+        let length = reader.read_i32()?;
+        if length < 0 || length as usize > MAX_STRING_OR_BLOB_BYTES {
+            return Err(format!("{type_name} length {length} is outside the supported range"));
+        }
+        reader.skip(length as usize)?;
+        apply_node_alignment(node, reader)?;
+        return Ok(end);
+    }
+
+    if let Some(size) = primitive_size(type_name) {
+        reader.skip(size)?;
+        apply_node_alignment(node, reader)?;
+        return Ok(end);
+    }
+
+    if !children.is_empty() {
+        for child in children {
+            parse_node(nodes, child, reader, references, &path, depth + 1)?;
+        }
+        apply_node_alignment(node, reader)?;
+        return Ok(end);
+    }
+
+    if node.byte_size >= 0 {
+        reader.skip(node.byte_size as usize)?;
+        apply_node_alignment(node, reader)?;
+        return Ok(end);
+    }
+
+    Err(format!(
+        "cannot safely decode leaf TypeTree node type '{}' at '{}'",
+        type_name,
+        if path.is_empty() { "<root>" } else { &path }
+    ))
+}
+
+fn decode_object_references(
+    payload: &[u8],
+    serialized_type: &UnitySerializedType,
+    endianness: MetadataEndianness,
+) -> Result<Vec<UnityObjectReference>, String> {
+    if payload.len() > MAX_OBJECT_PAYLOAD_BYTES {
+        return Err("object payload exceeds the 256 MiB decoding limit".into());
+    }
+    if serialized_type.type_tree_nodes.is_empty() {
+        return Err("object has no inline TypeTree; semantic reference decoding is unavailable".into());
+    }
+    let mut reader = PayloadReader::new(payload, endianness);
+    let mut references = Vec::new();
+    parse_node(
+        &serialized_type.type_tree_nodes,
+        0,
+        &mut reader,
+        &mut references,
+        "",
+        0,
+    )?;
+    if reader.position > payload.len() {
+        return Err("TypeTree parser advanced beyond the object payload".into());
+    }
+    Ok(references)
+}
+
+/// Extracts PPtr references from each object using its inline TypeTree.
+/// Unsupported or stripped object types are reported per object and do not
+/// prevent other objects in the same file from being scanned.
+pub fn scan_unity_object_references(
+    path: impl AsRef<Path>,
+) -> Result<UnityReferenceScan, UnityPayloadError> {
+    let path = path.as_ref();
+    let metadata = read_unity_serialized_objects(path)?;
+    let mut file = File::open(path).map_err(|source| UnityPayloadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut objects = Vec::with_capacity(metadata.objects.len());
+    let mut warnings = Vec::new();
+
+    for object in &metadata.objects {
+        let Some(serialized_type) = usize::try_from(object.type_index)
+            .ok()
+            .and_then(|index| metadata.types.get(index))
+        else {
+            let warning = format!("PathID {} has an invalid TypeTree index", object.path_id);
+            warnings.push(warning.clone());
+            objects.push(UnityObjectReferenceScan {
+                source_path_id: object.path_id,
+                references: Vec::new(),
+                warning: Some(warning),
+            });
+            continue;
+        };
+
+        let payload_size = object.size as usize;
+        if payload_size > MAX_OBJECT_PAYLOAD_BYTES {
+            let warning = format!("PathID {} exceeds the 256 MiB payload decoding limit", object.path_id);
+            warnings.push(warning.clone());
+            objects.push(UnityObjectReferenceScan {
+                source_path_id: object.path_id,
+                references: Vec::new(),
+                warning: Some(warning),
+            });
+            continue;
+        }
+
+        let mut payload = vec![0_u8; payload_size];
+        file.seek(SeekFrom::Start(object.data_offset)).map_err(|source| {
+            UnityPayloadError::Io { path: path.to_path_buf(), source }
+        })?;
+        file.read_exact(&mut payload).map_err(|source| UnityPayloadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+        match decode_object_references(&payload, serialized_type, metadata_endianness(path)?) {
+            Ok(references) => objects.push(UnityObjectReferenceScan {
+                source_path_id: object.path_id,
+                references,
+                warning: None,
+            }),
+            Err(error) => {
+                let warning = format!("PathID {}: {error}", object.path_id);
+                warnings.push(warning.clone());
+                objects.push(UnityObjectReferenceScan {
+                    source_path_id: object.path_id,
+                    references: Vec::new(),
+                    warning: Some(warning),
+                });
+            }
+        }
+    }
+
+    Ok(UnityReferenceScan {
+        unity_version: metadata.unity_version,
+        objects,
+        warnings,
+    })
+}
+
+fn metadata_endianness(path: &Path) -> Result<MetadataEndianness, UnityPayloadError> {
+    Ok(crate::inspect_unity_serialized_file(path)?.endianness)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(level: u8, type_name: &str, field_name: &str, byte_size: i32, meta_flags: i32) -> UnityTypeTreeNode {
+        UnityTypeTreeNode {
+            version: 1,
+            level,
+            type_flags: 0,
+            type_name_offset: 0,
+            field_name_offset: 0,
+            byte_size,
+            index: -1,
+            meta_flags,
+            ref_type_hash: 0,
+            type_name: Some(type_name.into()),
+            field_name: Some(field_name.into()),
+        }
+    }
+
+    #[test]
+    fn extracts_nested_array_pptr_references_and_property_paths() {
+        let nodes = vec![
+            node(0, "GameObject", "Base", -1, 0),
+            node(1, "vector", "m_Components", -1, 0),
+            node(2, "Array", "Array", -1, 0),
+            node(3, "int", "size", 4, 0),
+            node(3, "PPtr<Component>", "data", -1, 0),
+            node(4, "int", "m_FileID", 4, 0),
+            node(4, "SInt64", "m_PathID", 8, 0),
+            node(1, "int", "m_Layer", 4, 0),
+        ];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&2_i32.to_le_bytes());
+        payload.extend_from_slice(&0_i32.to_le_bytes());
+        payload.extend_from_slice(&123_i64.to_le_bytes());
+        payload.extend_from_slice(&1_i32.to_le_bytes());
+        payload.extend_from_slice(&456_i64.to_le_bytes());
+        payload.extend_from_slice(&7_i32.to_le_bytes());
+        let serialized_type = UnitySerializedType {
+            class_id: 1,
+            is_stripped: false,
+            script_type_index: -1,
+            script_id: None,
+            old_type_hash: String::new(),
+            type_tree_content_hash: None,
+            type_tree_format_version: None,
+            inline_type_tree: true,
+            type_tree_nodes: nodes,
+            type_tree_strings: Vec::new(),
+            type_dependencies: Vec::new(),
+            class_name: None,
+            namespace: None,
+            assembly_name: None,
+        };
+
+        let refs = decode_object_references(&payload, &serialized_type, MetadataEndianness::Little).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].file_id, 0);
+        assert_eq!(refs[0].path_id, 123);
+        assert_eq!(refs[0].property_path, "m_Components[0]");
+        assert_eq!(refs[1].file_id, 1);
+        assert_eq!(refs[1].path_id, 456);
+        assert_eq!(refs[1].property_path, "m_Components[1]");
+    }
+
+    #[test]
+    fn respects_big_endian_pptr_fields() {
+        let nodes = vec![
+            node(0, "Component", "Base", -1, 0),
+            node(1, "PPtr<GameObject>", "m_GameObject", -1, 0),
+            node(2, "int", "m_FileID", 4, 0),
+            node(2, "SInt64", "m_PathID", 8, 0),
+        ];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1_i32.to_be_bytes());
+        payload.extend_from_slice(&99_i64.to_be_bytes());
+        let serialized_type = UnitySerializedType {
+            class_id: 2,
+            is_stripped: false,
+            script_type_index: -1,
+            script_id: None,
+            old_type_hash: String::new(),
+            type_tree_content_hash: None,
+            type_tree_format_version: None,
+            inline_type_tree: true,
+            type_tree_nodes: nodes,
+            type_tree_strings: Vec::new(),
+            type_dependencies: Vec::new(),
+            class_name: None,
+            namespace: None,
+            assembly_name: None,
+        };
+
+        let refs = decode_object_references(&payload, &serialized_type, MetadataEndianness::Big).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].path_id, 99);
+    }
+
+    #[test]
+    fn ignores_null_pptr_references() {
+        let nodes = vec![
+            node(0, "Component", "Base", -1, 0),
+            node(1, "PPtr<GameObject>", "m_GameObject", -1, 0),
+            node(2, "int", "m_FileID", 4, 0),
+            node(2, "SInt64", "m_PathID", 8, 0),
+        ];
+        let payload = [0_u8; 12];
+        let serialized_type = UnitySerializedType {
+            class_id: 2,
+            is_stripped: false,
+            script_type_index: -1,
+            script_id: None,
+            old_type_hash: String::new(),
+            type_tree_content_hash: None,
+            type_tree_format_version: None,
+            inline_type_tree: true,
+            type_tree_nodes: nodes,
+            type_tree_strings: Vec::new(),
+            type_dependencies: Vec::new(),
+            class_name: None,
+            namespace: None,
+            assembly_name: None,
+        };
+        assert!(decode_object_references(&payload, &serialized_type, MetadataEndianness::Little).unwrap().is_empty());
+    }
+}
