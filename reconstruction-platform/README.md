@@ -17,4 +17,13 @@ Modèles Source/Target Footprint versionnés ; Playbooks Bincode 2 + Zstandard e
 
 Les extracteurs, pipeline d'assets, déduction comportementale, IA locale, runtimes et intégrations moteur restent à développer. Voir docs/ROADMAP.md.
 
-Depuis ce dossier : cargo test --workspace.
+## CLI
+
+Depuis ce dossier :
+
+- `cargo run -p reconstruction-cli -- discover` : découverte locale best-effort des installations Steam, Epic et de certains emplacements GOG.
+- `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu"` : inventaire JSON avec empreinte SHA-256 de chaque fichier.
+- `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu" --max-files 500000 --max-depth 48` : limites de parcours personnalisées.
+- `cargo test --workspace` : tests du workspace.
+
+La découverte automatique n'est pas exhaustive. Les installations autonomes et les emplacements personnalisés peuvent être ajoutés en sélectionnant leur dossier. Le scanner ne suit pas les liens symboliques, lit les fichiers par blocs et signale les entrées illisibles.
