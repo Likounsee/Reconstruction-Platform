@@ -2427,7 +2427,8 @@ mod tests {
         let transform_ref = Ref { file_path: file.clone(), path_id: 21 };
         let game_object = GameObject {
             file_path: file.clone(), path_id: 20,
-            transform: Some(transform_ref.clone()), components: Vec::new(),
+            transform: Some(transform_ref.clone()),
+            components: vec![Ref { file_path: file.clone(), path_id: 22 }],
             parent: None, children: Vec::new(), name: Some("Original".into()),
             layer: Some(0), tag: Some("Untagged".into()), active: Some(true),
             scene_file: None, local_position: Some([0.0, 1.0, 2.0]),
@@ -2437,6 +2438,7 @@ mod tests {
         instance_game_object.file_path = "level0".into();
         instance_game_object.path_id = 30;
         instance_game_object.transform = Some(Ref { file_path: "level0".into(), path_id: 31 });
+        instance_game_object.components = vec![Ref { file_path: "level0".into(), path_id: 32 }];
         let prefab = Prefab {
             file_path: "level0".into(), path_id: 900,
             source_prefab: None, transform_parent: None,
@@ -2447,9 +2449,21 @@ mod tests {
                     value: Some(Scalar::String("Instance name".into())), object_reference: None,
                 },
                 Modification {
-                    target: Some(transform_ref),
+                    target: Some(transform_ref.clone()),
                     property_path: Some("m_LocalPosition.x".into()),
                     value: Some(Scalar::Float(12.5)), object_reference: None,
+                },
+                Modification {
+                    target: Some(transform_ref),
+                    property_path: Some("m_Father".into()),
+                    value: None,
+                    object_reference: Some(Ref { file_path: "level0".into(), path_id: 41 }),
+                },
+                Modification {
+                    target: Some(Ref { file_path: file.clone(), path_id: 20 }),
+                    property_path: Some("m_Component.Array.data[0].component".into()),
+                    value: None,
+                    object_reference: Some(Ref { file_path: "level0".into(), path_id: 55 }),
                 },
             ],
             added_components: Vec::new(), added_game_objects: Vec::new(),
@@ -2470,16 +2484,34 @@ mod tests {
                 class_id: Some(4),
             },
         ];
+        let indexed_objects = vec![
+            reconstruction_analysis::UnityAssetObjectNode {
+                file_path: "level0".into(), path_id: 41, class_id: Some(4),
+                type_index: 0, type_name: Some("Transform".into()),
+                script_type_index: None, script_id: None, type_tree_format_version: None,
+                payload_offset: 0, payload_size: 0, properties: Vec::new(),
+            },
+            reconstruction_analysis::UnityAssetObjectNode {
+                file_path: "level0".into(), path_id: 55, class_id: Some(23),
+                type_index: 0, type_name: Some("MeshRenderer".into()),
+                script_type_index: None, script_id: None, type_tree_format_version: None,
+                payload_offset: 0, payload_size: 0, properties: Vec::new(),
+            },
+        ];
         let exported = build_unity_prefab_instance_export(
-            &prefab, &[], &[instance_game_object.clone()], &[], &mappings
+            &prefab, &[], &[instance_game_object.clone()], &indexed_objects, &mappings
         );
         let overlays = exported["object_overlays"].as_array().unwrap();
         assert_eq!(overlays.len(), 2);
         assert!(overlays.iter().all(|entry| entry["target"]["file_path"] == "level0"));
         let go = overlays.iter().find(|entry| entry["object_kind"] == "game_object").unwrap();
         assert_eq!(go["instance_state"]["name"], "Instance name");
+        assert_eq!(go["instance_state"]["components"][0]["path_id"], 55);
+        assert_eq!(go["reference_overrides"][0]["applied"], true);
         let transform = overlays.iter().find(|entry| entry["object_kind"] == "transform").unwrap();
         assert_eq!(transform["instance_state"]["local_position"][0], 12.5);
+        assert_eq!(transform["instance_state"]["parent"]["path_id"], 41);
+        assert_eq!(transform["reference_overrides"][0]["applied"], true);
         assert!(exported["unapplied_overrides"].as_array().unwrap().is_empty());
         // Instance overlays are copies: the shared hierarchy remains unchanged.
         assert_eq!(game_object.name.as_deref(), Some("Original"));
