@@ -703,6 +703,70 @@ mod tests {
     }
 
     #[test]
+    fn decodes_serialized_mesh_with_multiple_vertex_streams_and_endianness() {
+        for endianness in [MetadataEndianness::Little, MetadataEndianness::Big] {
+            let mut vertex_data = Vec::new();
+            for position in [[0.0_f32,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]] {
+                for component in position {
+                    vertex_data.extend_from_slice(if endianness == MetadataEndianness::Big {
+                        &component.to_be_bytes()
+                    } else {
+                        &component.to_le_bytes()
+                    });
+                }
+            }
+            for uv in [[0.0_f32,0.0],[1.0,0.0],[0.0,1.0]] {
+                for component in uv {
+                    vertex_data.extend_from_slice(if endianness == MetadataEndianness::Big {
+                        &component.to_be_bytes()
+                    } else {
+                        &component.to_le_bytes()
+                    });
+                }
+            }
+            let index_data = if endianness == MetadataEndianness::Big {
+                [0_u16,1,2].into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>()
+            } else {
+                [0_u16,1,2].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+            };
+            let mut properties = vec![
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_VertexCount".into(), value:UnityScalarValue::Unsigned(3) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Channels[0].stream".into(), value:UnityScalarValue::Unsigned(0) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Channels[0].offset".into(), value:UnityScalarValue::Unsigned(0) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Channels[0].format".into(), value:UnityScalarValue::Unsigned(0) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Channels[0].dimension".into(), value:UnityScalarValue::Unsigned(3) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Channels[4].stream".into(), value:UnityScalarValue::Unsigned(1) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Channels[4].offset".into(), value:UnityScalarValue::Unsigned(0) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Channels[4].format".into(), value:UnityScalarValue::Unsigned(0) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Channels[4].dimension".into(), value:UnityScalarValue::Unsigned(2) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Streams[0].offset".into(), value:UnityScalarValue::Unsigned(0) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Streams[0].stride".into(), value:UnityScalarValue::Unsigned(12) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Streams[1].offset".into(), value:UnityScalarValue::Unsigned(36) },
+                crate::UnityObjectProperty { property_path:"m_VertexData.m_Streams[1].stride".into(), value:UnityScalarValue::Unsigned(8) },
+                crate::UnityObjectProperty { property_path:"m_IndexFormat".into(), value:UnityScalarValue::Unsigned(0) },
+            ];
+            for (field, value) in [("firstByte",0),("indexCount",3),("topology",0),("baseVertex",0),("firstVertex",0),("vertexCount",3)] {
+                properties.push(crate::UnityObjectProperty {
+                    property_path:format!("m_SubMeshes[0].{field}"),
+                    value:UnityScalarValue::Unsigned(value),
+                });
+            }
+            let data = UnityObjectDecodedData {
+                properties,
+                binary_properties:vec![
+                    crate::UnityObjectBinaryProperty { property_path:"m_VertexData.m_Data".into(), bytes:vertex_data },
+                    crate::UnityObjectBinaryProperty { property_path:"m_IndexBuffer".into(), bytes:index_data },
+                ],
+                endianness,
+            };
+            let decoded = decode_unity_mesh_decoded_data(&data).unwrap();
+            assert_eq!(decoded.positions, vec![[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]]);
+            assert_eq!(decoded.texcoord0.as_ref().unwrap(), &vec![[0.0,0.0],[1.0,0.0],[0.0,1.0]]);
+            assert_eq!(decoded.primitives[0].indices, vec![0,1,2]);
+        }
+    }
+
+    #[test]
     fn decodes_serialized_mesh_type_tree_vertex_and_index_blobs(){
         let mut vertex_data = Vec::new();
         for position in [[0.0_f32,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]] {
