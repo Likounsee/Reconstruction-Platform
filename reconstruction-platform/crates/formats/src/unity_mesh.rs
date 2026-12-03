@@ -354,7 +354,7 @@ fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<Unity
     }
 
     let mut channels = Vec::new();
-    let mut stride = 0_usize;
+    let mut derived_stride = 0_usize;
     for (((index, stream), (offset_index, offset)), ((format_index, format), (dimension_index, dimension))) in
         channel_streams.iter().zip(&channel_offsets).zip(channel_formats.iter().zip(&channel_dimensions))
     {
@@ -362,9 +362,6 @@ fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<Unity
             return Err(UnityMeshError::InvalidLayout("Unity Mesh channel descriptor indices do not match".into()));
         }
         if *dimension == 0 { continue; }
-        if *stream != 0 {
-            return Err(UnityMeshError::InvalidLayout("multi-stream Unity Mesh layouts are not yet supported".into()));
-        }
         let format = UnityVertexFormat::from_unity(u32::try_from(*format)
             .map_err(|_| UnityMeshError::UnsupportedVertexFormat(u32::MAX))?)
             .ok_or_else(|| UnityMeshError::UnsupportedVertexFormat(u32::try_from(*format).unwrap_or(u32::MAX)))?;
@@ -375,24 +372,73 @@ fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<Unity
         let end = (offset as usize).checked_add(format.component_size().checked_mul(usize::from(dimension))
             .ok_or_else(|| UnityMeshError::LimitExceeded("vertex channel size overflow".into()))?)
             .ok_or_else(|| UnityMeshError::LimitExceeded("vertex channel end overflow".into()))?;
-        stride = stride.max(end);
+        derived_stride = derived_stride.max(end);
         channels.push(UnityMeshVertexChannel {
             channel: u8::try_from(*index).map_err(|_| UnityMeshError::InvalidLayout("channel index exceeds u8".into()))?,
-            offset, format, dimension, stream: 0,
+            offset, format, dimension,
+            stream: u8::try_from(*stream).map_err(|_| UnityMeshError::InvalidLayout("vertex stream index exceeds u8".into()))?,
         });
     }
-    if channels.is_empty() || stride == 0 {
+    if channels.is_empty() || derived_stride == 0 {
         return Err(UnityMeshError::InvalidLayout("Unity Mesh has no active vertex channels".into()));
     }
-    stride = stride.checked_add(3).map(|value| value & !3)
-        .ok_or_else(|| UnityMeshError::LimitExceeded("vertex stride alignment overflow".into()))?;
-    let expected_vertex_bytes = stride.checked_mul(vertex_count as usize)
-        .ok_or_else(|| UnityMeshError::LimitExceeded("vertex buffer size overflow".into()))?;
-    if expected_vertex_bytes > vertex_data.len() {
-        return Err(UnityMeshError::Truncated("Unity Mesh vertex data is shorter than its channel layout".into()));
+
+    let stream_offsets = indexed_property(properties, "m_VertexData.m_Streams[", "offset");
+    let stream_strides = indexed_property(properties, "m_VertexData.m_Streams[", "stride");
+    let streams = if stream_offsets.is_empty() && stream_strides.is_empty() {
+        // Older serialized layouts may omit the stream table. Preserve support
+        // for their single interleaved stream, but never guess a multi-stream layout.
+        if channels.iter().any(|channel| channel.stream != 0) {
+            return Err(UnityMeshError::InvalidLayout("multi-stream channel references exist but the stream table is missing".into()));
+        }
+        let stride = derived_stride.checked_add(3).map(|value| value & !3)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("vertex stride alignment overflow".into()))?;
+        vec![UnityMeshVertexStream {
+            offset: 0,
+            stride: u32::try_from(stride)
+                .map_err(|_| UnityMeshError::LimitExceeded("vertex stride does not fit u32".into()))?,
+        }]
+    } else {
+        if stream_offsets.is_empty() || stream_offsets.len() != stream_strides.len() {
+            return Err(UnityMeshError::InvalidLayout("Unity Mesh stream descriptors are incomplete".into()));
+        }
+        let mut streams = Vec::with_capacity(stream_offsets.len());
+        for ((offset_index, offset), (stride_index, stride)) in stream_offsets.iter().zip(&stream_strides) {
+            if offset_index != stride_index {
+                return Err(UnityMeshError::InvalidLayout("Unity Mesh stream descriptor indices do not match".into()));
+            }
+            streams.push(UnityMeshVertexStream {
+                offset: u32::try_from(*offset)
+                    .map_err(|_| UnityMeshError::LimitExceeded("vertex stream offset does not fit u32".into()))?,
+                stride: u32::try_from(*stride)
+                    .map_err(|_| UnityMeshError::LimitExceeded("vertex stream stride does not fit u32".into()))?,
+            });
+        }
+        streams
+    };
+
+    for channel in &channels {
+        let stream = streams.get(usize::from(channel.stream)).ok_or_else(|| {
+            UnityMeshError::InvalidLayout(format!("channel {} references missing stream {}", channel.channel, channel.stream))
+        })?;
+        let attribute_end = (channel.offset as usize)
+            .checked_add(channel.format.component_size().checked_mul(usize::from(channel.dimension))
+                .ok_or_else(|| UnityMeshError::LimitExceeded("vertex channel size overflow".into()))?)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("vertex channel end overflow".into()))?;
+        if stream.stride == 0 || attribute_end > stream.stride as usize {
+            return Err(UnityMeshError::InvalidLayout(format!(
+                "channel {} exceeds stream {} stride", channel.channel, channel.stream
+            )));
+        }
+        let last_vertex_end = (stream.offset as usize)
+            .checked_add((vertex_count as usize - 1).checked_mul(stream.stride as usize)
+                .ok_or_else(|| UnityMeshError::LimitExceeded("vertex stream range overflow".into()))?)
+            .and_then(|value| value.checked_add(attribute_end))
+            .ok_or_else(|| UnityMeshError::LimitExceeded("vertex stream range overflow".into()))?;
+        if last_vertex_end > vertex_data.len() {
+            return Err(UnityMeshError::Truncated(format!("vertex stream {} is shorter than its channel layout", channel.stream)));
+        }
     }
-    let streams = vec![UnityMeshVertexStream { offset: 0, stride: u32::try_from(stride)
-        .map_err(|_| UnityMeshError::LimitExceeded("vertex stride does not fit u32".into()))? }];
 
     let submesh_counts = indexed_property(properties, "m_SubMeshes[", "indexCount");
     if submesh_counts.is_empty() { return Err(UnityMeshError::InvalidLayout("Unity Mesh submesh table is missing".into())); }
@@ -427,9 +473,13 @@ fn decode_unity_mesh_decoded_data(data: &UnityObjectDecodedData) -> Result<Unity
     if data.endianness == MetadataEndianness::Big {
         for vertex in 0..vertex_count as usize {
             for channel in &channels {
+                let stream = &streams[usize::from(channel.stream)];
                 let size = channel.format.component_size();
                 for component in 0..usize::from(channel.dimension) {
-                    let start = vertex * stride + channel.offset as usize + component * size;
+                    let start = stream.offset as usize
+                        + vertex * stream.stride as usize
+                        + channel.offset as usize
+                        + component * size;
                     vertex_data[start..start + size].reverse();
                 }
             }
