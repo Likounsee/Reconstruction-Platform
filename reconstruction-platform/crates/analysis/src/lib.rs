@@ -214,6 +214,10 @@ pub struct UnityAssetObjectNode {
     pub path_id: i64,
     pub class_id: Option<i32>,
     pub type_index: i32,
+    pub type_name: Option<String>,
+    pub script_type_index: Option<i32>,
+    pub script_id: Option<String>,
+    pub type_tree_format_version: Option<u32>,
     pub payload_offset: u64,
     pub payload_size: u32,
     pub properties: Vec<UnityObjectProperty>,
@@ -720,11 +724,20 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         }
 
         for object in parsed.objects {
+            let serialized_type = usize::try_from(object.type_index)
+                .ok()
+                .and_then(|index| parsed.types.get(index));
             objects.push(UnityAssetObjectNode {
                 file_path: entry.relative_path.clone(),
                 path_id: object.path_id,
                 class_id: object.class_id,
                 type_index: object.type_index,
+                type_name: serialized_type
+                    .and_then(|value| value.type_tree_nodes.first())
+                    .and_then(|node| node.type_name.clone()),
+                script_type_index: serialized_type.map(|value| value.script_type_index),
+                script_id: serialized_type.and_then(|value| value.script_id.clone()),
+                type_tree_format_version: serialized_type.and_then(|value| value.type_tree_format_version),
                 payload_offset: object.data_offset,
                 payload_size: object.size,
                 properties: property_index.remove(&(normalize_asset_path(&entry.relative_path), object.path_id))
@@ -1123,7 +1136,8 @@ mod tests {
             },
             UnityAssetObjectNode {
                 file_path: "Data/level0".into(), path_id: 5, class_id: Some(23),
-                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
+                type_index: 0, type_name: None, script_type_index: None, script_id: None,
+                type_tree_format_version: None, payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
         ];
         let edge = |source_path_id, property_path: &str, target_path_id| {
