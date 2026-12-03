@@ -22,6 +22,7 @@ const MAX_ARRAY_ELEMENTS: usize = 1_000_000;
 const MAX_TREE_DEPTH: usize = 256;
 const MAX_REFERENCES_PER_OBJECT: usize = 1_000_000;
 const MAX_REFERENCES_PER_FILE: usize = 2_000_000;
+const MAX_PROPERTIES_PER_OBJECT: usize = 100_000;
 const ALIGN_BYTES: i32 = 0x4000;
 const ANY_CHILD_USES_ALIGN_BYTES: i32 = 0x8000;
 
@@ -175,6 +176,20 @@ fn apply_node_alignment(node: &UnityTypeTreeNode, reader: &mut PayloadReader<'_>
     Ok(())
 }
 
+fn push_property(
+    properties: &mut Vec<UnityObjectProperty>,
+    property_path: String,
+    value: UnityScalarValue,
+) -> Result<(), String> {
+    if properties.len() >= MAX_PROPERTIES_PER_OBJECT {
+        return Err(format!(
+            "object property count exceeds the {MAX_PROPERTIES_PER_OBJECT} safety limit"
+        ));
+    }
+    properties.push(UnityObjectProperty { property_path, value });
+    Ok(())
+}
+
 fn parse_node(
     nodes: &[UnityTypeTreeNode],
     index: usize,
@@ -259,10 +274,7 @@ fn parse_node(
         let value = std::str::from_utf8(bytes)
             .map_err(|_| format!("string at '{}' is not valid UTF-8", path))?
             .to_owned();
-        properties.push(UnityObjectProperty {
-            property_path: path,
-            value: UnityScalarValue::String(value),
-        });
+        push_property(properties, path, UnityScalarValue::String(value))?;
         // Unity strings use aligned-string serialization independently of
         // whether a particular TypeTree revision sets the alignment flag.
         reader.align_to_4()?;
@@ -346,7 +358,7 @@ fn parse_node(
             _ => None,
         };
         if let Some(value) = value {
-            properties.push(UnityObjectProperty { property_path: path, value });
+            push_property(properties, path, value)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -665,7 +677,6 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(&4_i32.to_le_bytes());
         payload.extend_from_slice(b"Hero");
-        payload.extend_from_slice(&[0, 0, 0]);
         payload.extend_from_slice(&3_i32.to_le_bytes());
         payload.extend_from_slice(&4_i32.to_le_bytes());
         payload.extend_from_slice(b"Player");
