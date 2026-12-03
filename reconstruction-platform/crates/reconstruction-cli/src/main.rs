@@ -1215,11 +1215,13 @@ fn unity_external_stream_metadata(
 fn build_unity_prefab_instance_export(
     prefab: &reconstruction_analysis::UnityPrefabInstanceNode,
     components: &[reconstruction_analysis::UnityComponentNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
 ) -> serde_json::Value {
     use std::collections::BTreeMap;
 
     let mut exported = serde_json::to_value(prefab).unwrap_or(serde_json::Value::Null);
-    let mut overlays = BTreeMap::<(String, i64), serde_json::Value>::new();
+    let mut component_overlays = BTreeMap::<(String, i64), serde_json::Value>::new();
+    let mut object_overlays = BTreeMap::<(String, i64), serde_json::Value>::new();
     let mut unapplied = Vec::new();
 
     for modification in &prefab.modifications {
@@ -1236,63 +1238,166 @@ fn build_unity_prefab_instance_export(
             component.path_id == target.path_id
                 && component.file_path.replace('\\', "/").eq_ignore_ascii_case(&target_key)
         });
-        let Some(component) = component else {
+        if let Some(component) = component {
+            let key = (component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id);
+            let overlay = component_overlays.entry(key).or_insert_with(|| {
+                serde_json::json!({
+                    "target": target,
+                    "component": serde_json::to_value(component).unwrap_or(serde_json::Value::Null),
+                    "applied_properties": [],
+                    "reference_overrides": []
+                })
+            });
+            if let Some(value) = &modification.value {
+                let properties = overlay["component"]["properties"].as_array_mut();
+                if let Some(properties) = properties {
+                    if let Some(existing) = properties.iter_mut().find(|property| {
+                        property["property_path"].as_str() == Some(property_path.as_str())
+                    }) {
+                        existing["value"] = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+                    } else {
+                        properties.push(serde_json::json!({
+                            "property_path": property_path,
+                            "value": value
+                        }));
+                    }
+                    overlay["applied_properties"].as_array_mut().unwrap().push(
+                        serde_json::json!({"property_path": property_path, "value": value})
+                    );
+                }
+            }
+            if let Some(reference) = &modification.object_reference {
+                overlay["reference_overrides"].as_array_mut().unwrap().push(
+                    serde_json::json!({
+                        "property_path": property_path,
+                        "target": reference,
+                        "resolved": true
+                    })
+                );
+            }
+            continue;
+        }
+
+        // A Prefab modification target may be a source GameObject or Transform,
+        // not a component. Build a per-instance state copy and never mutate graph data.
+        let game_object_match = game_objects.iter().find_map(|game_object| {
+            let object_key = game_object.file_path.replace('\\', "/").to_ascii_lowercase();
+            if object_key == target_key && game_object.path_id == target.path_id {
+                Some((game_object, false))
+            } else if game_object.transform.as_ref().is_some_and(|transform| {
+                transform.path_id == target.path_id
+                    && transform.file_path.replace('\\', "/").eq_ignore_ascii_case(&target_key)
+            }) {
+                Some((game_object, true))
+            } else {
+                None
+            }
+        });
+        let Some((game_object, is_transform)) = game_object_match else {
             unapplied.push(serde_json::json!({
                 "target": target,
                 "property_path": property_path,
                 "value": modification.value,
                 "object_reference": modification.object_reference,
-                "reason": "target is not an indexed component; GameObject, Transform, and unavailable prefab targets are not materialized yet"
+                "reason": "target is not an indexed component, GameObject, or Transform"
             }));
             continue;
         };
-
-        let key = (component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id);
-        let overlay = overlays.entry(key).or_insert_with(|| {
+        let key = (
+            target.file_path.replace('\\', "/").to_ascii_lowercase(),
+            target.path_id,
+        );
+        let overlay = object_overlays.entry(key).or_insert_with(|| {
             serde_json::json!({
                 "target": target,
-                "component": serde_json::to_value(component).unwrap_or(serde_json::Value::Null),
-                "applied_properties": [],
-                "reference_overrides": []
+                "object_kind": if is_transform { "transform" } else { "game_object" },
+                "instance_state": serde_json::to_value(game_object).unwrap_or(serde_json::Value::Null),
+                "applied_properties": []
             })
         });
-        if let Some(value) = &modification.value {
-            let properties = overlay["component"]["properties"].as_array_mut();
-            if let Some(properties) = properties {
-                if let Some(existing) = properties.iter_mut().find(|property| {
-                    property["property_path"].as_str() == Some(property_path.as_str())
-                }) {
-                    existing["value"] = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
-                } else {
-                    properties.push(serde_json::json!({
-                        "property_path": property_path,
-                        "value": value
-                    }));
-                }
-                overlay["applied_properties"].as_array_mut().unwrap().push(
-                    serde_json::json!({"property_path": property_path, "value": value})
-                );
-            }
-        }
-        if let Some(reference) = &modification.object_reference {
-            overlay["reference_overrides"].as_array_mut().unwrap().push(
-                serde_json::json!({
-                    "property_path": property_path,
-                    "target": reference,
-                    "resolved": true
-                })
+        let Some(value) = &modification.value else {
+            unapplied.push(serde_json::json!({
+                "target": target,
+                "property_path": property_path,
+                "object_reference": modification.object_reference,
+                "reason": "object-reference-only overrides are retained but not yet applied to GameObject or Transform state"
+            }));
+            continue;
+        };
+        let state = &mut overlay["instance_state"];
+        let applied = if is_transform {
+            apply_unity_transform_override(state, property_path, value)
+        } else {
+            apply_unity_game_object_override(state, property_path, value)
+        };
+        if applied {
+            overlay["applied_properties"].as_array_mut().unwrap().push(
+                serde_json::json!({"property_path": property_path, "value": value})
             );
+        } else {
+            unapplied.push(serde_json::json!({
+                "target": target,
+                "property_path": property_path,
+                "value": value,
+                "reason": "property path or scalar type is not supported by the current GameObject/Transform overlay"
+            }));
         }
     }
 
     if let Some(object) = exported.as_object_mut() {
-        object.insert(
-            "component_overlays".into(),
-            serde_json::Value::Array(overlays.into_values().collect()),
-        );
+        object.insert("component_overlays".into(), serde_json::Value::Array(component_overlays.into_values().collect()));
+        object.insert("object_overlays".into(), serde_json::Value::Array(object_overlays.into_values().collect()));
         object.insert("unapplied_overrides".into(), serde_json::Value::Array(unapplied));
     }
     exported
+}
+
+fn apply_unity_game_object_override(
+    state: &mut serde_json::Value,
+    property_path: &str,
+    value: &reconstruction_formats::UnityScalarValue,
+) -> bool {
+    let (field, json_value) = match (property_path, value) {
+        ("m_Name", reconstruction_formats::UnityScalarValue::String(value)) => ("name", serde_json::json!(value)),
+        ("m_Layer", reconstruction_formats::UnityScalarValue::Signed(value)) => ("layer", serde_json::json!(value)),
+        ("m_Layer", reconstruction_formats::UnityScalarValue::Unsigned(value)) => ("layer", serde_json::json!(value)),
+        ("m_TagString", reconstruction_formats::UnityScalarValue::String(value)) => ("tag", serde_json::json!(value)),
+        ("m_IsActive", reconstruction_formats::UnityScalarValue::Bool(value)) => ("active", serde_json::json!(value)),
+        _ => return false,
+    };
+    state[field] = json_value;
+    true
+}
+
+fn apply_unity_transform_override(
+    state: &mut serde_json::Value,
+    property_path: &str,
+    value: &reconstruction_formats::UnityScalarValue,
+) -> bool {
+    let Some((field, axis)) = property_path.split_once('.') else { return false };
+    let (json_field, index) = match (field, axis) {
+        ("m_LocalPosition", "x") => ("local_position", 0),
+        ("m_LocalPosition", "y") => ("local_position", 1),
+        ("m_LocalPosition", "z") => ("local_position", 2),
+        ("m_LocalScale", "x") => ("local_scale", 0),
+        ("m_LocalScale", "y") => ("local_scale", 1),
+        ("m_LocalScale", "z") => ("local_scale", 2),
+        ("m_LocalRotation", "x") => ("local_rotation", 0),
+        ("m_LocalRotation", "y") => ("local_rotation", 1),
+        ("m_LocalRotation", "z") => ("local_rotation", 2),
+        ("m_LocalRotation", "w") => ("local_rotation", 3),
+        _ => return false,
+    };
+    let number = match value {
+        reconstruction_formats::UnityScalarValue::Float(value) => *value,
+        reconstruction_formats::UnityScalarValue::Signed(value) => *value as f64,
+        reconstruction_formats::UnityScalarValue::Unsigned(value) => *value as f64,
+        _ => return false,
+    };
+    let Some(values) = state[json_field].as_array_mut() else { return false };
+    let Some(slot) = values.get_mut(index) else { return false };
+    *slot = serde_json::json!(number);
+    true
 }
 
 fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
@@ -1396,7 +1501,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     owners.len() == 1 && owners.contains(scene_file)
                 })
             })
-            .map(|prefab| build_unity_prefab_instance_export(prefab, &graph.components))
+            .map(|prefab| build_unity_prefab_instance_export(prefab, &graph.components, &graph.game_objects))
             .collect::<Vec<_>>();
         serde_json::json!({
             "file_path": scene_file,
@@ -1962,13 +2067,59 @@ mod tests {
             removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
-        let exported = build_unity_prefab_instance_export(&prefab, &[component.clone()]);
+        let exported = build_unity_prefab_instance_export(&prefab, &[component.clone()], &[]);
         assert_eq!(exported["component_overlays"].as_array().unwrap().len(), 1);
         assert_eq!(exported["component_overlays"][0]["component"]["properties"][0]["value"], serde_json::json!({"Bool":false}));
         assert_eq!(exported["component_overlays"][0]["applied_properties"].as_array().unwrap().len(), 1);
         assert!(exported["unapplied_overrides"].as_array().unwrap().is_empty());
         // The shared source component remains unchanged.
         assert_eq!(component.properties[0].value, reconstruction_formats::UnityScalarValue::Bool(true));
+    }
+
+    #[test]
+    fn applies_prefab_game_object_and_transform_overrides_to_instance_copy() {
+        use reconstruction_analysis::{UnityAssetObjectReference as Ref, UnityGameObjectHierarchyNode as GameObject, UnityPrefabInstanceNode as Prefab, UnityPrefabModification as Modification};
+        use reconstruction_formats::UnityScalarValue as Scalar;
+        let file = "sharedassets0.assets".to_string();
+        let transform_ref = Ref { file_path: file.clone(), path_id: 21 };
+        let game_object = GameObject {
+            file_path: file.clone(), path_id: 20,
+            transform: Some(transform_ref.clone()), components: Vec::new(),
+            parent: None, children: Vec::new(), name: Some("Original".into()),
+            layer: Some(0), tag: Some("Untagged".into()), active: Some(true),
+            scene_file: None, local_position: Some([0.0, 1.0, 2.0]),
+            local_rotation: Some([0.0, 0.0, 0.0, 1.0]), local_scale: Some([1.0, 1.0, 1.0]),
+        };
+        let prefab = Prefab {
+            file_path: "level0".into(), path_id: 900,
+            source_prefab: None, transform_parent: None,
+            modifications: vec![
+                Modification {
+                    target: Some(Ref { file_path: file.clone(), path_id: 20 }),
+                    property_path: Some("m_Name".into()),
+                    value: Some(Scalar::String("Instance name".into())), object_reference: None,
+                },
+                Modification {
+                    target: Some(transform_ref),
+                    property_path: Some("m_LocalPosition.x".into()),
+                    value: Some(Scalar::Float(12.5)), object_reference: None,
+                },
+            ],
+            added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
+            unresolved_references: Vec::new(),
+        };
+        let exported = build_unity_prefab_instance_export(&prefab, &[], &[game_object.clone()]);
+        let overlays = exported["object_overlays"].as_array().unwrap();
+        assert_eq!(overlays.len(), 2);
+        let go = overlays.iter().find(|entry| entry["object_kind"] == "game_object").unwrap();
+        assert_eq!(go["instance_state"]["name"], "Instance name");
+        let transform = overlays.iter().find(|entry| entry["object_kind"] == "transform").unwrap();
+        assert_eq!(transform["instance_state"]["local_position"][0], 12.5);
+        assert!(exported["unapplied_overrides"].as_array().unwrap().is_empty());
+        // Instance overlays are copies: the shared hierarchy remains unchanged.
+        assert_eq!(game_object.name.as_deref(), Some("Original"));
+        assert_eq!(game_object.local_position, Some([0.0, 1.0, 2.0]));
     }
 
     #[test]
@@ -1988,7 +2139,7 @@ mod tests {
             removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
-        let exported = build_unity_prefab_instance_export(&prefab, &[]);
+        let exported = build_unity_prefab_instance_export(&prefab, &[], &[]);
         assert!(exported["component_overlays"].as_array().unwrap().is_empty());
         assert_eq!(exported["unapplied_overrides"].as_array().unwrap().len(), 1);
         assert!(exported["unapplied_overrides"][0]["reason"].as_str().unwrap().contains("not an indexed component"));
