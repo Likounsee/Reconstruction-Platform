@@ -1067,23 +1067,23 @@ mod tests {
         let objects = vec![
             UnityAssetObjectNode {
                 file_path: "Data/scene.assets".into(), path_id: 1, class_id: Some(1),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
             UnityAssetObjectNode {
                 file_path: "Data/scene.assets".into(), path_id: 2, class_id: Some(4),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
             UnityAssetObjectNode {
                 file_path: "Data/scene.assets".into(), path_id: 3, class_id: Some(1),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
             UnityAssetObjectNode {
                 file_path: "Data/scene.assets".into(), path_id: 4, class_id: Some(224),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
             UnityAssetObjectNode {
                 file_path: "Data/scene.assets".into(), path_id: 5, class_id: Some(23),
-                type_index: 0, payload_offset: 0, payload_size: 0,
+                type_index: 0, payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
         ];
         let edge = |source_path_id, property_path: &str, target_path_id| {
