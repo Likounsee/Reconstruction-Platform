@@ -529,6 +529,7 @@ pub fn scan_unity_object_references(
                 objects.push(UnityObjectReferenceScan {
                     source_path_id: object.path_id,
                     references: Vec::new(),
+                    properties: Vec::new(),
                     warning: Some(warning),
                 });
             }
@@ -599,7 +600,7 @@ mod tests {
             assembly_name: None,
         };
 
-        let refs = decode_object_references(&payload, &serialized_type, MetadataEndianness::Little).unwrap();
+        let (refs, properties) = decode_object_references(&payload, &serialized_type, MetadataEndianness::Little).unwrap();
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0].file_id, 0);
         assert_eq!(refs[0].path_id, 123);
@@ -607,6 +608,12 @@ mod tests {
         assert_eq!(refs[1].file_id, 1);
         assert_eq!(refs[1].path_id, 456);
         assert_eq!(refs[1].property_path, "m_Components[1].component");
+        assert_eq!(properties, vec![
+            UnityObjectProperty {
+                property_path: "m_Layer".into(),
+                value: UnityScalarValue::Signed(7),
+            },
+        ]);
     }
 
     #[test]
@@ -637,9 +644,62 @@ mod tests {
             assembly_name: None,
         };
 
-        let refs = decode_object_references(&payload, &serialized_type, MetadataEndianness::Big).unwrap();
+        let (refs, _) = decode_object_references(&payload, &serialized_type, MetadataEndianness::Big).unwrap();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].path_id, 99);
+    }
+
+    #[test]
+    fn decodes_gameobject_name_flags_and_transform_scalars() {
+        let nodes = vec![
+            node(0, "GameObject", "Base", -1, 0),
+            node(1, "string", "m_Name", -1, 0),
+            node(1, "int", "m_Layer", 4, 0),
+            node(1, "string", "m_TagString", -1, 0),
+            node(1, "bool", "m_IsActive", 1, 0),
+            node(1, "Vector3f", "m_LocalPosition", -1, 0),
+            node(2, "float", "x", 4, 0),
+            node(2, "float", "y", 4, 0),
+            node(2, "float", "z", 4, 0),
+        ];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&4_i32.to_le_bytes());
+        payload.extend_from_slice(b"Hero");
+        payload.extend_from_slice(&[0, 0, 0]);
+        payload.extend_from_slice(&3_i32.to_le_bytes());
+        payload.extend_from_slice(&4_i32.to_le_bytes());
+        payload.extend_from_slice(b"Player");
+        payload.extend_from_slice(&[0, 0]);
+        payload.push(1);
+        for value in [1.25_f32, -2.5, 3.75] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        let serialized_type = UnitySerializedType {
+            class_id: 1,
+            is_stripped: false,
+            script_type_index: -1,
+            script_id: None,
+            old_type_hash: String::new(),
+            type_tree_content_hash: None,
+            type_tree_format_version: None,
+            inline_type_tree: true,
+            type_tree_nodes: nodes,
+            type_tree_strings: Vec::new(),
+            type_dependencies: Vec::new(),
+            class_name: None,
+            namespace: None,
+            assembly_name: None,
+        };
+        let (_, properties) =
+            decode_object_references(&payload, &serialized_type, MetadataEndianness::Little).unwrap();
+        assert_eq!(properties[0].property_path, "m_Name");
+        assert_eq!(properties[0].value, UnityScalarValue::String("Hero".into()));
+        assert_eq!(properties[1].value, UnityScalarValue::Signed(3));
+        assert_eq!(properties[2].value, UnityScalarValue::String("Player".into()));
+        assert_eq!(properties[3].value, UnityScalarValue::Bool(true));
+        assert_eq!(properties[4].value, UnityScalarValue::Float(1.25));
+        assert_eq!(properties[5].value, UnityScalarValue::Float(-2.5));
+        assert_eq!(properties[6].value, UnityScalarValue::Float(3.75));
     }
 
     #[test]
@@ -689,6 +749,6 @@ mod tests {
             namespace: None,
             assembly_name: None,
         };
-        assert!(decode_object_references(&payload, &serialized_type, MetadataEndianness::Little).unwrap().is_empty());
+        assert!(decode_object_references(&payload, &serialized_type, MetadataEndianness::Little).unwrap().0.is_empty());
     }
 }
