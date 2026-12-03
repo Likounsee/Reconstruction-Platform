@@ -56,8 +56,9 @@ and target PathID are present in the scanned installation. Unsupported payload
 shapes are reported per object rather than silently treated as decoded. Unity 6.7+
 MonoBehaviour payloads are conservatively skipped because their SerializeReference
 registry can precede script fields without a corresponding TypeTree node.
-GameObject names, layer, tag and active state are now decoded when TypeTrees
-are present. Transform/RectTransform local position, rotation and scale are
+Serialized objects now expose their TypeTree root type, script type index, script ID,
+and TypeTree format version. GameObject names, layer, tag and active state are
+decoded when TypeTrees are present. Transform/RectTransform local position, rotation and scale are
 reconstructed, and objects stored in `levelN` files are associated with that
 scene file. This is not a full scene serializer: exact scene-root metadata,
 external shared TypeTrees, complete SerializeReference registry decoding,
