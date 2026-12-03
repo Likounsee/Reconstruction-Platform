@@ -698,6 +698,8 @@ fn build_unity_game_object_hierarchy(
     (result, hierarchy_warnings)
 }
 
+/// Assigns GameObjects to the scene that owns their SceneRoots, including objects
+/// stored in shared asset files. Ambiguous multi-scene ownership is left unset and warned.
 fn apply_unity_scene_root_attribution(
     game_objects: &mut [UnityGameObjectHierarchyNode],
     scene_roots: &[UnitySceneRootNode],
