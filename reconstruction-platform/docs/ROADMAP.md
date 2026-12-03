@@ -61,7 +61,8 @@
 - [x] Décodage des vertex streams multiples Unity : lecture des offsets/strides de chaque stream, affectation des channels à leur stream, vérification des plages et normalisation big-endian par stream.
 - [x] Lecture des vertex streams Unity externalisés via m_StreamData (chemins confinés à l'installation, offsets/taille validés, limite 512 Mio) et alimentation du décodeur Mesh multi-stream ; les streams absents, invalides ou hors limites restent des erreurs explicites.
 - [x] Décodage des quatre premiers poids et indices d'influence de skinning Unity (channels BlendWeight/BlendIndices) et export glTF JOINTS_0/WEIGHTS_0 avec normalisation des poids.
-- [ ] Nœuds de squelette, bind poses/inverse bind matrices, influences supplémentaires, blend shapes, formats Mesh compressés et validation sur des jeux Unity réels.
+- [x] Extraction et conservation des matrices Unity m_BindPose (16 composantes vérifiées par matrice) dans les extras du glTF et le manifeste ; leur raccordement aux nœuds de bones reste à faire.
+- [ ] Nœuds de squelette, liaison glTF skin/inverseBindMatrices, influences supplémentaires, blend shapes, formats Mesh compressés et validation sur des jeux Unity réels.
 - [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
 - [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
 - [x] Extraction des propriétés Material Unity (couleurs, floats, noms de slots), approximation PBR (base color, metallic, roughness, émission, alpha cutoff), conservation des propriétés originales et association des slots MeshRenderer/SkinnedMeshRenderer aux Materials.
