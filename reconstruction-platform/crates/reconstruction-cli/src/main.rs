@@ -1264,7 +1264,10 @@ fn build_unity_prefab_instance_export(
                 && component.file_path.replace('\\', "/").eq_ignore_ascii_case(&source_target_key)
         }));
         if let Some(component) = component {
-            let key = (component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id);
+            let key = (
+                instance_target.file_path.replace('\\', "/").to_ascii_lowercase(),
+                instance_target.path_id,
+            );
             let overlay = component_overlays.entry(key).or_insert_with(|| {
                 serde_json::json!({
                     "target": instance_target,
@@ -1313,7 +1316,7 @@ fn build_unity_prefab_instance_export(
             if object_key == target_key && game_object.path_id == instance_target.path_id {
                 Some((game_object, false))
             } else if game_object.transform.as_ref().is_some_and(|transform| {
-                transform.path_id == target.path_id
+                transform.path_id == instance_target.path_id
                     && transform.file_path.replace('\\', "/").eq_ignore_ascii_case(&target_key)
             }) {
                 Some((game_object, true))
