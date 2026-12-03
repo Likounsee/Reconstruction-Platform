@@ -2959,6 +2959,68 @@ mod tests {
     }
 
     #[test]
+    fn preserves_multiple_intermediate_transforms_and_branch_hierarchy() {
+        let component = serde_json::json!({
+            "kind":"SkinnedMeshRenderer",
+            "references":[
+                {"property_path":"m_Bones.Array.data[0]","target_file_path":"level0","target_path_id":10,"target_resolved":true},
+                {"property_path":"m_Bones.Array.data[1]","target_file_path":"level0","target_path_id":20,"target_resolved":true},
+                {"property_path":"m_Bones.Array.data[2]","target_file_path":"level0","target_path_id":30,"target_resolved":true}
+            ]
+        });
+        let tr = |id, parent, x| serde_json::json!({
+            "file_path":"level0","path_id":id,"parent":parent,
+            "local_position":[x,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+        });
+        let objects = vec![
+            serde_json::json!({"name":"Root","transform":tr(10, null, 0.0)}),
+            serde_json::json!({"name":"SpacerA","transform":tr(11, {"file_path":"level0","path_id":10}, 1.0)}),
+            serde_json::json!({"name":"SpacerB","transform":tr(12, {"file_path":"level0","path_id":11}, 2.0)}),
+            serde_json::json!({"name":"Left","transform":tr(20, {"file_path":"level0","path_id":12}, 3.0)}),
+            serde_json::json!({"name":"SpacerC","transform":tr(13, {"file_path":"level0","path_id":10}, 4.0)}),
+            serde_json::json!({"name":"Right","transform":tr(30, {"file_path":"level0","path_id":13}, 5.0)})
+        ];
+        let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0];3];
+        let skin = build_unity_gltf_skin_for_renderer(&component, &objects, &bind_poses).unwrap();
+        assert_eq!(skin.joints[0].intermediates.len(), 0);
+        assert_eq!(skin.joints[1].parent, Some(0));
+        assert_eq!(skin.joints[1].intermediates.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(), vec!["SpacerA","SpacerB"]);
+        assert_eq!(skin.joints[2].parent, Some(0));
+        assert_eq!(skin.joints[2].intermediates.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(), vec!["SpacerC"]);
+    }
+
+    #[test]
+    fn rejects_cycles_in_intermediate_transform_ancestry() {
+        let component = serde_json::json!({
+            "kind":"SkinnedMeshRenderer",
+            "references":[
+                {"property_path":"m_Bones.Array.data[0]","target_file_path":"level0","target_path_id":10,"target_resolved":true},
+                {"property_path":"m_Bones.Array.data[1]","target_file_path":"level0","target_path_id":20,"target_resolved":true}
+            ]
+        });
+        let objects = vec![
+            serde_json::json!({"name":"Root","transform":{
+                "file_path":"level0","path_id":10,"parent":null,
+                "local_position":[0.0,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+            }}),
+            serde_json::json!({"name":"Spacer","transform":{
+                "file_path":"level0","path_id":11,"parent":{"file_path":"level0","path_id":12},
+                "local_position":[0.0,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+            }}),
+            serde_json::json!({"name":"Loop","transform":{
+                "file_path":"level0","path_id":12,"parent":{"file_path":"level0","path_id":11},
+                "local_position":[0.0,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+            }}),
+            serde_json::json!({"name":"Child","transform":{
+                "file_path":"level0","path_id":20,"parent":{"file_path":"level0","path_id":11},
+                "local_position":[0.0,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+            }})
+        ];
+        let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0];2];
+        assert!(build_unity_gltf_skin_for_renderer(&component, &objects, &bind_poses).unwrap_err().contains("cycle"));
+    }
+
+    #[test]
     fn resolves_shared_mesh_renderers_against_independent_rigs() {
         let objects = vec![
             serde_json::json!({"name":"RigA","transform":{
