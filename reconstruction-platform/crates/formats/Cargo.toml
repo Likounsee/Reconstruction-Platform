@@ -9,7 +9,7 @@ rust-version.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 lz4_flex.workspace = true
+md-5.workspace = true
 
 [lints]
 workspace = true
-md-5.workspace = true
