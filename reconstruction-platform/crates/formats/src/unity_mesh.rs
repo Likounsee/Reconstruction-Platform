@@ -272,9 +272,9 @@ fn indexed_property(
             return None;
         }
         let index = index.parse::<usize>().ok()?;
-        let value = match property.value {
-            UnityScalarValue::Unsigned(value) => value,
-            UnityScalarValue::Signed(value) if value >= 0 => value as u64,
+        let value = match &property.value {
+            UnityScalarValue::Unsigned(value) => *value,
+            UnityScalarValue::Signed(value) if *value >= 0 => *value as u64,
             _ => return None,
         };
         Some((index, value))
