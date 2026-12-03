@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport};
+use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
@@ -58,6 +58,13 @@ enum Command {
     IndexUnity {
         #[arg(long)]
         path: PathBuf,
+    },
+    /// Export raw serialized Unity resource objects and a JSON dependency manifest.
+    ExportUnityResources {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Discover locally installed games from supported platform manifests.
     Discover,
@@ -161,6 +168,58 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             let graph = build_unity_asset_graph(&inventory);
             print_json(&graph)?;
+        }
+        Command::ExportUnityResources { path, output } => {
+            let inventory = scan_installation(
+                &path,
+                &ScanOptions { max_files: 1_000_000, max_depth: 64 },
+            )?;
+            let graph = build_unity_asset_graph(&inventory);
+            fs::create_dir_all(&output)?;
+            #[derive(serde::Serialize)]
+            struct ExportedResource<'a> {
+                resource: &'a UnityResourceNode,
+                exported_payload: Option<String>,
+                error: Option<String>,
+            }
+            let mut manifest = Vec::with_capacity(graph.resources.len());
+            for resource in &graph.resources {
+                let source = inventory.root.join(&resource.file_path);
+                let payload = match read_unity_serialized_object_payload(&source, resource.path_id) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        manifest.push(ExportedResource {
+                            resource, exported_payload: None, error: Some(error.to_string()),
+                        });
+                        continue;
+                    }
+                };
+                let basename = PathBuf::from(&resource.file_path)
+                    .file_name().and_then(|name| name.to_str()).unwrap_or("unity-assets");
+                let filename = format!("{}-{}-{:?}.unityobj", basename, resource.path_id, resource.kind)
+                    .replace(['/', '\\\\', ':'], "_");
+                let destination = output.join(&filename);
+                let write_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                    use std::io::Write;
+                    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&destination)?;
+                    file.write_all(&payload)?;
+                    Ok(())
+                })();
+                match write_result {
+                    Ok(()) => manifest.push(ExportedResource {
+                        resource, exported_payload: Some(filename), error: None,
+                    }),
+                    Err(error) => manifest.push(ExportedResource {
+                        resource, exported_payload: None, error: Some(error.to_string()),
+                    }),
+                }
+            }
+            let manifest_path = output.join("unity-resource-manifest.json");
+            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            use std::io::Write;
+            let mut manifest_file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+            manifest_file.write_all(&bytes)?;
+            println!("exported {} resource records; manifest: {}", manifest.len(), manifest_path.display());
         }
         Command::Discover => {
             let candidates = discover_installations();
