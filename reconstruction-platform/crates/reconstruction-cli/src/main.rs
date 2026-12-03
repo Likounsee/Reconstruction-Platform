@@ -80,6 +80,13 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Export normalized Unity scene hierarchies, component data and resource links as JSON.
+    ExportUnityScenes {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Export bounded Unity Texture2D/AudioClip external stream payloads without decoding them.
     ExportUnityStreams {
         #[arg(long)]
@@ -698,6 +705,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 gltf_path.display(), manifest_path.display()
             );
         }
+        Command::ExportUnityScenes { path, output } => {
+            let inventory = scan_installation(
+                &path,
+                &ScanOptions { max_files: 1_000_000, max_depth: 64 },
+            )?;
+            let graph = build_unity_asset_graph(&inventory);
+            let scene_export = build_unity_scene_export(&graph);
+            fs::create_dir_all(&output)?;
+            let manifest_path = output.join("unity-scene-reconstruction.json");
+            let bytes = serde_json::to_vec_pretty(&scene_export)?;
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            println!(
+                "exported {} Unity scene records and {} GameObjects -> {}",
+                scene_export["scenes"].as_array().map_or(0, Vec::len),
+                scene_export["game_object_count"].as_u64().unwrap_or(0),
+                manifest_path.display()
+            );
+        }
         Command::ExportUnityStreams { path, output } => {
             let inventory = scan_installation(
                 &path,
@@ -1181,6 +1208,116 @@ fn unity_external_stream_metadata(
 }
 
 
+/// Convert the indexed Unity object graph into a deterministic, scene-scoped
+/// interchange manifest. Unknown component payloads and unresolved PPtrs are retained.
+fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut scene_files = BTreeSet::new();
+    for game_object in &graph.game_objects {
+        if let Some(scene_file) = &game_object.scene_file {
+            scene_files.insert(scene_file.clone());
+        }
+    }
+    for roots in &graph.scene_roots {
+        scene_files.insert(roots.scene_file.clone());
+    }
+
+    let component_index = graph.components.iter()
+        .map(|component| ((component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id), component))
+        .collect::<BTreeMap<_, _>>();
+    let scenes = scene_files.iter().map(|scene_file| {
+        let game_objects = graph.game_objects.iter()
+            .filter(|game_object| game_object.scene_file.as_deref() == Some(scene_file.as_str()))
+            .map(|game_object| {
+                let components = game_object.components.iter().filter_map(|reference| {
+                    let key = (reference.file_path.replace('\\', "/").to_ascii_lowercase(), reference.path_id);
+                    component_index.get(&key).copied()
+                }).collect::<Vec<_>>();
+                let mesh_links = components.iter().flat_map(|component| {
+                    component.references.iter()
+                        .filter(|edge| edge.property_path == "m_Mesh")
+                        .map(move |edge| serde_json::json!({
+                            "component_path_id": component.path_id,
+                            "mesh_file": edge.target_file_path,
+                            "mesh_path_id": edge.target_path_id,
+                            "resolved": edge.target_resolved
+                        }))
+                }).collect::<Vec<_>>();
+                let material_slots = components.iter().filter(|component| {
+                    component.kind == "MeshRenderer" || component.kind == "SkinnedMeshRenderer"
+                }).flat_map(|component| {
+                    component.references.iter()
+                        .filter(|edge| edge.property_path.contains("m_Materials") && edge.target_path_id != 0)
+                        .map(move |edge| {
+                            let slot = edge.property_path.split("data[").nth(1)
+                                .and_then(|value| value.split(']').next())
+                                .and_then(|value| value.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            serde_json::json!({
+                                "renderer_path_id": component.path_id,
+                                "slot": slot,
+                                "material_file": edge.target_file_path,
+                                "material_path_id": edge.target_path_id,
+                                "resolved": edge.target_resolved
+                            })
+                        })
+                }).collect::<Vec<_>>();
+                serde_json::json!({
+                    "file_path": game_object.file_path,
+                    "path_id": game_object.path_id,
+                    "name": game_object.name,
+                    "active": game_object.active,
+                    "layer": game_object.layer,
+                    "tag": game_object.tag,
+                    "transform": {
+                        "path_id": game_object.transform.as_ref().map(|value| value.path_id),
+                        "local_position": game_object.local_position,
+                        "local_rotation": game_object.local_rotation,
+                        "local_scale": game_object.local_scale,
+                        "parent": game_object.parent,
+                        "children": game_object.children
+                    },
+                    "components": components.iter().map(|component| serde_json::to_value(component).unwrap_or(serde_json::Value::Null)).collect::<Vec<_>>(),
+                    "mesh_links": mesh_links,
+                    "material_slots": material_slots
+                })
+            }).collect::<Vec<_>>();
+        let roots = graph.scene_roots.iter()
+            .filter(|roots| roots.scene_file == *scene_file)
+            .map(|roots| serde_json::to_value(roots).unwrap_or(serde_json::Value::Null))
+            .collect::<Vec<_>>();
+        let prefabs = graph.prefab_instances.iter()
+            .filter(|prefab| prefab.file_path == *scene_file)
+            .map(|prefab| serde_json::to_value(prefab).unwrap_or(serde_json::Value::Null))
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "file_path": scene_file,
+            "roots": roots,
+            "game_objects": game_objects,
+            "prefab_instances": prefabs
+        })
+    }).collect::<Vec<_>>();
+
+    let unassigned_game_objects = graph.game_objects.iter()
+        .filter(|game_object| game_object.scene_file.is_none())
+        .map(|game_object| serde_json::json!({
+            "file_path": game_object.file_path,
+            "path_id": game_object.path_id,
+            "name": game_object.name,
+            "reason": "object is not assigned to a levelN scene file by current SerializedFile metadata"
+        }))
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "format": "reconstruction-unity-scenes-v1",
+        "scenes": scenes,
+        "game_object_count": graph.game_objects.len(),
+        "scene_game_object_count": graph.game_objects.iter().filter(|value| value.scene_file.is_some()).count(),
+        "unassigned_game_objects": unassigned_game_objects,
+        "hierarchy_warnings": graph.hierarchy_warnings,
+        "asset_graph_warnings": graph.warnings.iter().take(10_000).collect::<Vec<_>>()
+    })
+}
+
 fn remap_unity_texture_channels(rgba: &mut [u8], semantic: &str, texture_format: i64) {
     match semantic {
         // Unity Standard metallic-gloss maps store metallic in R and smoothness in A;
@@ -1568,6 +1705,57 @@ mod tests {
         assert_eq!(&idat[..2], &[0x78, 0x01]);
         assert_eq!(&idat[2..12], &[1, 5, 0, 250, 255, 0, 1, 2, 3, 4]);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn exports_scene_roots_and_game_object_hierarchy() {
+        let reference = reconstruction_analysis::UnityAssetObjectReference {
+            file_path: "level0".into(),
+            path_id: 12,
+        };
+        let graph = reconstruction_analysis::UnityAssetGraph {
+            files: Vec::new(),
+            objects: Vec::new(),
+            dependencies: Vec::new(),
+            object_dependencies: Vec::new(),
+            game_objects: vec![reconstruction_analysis::UnityGameObjectHierarchyNode {
+                file_path: "level0".into(),
+                path_id: 34,
+                transform: Some(reference.clone()),
+                components: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+                name: Some("Root".into()),
+                layer: Some(0),
+                tag: Some("Untagged".into()),
+                active: Some(true),
+                scene_file: Some("level0".into()),
+                local_position: Some([1.0, 2.0, 3.0]),
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: Some([1.0, 1.0, 1.0]),
+            }],
+            components: Vec::new(),
+            scene_roots: vec![reconstruction_analysis::UnitySceneRootNode {
+                scene_file: "level0".into(),
+                scene_roots_path_id: 77,
+                root_transforms: vec![reference],
+                root_game_objects: vec![reconstruction_analysis::UnityAssetObjectReference {
+                    file_path: "level0".into(),
+                    path_id: 34,
+                }],
+                unresolved_roots: Vec::new(),
+            }],
+            prefab_instances: Vec::new(),
+            resources: Vec::new(),
+            hierarchy_warnings: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let exported = build_unity_scene_export(&graph);
+        assert_eq!(exported["scenes"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["scenes"][0]["roots"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["scenes"][0]["game_objects"][0]["name"], "Root");
+        assert_eq!(exported["game_objects_count"].as_u64(), None);
+        assert_eq!(exported["game_object_count"], 1);
     }
 
     #[test]
