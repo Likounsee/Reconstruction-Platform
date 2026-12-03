@@ -1,0 +1,201 @@
+# Architecture technique de référence
+
+Version : 0.1.0  
+Statut : base de conception pour la V1  
+Langage : Rust Edition 2024  
+Plateformes : Windows et Linux
+
+## 1. Objectif et principes
+
+Reconstruction Platform analyse une installation de jeu PC appartenant à l'utilisateur et produit une reconstruction locale jouable, indépendante de l'installation originale après reconstruction. Elle vise progressivement les jeux PC compatibles, quel que soit leur moteur, sans annoncer une compatibilité avant analyse et validation.
+
+Principes non négociables :
+
+- Le jeu original reste intact pendant l'analyse et la reconstruction.
+- Les reconstructions sont produites dans un espace temporaire, validées, puis activées atomiquement lorsque le système de fichiers le permet.
+- Une reconstruction active reste utilisable si une mise à jour échoue.
+- Classic et Enhanced sont deux modes d'une même reconstruction et partagent le gameplay et la progression. Le changement de mode demande un redémarrage.
+- Les ressources propriétaires restent sur le PC de l'utilisateur et ne sont pas publiées dans les dépôts de Playbooks.
+- Aucun contournement de DRM, d'anti-cheat ou de protection d'accès.
+- Les entrées, archives, Footprints, Playbooks et plugins communautaires sont non fiables.
+- Une fonctionnalité n'est annoncée comme terminée qu'après tests et validation.
+- GhostEngine est un backend possible. La V1 cible son interface native 2D ; le rendu 3D est ultérieur et ne bloque pas la V1.
+- L'application native vise moins de 50 Mo. Pas d'Electron, Chromium, WebView2 ou Tauri.
+
+## 2. Vue d'ensemble
+
+Le workspace Rust contient les bibliothèques métier, les adaptateurs et les applications.
+
+Couches :
+
+1. Applications : desktop natif, CLI, services du catalogue.
+2. Orchestration : cas d'utilisation, pipeline, scheduler.
+3. Domaine : jeux, installations, versions, ressources, analyses, reconstructions, instances, états.
+4. Analyse et reconstruction : détection, décodage, modèle intermédiaire, assets, scripts, gameplay, validation.
+5. Écosystème : Footprints, Playbooks, profils, moteurs, plugins.
+6. Infrastructure : SQLite, cache, artefacts, fichiers, GitHub, sauvegardes.
+7. Système : Windows/Linux, cryptographie, diagnostics.
+
+Les crates métier ne dépendent pas de l'interface desktop, de GitHub ou d'un backend graphique concret. Les intégrations passent par des traits et des adaptateurs versionnés.
+
+## 3. Modèle de domaine
+
+Entités principales :
+
+- Game : identité stable d'un jeu.
+- GameInstallation : emplacement d'une installation originale détectée ou ajoutée manuellement.
+- GameVersion : version/édition identifiée.
+- GameFile : fichier inventorié avec taille, chemin relatif, empreinte et classification.
+- GameAnalysis : résultats, preuves, incertitudes et dépendances découvertes.
+- EngineDescriptor / EngineComponent : moteur et capacités de ses composants.
+- EngineProfile : combinaison validée de backends et composants.
+- SourceFootprint : connaissances d'un moteur/format source et de ses versions.
+- TargetFootprint : capacités et contraintes du runtime cible.
+- Playbook : procédure déclarative, versionnée et testable.
+- Reconstruction : résultat technique d'une reconstruction.
+- ReconstructionInstance : installation concrète sur une machine.
+- BuildJob / BuildStep : tâche, état, dépendances et checkpoints.
+- Artifact : sortie immuable identifiée par empreinte et provenance.
+- TestReport : preuves de validation et limitations.
+- Save / SyncJob : sauvegarde chiffrée et synchronisation.
+- Plugin : extension déclarative avec permissions minimales.
+
+Les identifiants sont opaques et stables. Les chemins locaux ne servent jamais d'identifiants permanents. Les versions des schémas sont explicites.
+
+## 4. Pipeline de reconstruction
+
+1. Discovery : détecter Steam, Epic, GOG et installations autonomes ; permettre l'ajout manuel.
+2. Snapshot : inventorier les fichiers, calculer SHA-256 et détecter les changements.
+3. Eligibility : écarter les titres nécessitant un contournement de DRM/anti-cheat ou incompatibles avec les règles du projet.
+4. Analysis : identifier moteurs, versions, formats, ressources, scripts, scènes, dépendances et systèmes.
+5. Decode : décoder les formats accessibles légalement avec limites de ressources.
+6. Normalize : convertir les données comprises en Normalized Game Model indépendant du moteur.
+7. Reconstruct : produire ressources, comportements et gameplay avec le profil sélectionné.
+8. Validate : tests d'intégrité, fonctionnalités, comportement, visuel/audio et stabilité.
+9. Stage : préparer le résultat dans un répertoire distinct.
+10. Activate : bascule validée, en préservant l'installation active précédente et le rollback.
+
+Chaque étape est idempotente lorsque possible et enregistre ses entrées, versions d'outils, paramètres, sorties, erreurs et checkpoints. Une sortie de processus positive ne suffit pas à valider une étape.
+
+## 5. Analyse et modèle intermédiaire
+
+Le Game Analyzer identifie les formats à partir de signatures, structures, métadonnées et relations, pas uniquement des extensions. Toute découverte porte une provenance et un niveau de confiance. Les inconnues sont représentées explicitement.
+
+Le Normalized Game Model couvre progressivement :
+
+- World, Scene, Entity, Component.
+- Transform, Mesh, Material, Texture, Shader.
+- Skeleton, Animation, AudioEvent.
+- ScriptBehavior, StateMachine, GameEvent.
+- PhysicsBody, GameplaySystem, UIElement.
+- Localization, SaveSchema, Dependency.
+
+Le modèle conserve les données source utiles, les relations, les métadonnées et les limites connues. Il ne fabrique pas les données absentes.
+
+## 6. Asset, scripts et gameplay
+
+Asset Pipeline : textures, matériaux, maillages, squelettes, animations, scènes, audio, polices, shaders et UI. Les convertisseurs déclarent formats supportés, limites, versions et déterminisme. Cache adressé par contenu et paramètres complets.
+
+Script Reconstruction : analyse statique, représentation comportementale, génération Rust quand cela est fiable, sinon réimplémentation ou adaptation runtime. Les comportements sont validés par scénarios et traces. Une traduction syntaxique seule n'est pas considérée comme une reconstruction.
+
+Gameplay Runtime : monde, entités, physique, personnages, combat, inventaire, quêtes, dialogues, IA, événements, UI, audio, sauvegardes et localisation. Les systèmes déclarent leurs capacités et dépendances et ne dépendent pas directement du rendu.
+
+Fidélité par élément : identique, équivalent fonctionnel, approximatif, non reproduit ou inconnu. Les bugs qui constituent une mécanique peuvent être préservés ; les autres peuvent être corrigés sans altérer intentionnellement le gameplay.
+
+## 7. Backends et profils
+
+Un EngineBackend déclare son identifiant, sa version, ses capacités et ses contraintes. Il reçoit le modèle normalisé et produit des artefacts. Un profil est déclaratif, versionné et vérifié avant toute reconstruction.
+
+Les capacités obligatoires manquantes bloquent le démarrage. Les capacités facultatives peuvent être fournies par un composant compatible. Les moteurs externes peuvent compléter GhostEngine. Le changement de backend après reconstruction implique une migration/reconstruction contrôlée, pas un simple changement de configuration.
+
+Classic et Enhanced partagent le modèle, le gameplay, la progression et les sauvegardes. Seules les couches de présentation et ressources explicitement autorisées diffèrent. Enhanced ne modifie pas automatiquement la physique ou les règles du jeu.
+
+## 8. Footprints et Playbooks
+
+Footprints décrivent moteurs, versions, formats, systèmes, comportements observés, contraintes et preuves. Ils sont versionnés par version de moteur et mis à jour avec provenance.
+
+Playbooks décrivent des opérations déclaratives, entrées/sorties, paramètres, outils, dépendances, limites, tests, compatibilité, historique et provenance. Ils ne contiennent pas d'assets propriétaires, de code protégé ou de secrets.
+
+Statuts : Incompatible, Experimental, Functional, Certified. Les statuts Official/Community sont distincts du niveau de fonctionnalité. La certification officielle exige une revue humaine. Les Playbooks communautaires restent des alternatives clairement identifiées ; aucun remplacement silencieux d'un Playbook officiel.
+
+## 9. Plugins et confiance
+
+Les plugins déclarent version API, capacités, permissions, formats, limites et empreintes. L'exécution est isolée ; WASM avec hôtes limités est la cible initiale à évaluer. Aucun plugin communautaire ne s'exécute avec les privilèges du cœur. Le chargement, l'accès fichiers, réseau, processus, CPU et mémoire sont contrôlés.
+
+Les archives, Footprints, Playbooks, outils et artefacts sont non fiables jusqu'à validation. Les parsers imposent limites de taille, profondeur, allocations et temps. Les workflows de contributions ne reçoivent aucun secret d'écriture. La validation automatique ne remplace jamais l'approbation humaine.
+
+## 10. Stockage local
+
+SQLite contient métadonnées, index, états, relations, historique et checkpoints ; les gros fichiers sont stockés à part. Transactions et migrations versionnées. Les fichiers sont adressés par empreinte et manifestes de provenance.
+
+Arborescence logique :
+
+- config/ : paramètres et profils.
+- database/ : base locale.
+- cache/tools, downloads, temporary, artifacts.
+- knowledge/footprints et playbooks.
+- games/{game}/reconstructions/{reconstruction}/common, classic, enhanced.
+- games/{game}/instances/{instance}.
+- games/{game}/saves.
+- plugins/, logs/, reports/.
+
+Le cache est adressé par contenu et inclut hash d'entrée, version d'outil, paramètres et format de sortie. Nettoyage sûr : aucun artefact référencé ou utilisé ne peut être supprimé.
+
+## 11. Sauvegardes et cryptographie
+
+Les sauvegardes sont toujours conservées localement et chiffrées avant écriture persistante ou synchronisation. GhostSave v1 existant (ChaCha20-Poly1305) reste lisible ; toute évolution de format utilise une nouvelle version et une migration testée.
+
+Direction cible : clé commune à une reconstruction, clé par instance et clé aléatoire par sauvegarde, avec enveloppe de clé et AEAD. Les instances d'une même reconstruction doivent pouvoir lire les mêmes sauvegardes. La clé commune distribuée aux clients peut être extraite : ce mécanisme protège les données au repos, pas contre un utilisateur déterminé ni contre la triche. Aucun secret codé en dur. Nonces uniques, contexte authentifié, limites de décompression, rotation/versionnement et gestionnaire sécurisé de clés OS.
+
+Synchronisation GitHub automatique ou manuelle. Si le service est indisponible, les sauvegardes locales continuent. En conflit, conserver les deux versions et demander à l'utilisateur. Pas d'écrasement silencieux. Le stockage utilise des objets chiffrés versionnés et une rétention bornée, pas un historique Git illimité.
+
+## 12. Identité, catalogue et GitHub
+
+GitHub est le fournisseur d'identité initial. Le scope de connexion est distinct de l'autorisation de sauvegarde. Aucun accès général aux dépôts n'est demandé pour l'identité seule. Jetons stockés via le coffre-fort OS.
+
+Dépôts officiels : Footprints, Playbooks certifiés, outils et références. Dépôt communautaire : contributions et analyses. Catalogue public : recherche par jeu/version/moteur/compatibilité/statut/historique. Les utilisateurs analysent localement et soumettent avec consentement. Les assets et binaires propriétaires ne sont pas distribués.
+
+L'API catalogue est versionnée. Les profils GitHub publics sont facultatifs. Pas de commentaires, notes ou abonnements requis pour la V1.
+
+## 13. Exécution locale et cloud
+
+Une reconstruction principale à la fois sur le PC. Les tâches cloud indépendantes peuvent s'exécuter en parallèle si le PC est disponible. Le scheduler gère dépendances, priorités, ressources, checkpoints et reprises.
+
+GitHub Actions est un worker éphémère limité, non une capacité de calcul illimitée. Vérifier quotas, coûts, durée, taille des artefacts et disponibilité. Ne pas envoyer automatiquement les fichiers originaux du jeu. Transferts minimaux, chiffrés lorsque nécessaires et autorisés. Nettoyage garanti même après échec.
+
+Profils : performance maximale, équilibré, personnalisé CPU/RAM/GPU. Reprise après interruption à partir d'artefacts vérifiés.
+
+## 14. Validation et activation
+
+Niveaux : intégrité technique, fonctionnalité, jouabilité, fidélité, validation approfondie. Les rapports indiquent les éléments testés, les résultats, la configuration, les preuves et les limitations.
+
+Activation uniquement après validation configurée. Le résultat est d'abord préparé en staging. L'activation utilise une opération sûre pour le système de fichiers, avec journal de récupération et rollback. Une panne ne doit pas rendre l'installation active inutilisable.
+
+## 15. Diagnostics et télémétrie
+
+Les logs structurés contiennent task_id, étape, code stable, gravité, versions, durée et références d'artefacts. Aucun secret, jeton, clé ou donnée personnelle inutile. Les rapports communautaires sont strictement opt-in, prévisualisés et minimisés. Aucun envoi automatique après crash.
+
+## 16. Tests et qualité
+
+- Unitaires pour chaque crate.
+- Intégration entre crates et contrats.
+- Fixtures légales et documentées pour les formats.
+- Fuzzing des parseurs et conteneurs.
+- Tests de limites mémoire, taille, compression et chemins.
+- Tests Windows et Linux.
+- Tests de reprise, rollback et interruption.
+- Tests différentiels de comportements.
+- Benchmarks avec mesures reproductibles.
+- CI format, clippy, tests, builds cibles et vérification de dépendances.
+
+Aucun statut Certified sans revue humaine et rapport de validation.
+
+## 17. Découpage de développement
+
+V1 fondations : domaine, scanner, inventaire SHA-256, détection de moteurs/formats, Footprints/Playbooks, gestionnaire d'outils, extracteurs légaux, modèle normalisé, pipeline d'assets, CLI, interface native 2D, staging et tests.
+
+V2 reconstruction : scripts, gameplay, backends, profils, fidélité Classic/Enhanced, validations avancées.
+
+V3 écosystème : synchronisation cloud, catalogue, dépôts officiels/communautaires, plugins, certification et optimisation multi-configuration.
+
+Les décisions encore ouvertes (format définitif du modèle normalisé, stratégie de conversion des sauvegardes entre versions, fournisseur de runtime et limites exactes cloud) restent derrière des interfaces versionnées et ne bloquent pas les fondations.
