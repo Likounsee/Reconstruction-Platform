@@ -2070,6 +2070,7 @@ mod tests {
                 unresolved_roots: Vec::new(),
             }],
             prefab_instances: Vec::new(),
+            prefab_object_mappings: Vec::new(),
             resources: Vec::new(),
             hierarchy_warnings: Vec::new(),
             warnings: Vec::new(),
@@ -2105,6 +2106,7 @@ mod tests {
                 added_game_objects: Vec::new(), removed_components: Vec::new(),
                 removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
             }],
+            prefab_object_mappings: Vec::new(),
             resources: Vec::new(), hierarchy_warnings: Vec::new(), warnings: Vec::new(),
         };
         let exported = build_unity_scene_export(&graph);
@@ -2139,6 +2141,7 @@ mod tests {
                 added_game_objects: Vec::new(), removed_components: Vec::new(),
                 removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
             }],
+            prefab_object_mappings: Vec::new(),
             resources: Vec::new(), hierarchy_warnings: Vec::new(), warnings: Vec::new(),
         };
         let exported = build_unity_scene_export(&graph);
