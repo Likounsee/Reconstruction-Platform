@@ -7,6 +7,9 @@ pub use unity_serialized::{inspect_unity_serialized_file, read_unity_serialized_
 mod unity_payload;
 pub use unity_payload::{scan_unity_object_references, UnityObjectProperty, UnityObjectReference, UnityObjectReferenceScan, UnityPayloadError, UnityReferenceScan, UnityScalarValue};
 
+mod unity_texture;
+pub use unity_texture::{decode_unity_texture_rgba8, UnityTextureError};
+
 
 use serde::{Deserialize, Serialize};
 use std::{
