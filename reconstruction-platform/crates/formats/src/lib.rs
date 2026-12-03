@@ -2,7 +2,7 @@
 //! This crate never executes game data or attempts to defeat encryption/DRM.
 
 mod unity_serialized;
-pub use unity_serialized::{inspect_unity_serialized_file, MetadataEndianness, UnitySerializedFileError, UnitySerializedFileHeader};
+pub use unity_serialized::{inspect_unity_serialized_file, read_unity_serialized_objects, MetadataEndianness, UnitySerializedFileError, UnitySerializedFileHeader, UnitySerializedFileObjects, UnitySerializedObject, UnitySerializedType};
 
 
 use serde::{Deserialize, Serialize};
