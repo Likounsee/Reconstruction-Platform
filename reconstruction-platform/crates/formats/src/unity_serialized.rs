@@ -475,6 +475,7 @@ const MAX_SCRIPT_TYPES: usize = 100_000;
 const MAX_EXTERNAL_REFERENCES: usize = 100_000;
 const MAX_TYPE_TREE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TYPE_TREE_NODES: usize = 500_000;
+const MAX_OBJECT_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 const TYPE_TREE_BLOB_MAGIC: u32 = 0x7474_686d;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +544,8 @@ pub struct UnitySharedTypeTree {
     /// Zero means the blob is stored in an external TypeTree archive.
     pub serialized_size: u32,
     pub inline: bool,
+    /// Raw inline blob; retained without interpreting version-specific internals.
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,11 +1016,12 @@ pub fn read_unity_serialized_objects(
             if serialized_size as usize > MAX_TYPE_TREE_BYTES {
                 return Err(invalid("shared TypeTree blob exceeds the 16 MiB safety limit"));
             }
-            reader.skip(serialized_size as usize)?;
+            let data = reader.take(serialized_size as usize)?.to_vec();
             shared_type_trees.push(UnitySharedTypeTree {
                 content_hash,
                 serialized_size,
                 inline: serialized_size > 0,
+                data,
             });
         }
     }
@@ -1034,6 +1038,48 @@ pub fn read_unity_serialized_objects(
         shared_type_trees,
         metadata_bytes_consumed: reader.position(),
     })
+}
+
+/// Reads one indexed Unity object payload by its PathID. The API returns raw
+/// serialized bytes only; it does not execute scripts or interpret object data.
+pub fn read_unity_serialized_object_payload(
+    path: impl AsRef<Path>,
+    path_id: i64,
+) -> Result<Vec<u8>, UnitySerializedFileError> {
+    let path = path.as_ref();
+    let metadata = read_unity_serialized_objects(path)?;
+    let object = metadata.objects.iter().find(|object| object.path_id == path_id)
+        .ok_or_else(|| invalid(format!("object PathID {path_id} was not found")))?;
+    let size = usize::try_from(object.size)
+        .map_err(|_| invalid("object payload size does not fit this platform"))?;
+    if size > MAX_OBJECT_PAYLOAD_BYTES {
+        return Err(invalid(format!(
+            "object payload exceeds the {} MiB extraction limit",
+            MAX_OBJECT_PAYLOAD_BYTES / (1024 * 1024)
+        )));
+    }
+    let end = object.data_offset.checked_add(u64::from(object.size))
+        .ok_or_else(|| invalid("object payload range overflow"))?;
+
+    let mut file = File::open(path).map_err(|source| UnitySerializedFileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let actual_size = file.metadata().map_err(|source| UnitySerializedFileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?.len();
+    if end > actual_size {
+        return Err(invalid("object payload range exceeds the current file size"));
+    }
+    file.seek(SeekFrom::Start(object.data_offset)).map_err(|source| {
+        UnitySerializedFileError::Io { path: path.to_path_buf(), source }
+    })?;
+    let mut payload = vec![0_u8; size];
+    file.read_exact(&mut payload).map_err(|source| {
+        UnitySerializedFileError::Io { path: path.to_path_buf(), source }
+    })?;
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -1168,6 +1214,21 @@ mod object_table_tests {
     }
 
     #[test]
+    fn reads_raw_object_payload_by_path_id() {
+        let path = temp_file(&fixture(), "payload");
+        let payload = read_unity_serialized_object_payload(&path, 123).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(payload, b"DATA");
+    }
+
+    #[test]
+    fn rejects_unknown_object_path_id() {
+        let path = temp_file(&fixture(), "missing-payload");
+        assert!(read_unity_serialized_object_payload(&path, 999).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn rejects_object_payloads_outside_the_data_section() {
         let mut bytes = fixture();
         bytes[116..124].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -1292,6 +1353,7 @@ mod object_table_tests {
         assert_eq!(parsed.shared_type_trees.len(), 1);
         assert!(!parsed.shared_type_trees[0].inline);
         assert_eq!(parsed.shared_type_trees[0].content_hash, "66".repeat(16));
+        assert!(parsed.shared_type_trees[0].data.is_empty());
     }
 
     #[test]
