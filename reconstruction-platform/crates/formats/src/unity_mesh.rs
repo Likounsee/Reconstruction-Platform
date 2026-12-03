@@ -1162,7 +1162,10 @@ pub fn encode_unity_mesh_gltf_with_skin(
         let mut node = json!({
             "name": joint.name,
             "translation": joint.translation,
-            "rotation": joint.rotation,
+            "rotation": {
+                let norm = joint.rotation.iter().map(|value| value * value).sum::<f32>().sqrt();
+                joint.rotation.map(|value| value / norm)
+            },
             "scale": joint.scale
         });
         let children = skin.joints.iter().enumerate()
@@ -1203,12 +1206,15 @@ pub fn encode_unity_mesh_gltf_with_skin(
         .collect::<Vec<_>>();
     document["nodes"] = json!(nodes);
     document["scenes"][0]["nodes"] = json!(scene_roots);
-    document["skins"] = json!([{
+    let mut skin_document = json!({
         "name":skin.name,
         "joints":(0..skin.joints.len()).map(|index| first_joint_node + index).collect::<Vec<_>>(),
-        "skeleton":first_joint_node + skin.joints.iter().position(|joint| joint.parent.is_none()).unwrap_or(0),
         "inverseBindMatrices":matrix_accessor
-    }]);
+    });
+    if roots.len() == 1 {
+        skin_document["skeleton"] = json!(first_joint_node + roots[0]);
+    }
+    document["skins"] = json!([skin_document]);
     document["buffers"][0]["byteLength"] = json!(asset.binary.len());
     asset.json = serde_json::to_string_pretty(&document)
         .map_err(|error| UnityMeshError::Gltf(error.to_string()))?;
