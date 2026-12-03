@@ -2291,6 +2291,10 @@ mod tests {
             scene_file: None, local_position: Some([0.0, 1.0, 2.0]),
             local_rotation: Some([0.0, 0.0, 0.0, 1.0]), local_scale: Some([1.0, 1.0, 1.0]),
         };
+        let mut instance_game_object = game_object.clone();
+        instance_game_object.file_path = "level0".into();
+        instance_game_object.path_id = 30;
+        instance_game_object.transform = Some(Ref { file_path: "level0".into(), path_id: 31 });
         let prefab = Prefab {
             file_path: "level0".into(), path_id: 900,
             source_prefab: None, transform_parent: None,
@@ -2310,9 +2314,26 @@ mod tests {
             removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
-        let exported = build_unity_prefab_instance_export(&prefab, &[], &[game_object.clone()], &[], &[]);
+        let mappings = vec![
+            reconstruction_analysis::UnityPrefabObjectMapping {
+                instance_object: Ref { file_path: "level0".into(), path_id: 30 },
+                source_object: Ref { file_path: file.clone(), path_id: 20 },
+                prefab_instance: Ref { file_path: "level0".into(), path_id: 900 },
+                class_id: Some(1),
+            },
+            reconstruction_analysis::UnityPrefabObjectMapping {
+                instance_object: Ref { file_path: "level0".into(), path_id: 31 },
+                source_object: Ref { file_path: file.clone(), path_id: 21 },
+                prefab_instance: Ref { file_path: "level0".into(), path_id: 900 },
+                class_id: Some(4),
+            },
+        ];
+        let exported = build_unity_prefab_instance_export(
+            &prefab, &[], &[instance_game_object.clone()], &[], &mappings
+        );
         let overlays = exported["object_overlays"].as_array().unwrap();
         assert_eq!(overlays.len(), 2);
+        assert!(overlays.iter().all(|entry| entry["target"]["file_path"] == "level0"));
         let go = overlays.iter().find(|entry| entry["object_kind"] == "game_object").unwrap();
         assert_eq!(go["instance_state"]["name"], "Instance name");
         let transform = overlays.iter().find(|entry| entry["object_kind"] == "transform").unwrap();
