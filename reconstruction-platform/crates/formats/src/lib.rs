@@ -254,6 +254,19 @@ fn parse_unityfs_block_info(bytes: &[u8]) -> Result<(String, Vec<UnityFsBlock>, 
     Ok((hash, blocks, nodes))
 }
 
+fn unity_version_component(value: &str) -> Option<u32> {
+    let digits = value.chars().take_while(|character| character.is_ascii_digit()).collect::<String>();
+    if digits.is_empty() { None } else { digits.parse().ok() }
+}
+
+fn unity_engine_version_requires_alignment(version: &str) -> bool {
+    let mut components = version.split('.');
+    let Some(major) = components.next().and_then(unity_version_component) else { return false };
+    let Some(minor) = components.next().and_then(unity_version_component) else { return false };
+    let Some(patch) = components.next().and_then(unity_version_component) else { return false };
+    (major, minor, patch) >= (2019, 4, 15)
+}
+
 fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<FormatInspection, FormatError> {
     let signature = read_cstring(&mut file, path, "UnityFS")?;
     if signature != "UnityFS" {
@@ -273,7 +286,7 @@ fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<For
     let flags = read_u32_be(&mut file, path)?;
 
     let raw_header_end = file.stream_position().map_err(|e| io_error(path, e))?;
-    let aligned_header_end = if format_version >= 7 {
+    let aligned_header_end = if format_version >= 7 || unity_engine_version_requires_alignment(&engine_version) {
         raw_header_end.checked_add(15).ok_or_else(|| FormatError::InvalidHeader {
             format: "UnityFS", reason: "header alignment overflow".into(),
         })? & !15
@@ -624,9 +637,7 @@ mod tests {
         bytes.extend_from_slice(&compressed_size.to_be_bytes());
         bytes.extend_from_slice(&32_u32.to_be_bytes());
         bytes.extend_from_slice(&flags.to_be_bytes());
-        if version >= 7 {
-            while bytes.len() % 16 != 0 { bytes.push(0); }
-        }
+        while bytes.len() % 16 != 0 { bytes.push(0); }
         bytes.resize(bytes.len() + compressed_size as usize, 0);
         let len = bytes.len() as u64;
         let size_offset = 8 + 4 + 7 + 11;
@@ -646,6 +657,24 @@ mod tests {
         assert_eq!(header.actual_size, header.declared_size);
         assert_eq!(header.block_info_offset % 16, 0);
         assert!(!header.metadata_decoded);
+    }
+
+    #[test]
+    fn aligns_unityfs_version_six_when_engine_version_requires_it() {
+        let bytes = unityfs_fixture(6, 1, 12);
+        let path = temp_file("unityfs-v6-alignment", &bytes);
+        let result = inspect_container(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let FormatInspection::UnityFs(header) = result else { panic!("expected UnityFS") };
+        assert_eq!(header.aligned_header_end, 64);
+    }
+
+    #[test]
+    fn applies_unityfs_alignment_threshold_to_engine_version() {
+        assert!(!unity_engine_version_requires_alignment("2019.4.14f1"));
+        assert!(unity_engine_version_requires_alignment("2019.4.15f1"));
+        assert!(unity_engine_version_requires_alignment("2020.1.0f1"));
+        assert!(!unity_engine_version_requires_alignment("not-a-version"));
     }
 
     #[test]
