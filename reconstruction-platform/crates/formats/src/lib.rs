@@ -267,6 +267,20 @@ fn unity_engine_version_requires_alignment(version: &str) -> bool {
     (major, minor, patch) >= (2019, 4, 15)
 }
 
+fn unity_engine_uses_0x200_padding(version: &str) -> Option<bool> {
+    let mut components = version.split('.');
+    let major = components.next().and_then(unity_version_component)?;
+    let minor = components.next().and_then(unity_version_component)?;
+    let patch = components.next().and_then(unity_version_component)?;
+    Some(match major {
+        0..=2019 => true,
+        2020 => minor < 3 || (minor == 3 && patch < 34),
+        2021 => minor < 3 || (minor == 3 && patch < 2),
+        2022 => minor < 1 || (minor == 1 && patch < 1),
+        _ => false,
+    })
+}
+
 fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<FormatInspection, FormatError> {
     let signature = read_cstring(&mut file, path, "UnityFS")?;
     if signature != "UnityFS" {
@@ -334,9 +348,10 @@ fn inspect_unity_fs(path: &Path, mut file: File, actual_size: u64) -> Result<For
     if compression > 4 {
         warnings.push(format!("unknown block-table compression mode {compression}"));
     }
-    let ambiguous_or_encrypted = flags & 0x200 != 0 || flags & 0x400 != 0 || flags & 0x1000 != 0;
+    let legacy_padding_flag = flags & 0x200 != 0 && unity_engine_uses_0x200_padding(&engine_version) == Some(true);
+    let ambiguous_or_encrypted = (flags & 0x200 != 0 && !legacy_padding_flag) || flags & 0x400 != 0 || flags & 0x1000 != 0;
     if ambiguous_or_encrypted {
-        warnings.push("header advertises padding/encryption-related flags; block metadata was not decoded".into());
+        warnings.push("header advertises encryption or ambiguous padding flags; block metadata was not decoded".into());
     }
 
     let mut data_hash = None;
@@ -729,6 +744,48 @@ pub fn extract_godot_pck(
 
 
 
+
+fn decode_unityfs_lzma_block(compressed: &[u8], uncompressed_size: usize) -> Result<Vec<u8>, FormatError> {
+    use lzma_rust2::LzmaReader;
+    use std::io::Cursor;
+
+    const MAX_LZMA_DICTIONARY_BYTES: u32 = 128 * 1024 * 1024;
+    if compressed.len() < 5 {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "LZMA block is shorter than its five-byte properties header".into() });
+    }
+    let properties = compressed[0];
+    if properties >= 225 {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "LZMA properties byte is outside the valid range".into() });
+    }
+    let dictionary_size = u32::from_le_bytes(compressed[1..5].try_into().expect("fixed LZMA header length")).max(4096);
+    if dictionary_size > MAX_LZMA_DICTIONARY_BYTES {
+        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "LZMA dictionary exceeds the 128 MiB safety limit".into() });
+    }
+    let mut reader = LzmaReader::new_with_props(
+        Cursor::new(&compressed[5..]),
+        uncompressed_size as u64,
+        properties,
+        dictionary_size,
+        None,
+    ).map_err(|error| FormatError::InvalidHeader {
+        format: "UnityFS", reason: format!("invalid LZMA block properties: {error}"),
+    })?;
+    reader.set_relaxed_end_condition(false);
+    let mut output = Vec::new();
+    output.try_reserve_exact(uncompressed_size).map_err(|_| FormatError::InvalidHeader {
+        format: "UnityFS", reason: "unable to reserve LZMA output buffer".into(),
+    })?;
+    reader.read_to_end(&mut output).map_err(|error| FormatError::InvalidHeader {
+        format: "UnityFS", reason: format!("invalid LZMA block stream: {error}"),
+    })?;
+    if output.len() != uncompressed_size {
+        return Err(FormatError::InvalidHeader {
+            format: "UnityFS", reason: format!("LZMA block produced {} bytes, expected {uncompressed_size}", output.len()),
+        });
+    }
+    Ok(output)
+}
+
 fn safe_unityfs_relative_path(raw: &str) -> Result<PathBuf, FormatError> {
     if raw.is_empty() || raw.starts_with('/') || raw.starts_with('\\')
         || raw.contains('\\') || raw.contains(':') || raw.contains('\0') {
@@ -769,7 +826,7 @@ pub fn extract_unityfs(
     if !header.metadata_decoded {
         return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "block metadata is unavailable or protected".into() });
     }
-    if header.flags & 0x200 != 0 || header.flags & 0x400 != 0 || header.flags & 0x1000 != 0 {
+    if (header.flags & 0x200 != 0 && unity_engine_uses_0x200_padding(&header.engine_version) != Some(true)) || header.flags & 0x400 != 0 || header.flags & 0x1000 != 0 {
         return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "padding/encryption-related flags prevent safe extraction".into() });
     }
     if header.nodes.len() > options.max_files {
@@ -805,8 +862,8 @@ pub fn extract_unityfs(
             return Err(FormatError::InvalidHeader { format: "UnityFS", reason: "block exceeds the 256 MiB per-block safety limit".into() });
         }
         let mode = block.flags & 0x3f;
-        if !matches!(mode, 0 | 2 | 3) {
-            let name = match mode { 1 => "LZMA", 4 => "LZHAM", _ => "unknown" };
+        if !matches!(mode, 0 | 1 | 2 | 3) {
+            let name = match mode { 4 => "LZHAM", _ => "unknown" };
             return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("{name} block compression is not supported by this extractor") });
         }
         if mode == 0 && block.compressed_size != block.uncompressed_size {
@@ -830,9 +887,16 @@ pub fn extract_unityfs(
     let data_start = if header.block_info_at_end {
         header.aligned_header_end
     } else {
-        header.block_info_offset.checked_add(u64::from(header.compressed_blocks_info_size)).ok_or_else(|| FormatError::InvalidHeader {
+        let metadata_end = header.block_info_offset.checked_add(u64::from(header.compressed_blocks_info_size)).ok_or_else(|| FormatError::InvalidHeader {
             format: "UnityFS", reason: "data start offset overflow".into(),
-        })?
+        })?;
+        if header.flags & 0x200 != 0 {
+            metadata_end.checked_add(15).ok_or_else(|| FormatError::InvalidHeader {
+                format: "UnityFS", reason: "block data alignment overflow".into(),
+            })? & !15
+        } else {
+            metadata_end
+        }
     };
     let data_end = data_start.checked_add(total_compressed).ok_or_else(|| FormatError::InvalidHeader {
         format: "UnityFS", reason: "compressed data range overflow".into(),
@@ -855,16 +919,19 @@ pub fn extract_unityfs(
             source.seek(SeekFrom::Start(compressed_offset)).map_err(|error| io_error(bundle_path, error))?;
             source.read_exact(&mut compressed).map_err(|error| io_error(bundle_path, error))?;
             let mode = block.flags & 0x3f;
-            let decoded = if mode == 0 {
-                compressed
-            } else {
-                let mut output = vec![0_u8; uncompressed_len];
-                let written = lz4_flex::block::decompress_into(&compressed, &mut output)
-                    .map_err(|error| FormatError::InvalidHeader { format: "UnityFS", reason: format!("invalid LZ4 block {index}: {error}") })?;
-                if written != output.len() {
-                    return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("LZ4 block {index} output size mismatch") });
+            let decoded = match mode {
+                0 => compressed,
+                1 => decode_unityfs_lzma_block(&compressed, uncompressed_len)?,
+                2 | 3 => {
+                    let mut output = vec![0_u8; uncompressed_len];
+                    let written = lz4_flex::block::decompress_into(&compressed, &mut output)
+                        .map_err(|error| FormatError::InvalidHeader { format: "UnityFS", reason: format!("invalid LZ4 block {index}: {error}") })?;
+                    if written != output.len() {
+                        return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("LZ4 block {index} output size mismatch") });
+                    }
+                    output
                 }
-                output
+                _ => unreachable!("compression mode validated above"),
             };
             if decoded.len() != uncompressed_len {
                 return Err(FormatError::InvalidHeader { format: "UnityFS", reason: format!("block {index} decoded to an unexpected size") });
@@ -1003,6 +1070,18 @@ mod tests {
     }
 
     #[test]
+    fn interprets_unityfs_0x200_padding_flag_by_engine_version() {
+        assert_eq!(unity_engine_uses_0x200_padding("2019.4.8f1"), Some(true));
+        assert_eq!(unity_engine_uses_0x200_padding("2020.3.33f1"), Some(true));
+        assert_eq!(unity_engine_uses_0x200_padding("2020.3.34f1"), Some(false));
+        assert_eq!(unity_engine_uses_0x200_padding("2021.3.1f1"), Some(true));
+        assert_eq!(unity_engine_uses_0x200_padding("2021.3.2f1"), Some(false));
+        assert_eq!(unity_engine_uses_0x200_padding("2022.1.0f1"), Some(true));
+        assert_eq!(unity_engine_uses_0x200_padding("2022.1.1f1"), Some(false));
+        assert_eq!(unity_engine_uses_0x200_padding("unknown"), None);
+    }
+
+    #[test]
     fn applies_unityfs_alignment_threshold_to_engine_version() {
         assert!(!unity_engine_version_requires_alignment("2019.4.14f1"));
         assert!(unity_engine_version_requires_alignment("2019.4.15f1"));
@@ -1058,6 +1137,18 @@ mod tests {
     fn unityfs_extraction_fixture(payload: &[u8], compression_mode: u16, node_path: &str) -> Vec<u8> {
         let compressed = match compression_mode {
             0 => payload.to_vec(),
+            1 => {
+                use std::io::Write as _;
+                let options = lzma_rust2::LzmaOptions::with_preset(2);
+                let mut writer = lzma_rust2::LzmaWriter::new_no_header(Vec::new(), &options, true).unwrap();
+                let properties = writer.props();
+                writer.write_all(payload).unwrap();
+                let raw = writer.finish().unwrap();
+                let mut stream = vec![properties];
+                stream.extend_from_slice(&options.dict_size.to_le_bytes());
+                stream.extend_from_slice(&raw);
+                stream
+            }
             2 | 3 => lz4_flex::block::compress(payload),
             _ => panic!("unsupported test compression mode"),
         };
@@ -1094,8 +1185,8 @@ mod tests {
     }
 
     #[test]
-    fn extracts_raw_and_lz4_unityfs_nodes() {
-        for mode in [0_u16, 2, 3] {
+    fn extracts_raw_lzma_and_lz4_unityfs_nodes() {
+        for mode in [0_u16, 1, 2, 3] {
             let bundle = temp_file("unityfs-extract", &unityfs_extraction_fixture(b"DATA", mode, "assets/data.bin"));
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let output = std::env::temp_dir().join(format!("reconstruction-unityfs-output-{mode}-{nonce}"));
