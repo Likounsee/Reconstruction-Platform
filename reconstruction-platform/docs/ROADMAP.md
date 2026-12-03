@@ -63,7 +63,9 @@
 - [x] Décodage des quatre premiers poids et indices d'influence de skinning Unity (channels BlendWeight/BlendIndices) et export glTF JOINTS_0/WEIGHTS_0 avec normalisation des poids.
 - [x] Extraction et conservation des matrices Unity m_BindPose (16 composantes vérifiées par matrice) dans les extras du glTF et le manifeste ; leur raccordement aux nœuds de bones reste à faire.
 - [x] Export des références m_Bones/m_RootBone des SkinnedMeshRenderer vers les Transform et GameObjects de scène ; les cibles non résolues ou ambiguës restent explicitement qualifiées.
-- [ ] Nœuds de squelette, liaison glTF skin/inverseBindMatrices, influences supplémentaires, blend shapes, formats Mesh compressés et validation sur des jeux Unity réels.
+- [x] Encodeur glTF de skin au niveau bibliothèque : hiérarchie de joints, normalisation des quaternions, validation des indices JOINTS_0, contrôle des cycles et export MAT4 inverseBindMatrices avec conversion row-major Unity vers column-major glTF.
+- [ ] Résolution scène→squelette et raccordement de l'encodeur au CLI export-unity-meshes ; gestion des références de bones ambiguës/non résolues.
+- [ ] Influences supplémentaires, blend shapes, formats Mesh compressés et validation sur des jeux Unity réels.
 - [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
 - [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
 - [x] Extraction des propriétés Material Unity (couleurs, floats, noms de slots), approximation PBR (base color, metallic, roughness, émission, alpha cutoff), conservation des propriétés originales et association des slots MeshRenderer/SkinnedMeshRenderer aux Materials.
