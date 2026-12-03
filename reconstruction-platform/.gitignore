@@ -1,0 +1,6 @@
+/target
+*.ghostsave
+.cache/
+Cache/
+Tools/
+*.tmp
