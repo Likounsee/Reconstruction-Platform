@@ -1,0 +1,377 @@
+//! Bounded, read-only disassembly of x86 and x86-64 executable code.
+//!
+//! Function boundaries are taken from object symbols when available. Stripped
+//! binaries fall back to the executable entry point; this is deliberately not
+//! presented as complete function recovery.
+
+use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter, OpKind};
+use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
+use serde::Serialize;
+use std::{fs, io::Read, path::Path};
+use thiserror::Error;
+
+pub const MAX_BINARY_SIZE: u64 = 512 * 1024 * 1024;
+pub const MAX_CODE_SECTION_SIZE: usize = 128 * 1024 * 1024;
+pub const MAX_FUNCTIONS: usize = 4096;
+pub const MAX_FUNCTION_BYTES: usize = 1024 * 1024;
+pub const MAX_INSTRUCTIONS: usize = 1_000_000;
+const DEFAULT_MAX_INSTRUCTIONS: usize = 100_000;
+
+#[derive(Debug, Error)]
+pub enum DisassemblyError {
+    #[error("cannot read executable: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("executable exceeds the inspection limit ({limit} bytes; got {actual})")]
+    TooLarge { limit: u64, actual: u64 },
+    #[error("malformed or unsupported executable: {0}")]
+    Parse(String),
+    #[error("architecture is not supported by this disassembler: {0}")]
+    UnsupportedArchitecture(String),
+    #[error("executable contains no readable code sections")]
+    NoCodeSections,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DisassembledInstruction {
+    pub address: u64,
+    pub size: u8,
+    pub bytes: String,
+    pub mnemonic: String,
+    pub operands: String,
+    pub flow: String,
+    pub branch_target: Option<u64>,
+    pub valid: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DisassembledFunction {
+    pub name: String,
+    pub section: String,
+    pub address: u64,
+    pub declared_size: Option<u64>,
+    pub recovered_from: String,
+    pub instructions: Vec<DisassembledInstruction>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DisassemblyReport {
+    pub path: String,
+    pub format: String,
+    pub architecture: String,
+    pub bitness: u32,
+    pub entry_point: u64,
+    pub functions: Vec<DisassembledFunction>,
+    pub decoded_instructions: usize,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct FunctionCandidate {
+    name: String,
+    address: u64,
+    declared_size: Option<u64>,
+    recovered_from: String,
+}
+
+fn decode_x86(
+    bitness: u32,
+    code: &[u8],
+    address: u64,
+    instruction_budget: usize,
+) -> (Vec<DisassembledInstruction>, bool) {
+    let mut decoder = Decoder::with_ip(bitness, code, address, DecoderOptions::NONE);
+    let mut formatter = IntelFormatter::new();
+    let mut instructions = Vec::new();
+    let mut formatted = String::new();
+
+    while decoder.can_decode() && instructions.len() < instruction_budget {
+        let instruction = decoder.decode();
+        let size = instruction.len();
+        if size == 0 {
+            break;
+        }
+
+        formatted.clear();
+        formatter.format(&instruction, &mut formatted);
+        let start = instruction.ip();
+        let offset = start.saturating_sub(address) as usize;
+        let end = offset.saturating_add(size).min(code.len());
+        let raw = code.get(offset..end).unwrap_or_default();
+        let branch_target = match instruction.op0_kind() {
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                Some(instruction.near_branch_target())
+            }
+            _ => None,
+        };
+        let mut parts = formatted.splitn(2, char::is_whitespace);
+        let mnemonic = parts.next().unwrap_or_default().to_owned();
+        let operands = parts.next().unwrap_or_default().trim().to_owned();
+
+        instructions.push(DisassembledInstruction {
+            address: start,
+            size: size as u8,
+            bytes: raw.iter().map(|byte| format!("{byte:02X}")).collect(),
+            mnemonic,
+            operands,
+            flow: format!("{:?}", instruction.flow_control()),
+            branch_target,
+            valid: !instruction.is_invalid(),
+        });
+    }
+
+    let truncated = decoder.can_decode();
+    (instructions, truncated)
+}
+
+/// Disassemble an executable from disk without loading or executing it.
+pub fn disassemble_binary(
+    path: impl AsRef<Path>,
+    max_instructions: usize,
+) -> Result<DisassemblyReport, DisassemblyError> {
+    let path = path.as_ref();
+    let metadata = fs::metadata(path)?;
+    if metadata.len() > MAX_BINARY_SIZE {
+        return Err(DisassemblyError::TooLarge {
+            limit: MAX_BINARY_SIZE,
+            actual: metadata.len(),
+        });
+    }
+
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BINARY_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BINARY_SIZE {
+        return Err(DisassemblyError::TooLarge {
+            limit: MAX_BINARY_SIZE,
+            actual: bytes.len() as u64,
+        });
+    }
+    disassemble_binary_bytes(path.display().to_string(), &bytes, max_instructions)
+}
+
+/// Disassemble x86/x86-64 code from a PE, ELF or Mach-O executable in memory.
+pub fn disassemble_binary_bytes(
+    display_path: impl Into<String>,
+    bytes: &[u8],
+    max_instructions: usize,
+) -> Result<DisassemblyReport, DisassemblyError> {
+    if bytes.len() as u64 > MAX_BINARY_SIZE {
+        return Err(DisassemblyError::TooLarge {
+            limit: MAX_BINARY_SIZE,
+            actual: bytes.len() as u64,
+        });
+    }
+    let file = object::File::parse(bytes)
+        .map_err(|error| DisassemblyError::Parse(error.to_string()))?;
+    let architecture = format!("{:?}", file.architecture());
+    let bitness = match file.architecture() {
+        object::Architecture::I386 => 32,
+        object::Architecture::X86_64 => 64,
+        other => {
+            return Err(DisassemblyError::UnsupportedArchitecture(format!("{other:?}")));
+        }
+    };
+    if !file.is_little_endian() {
+        return Err(DisassemblyError::UnsupportedArchitecture(format!(
+            "{architecture} big-endian"
+        )));
+    }
+
+    let instruction_limit = max_instructions.clamp(1, MAX_INSTRUCTIONS);
+    let entry_point = file.entry();
+    let mut code_sections = Vec::new();
+    for section in file.sections() {
+        if section.kind() != SectionKind::Text {
+            continue;
+        }
+        let data = section
+            .data()
+            .map_err(|error| DisassemblyError::Parse(error.to_string()))?;
+        if data.is_empty() {
+            continue;
+        }
+        if data.len() > MAX_CODE_SECTION_SIZE {
+            continue;
+        }
+        code_sections.push((
+            section.name().unwrap_or("<unnamed>").to_owned(),
+            section.address(),
+            data,
+        ));
+    }
+    if code_sections.is_empty() {
+        return Err(DisassemblyError::NoCodeSections);
+    }
+
+    let mut functions = Vec::new();
+    let mut limitations = Vec::new();
+    let mut remaining_instructions = instruction_limit;
+
+    for (section_name, section_address, section_data) in &code_sections {
+        if remaining_instructions == 0 || functions.len() >= MAX_FUNCTIONS {
+            break;
+        }
+        let section_end = section_address.saturating_add(section_data.len() as u64);
+        let mut candidates = Vec::new();
+
+        for symbol in file.symbols() {
+            if symbol.kind() != SymbolKind::Text || symbol.is_undefined() {
+                continue;
+            }
+            let address = symbol.address();
+            if address < *section_address || address >= section_end {
+                continue;
+            }
+            let name = symbol.name().unwrap_or("<unnamed-function>").to_owned();
+            candidates.push(FunctionCandidate {
+                name,
+                address,
+                declared_size: (symbol.size() > 0).then_some(symbol.size()),
+                recovered_from: "symbol_table".to_owned(),
+            });
+        }
+
+        candidates.sort_by_key(|candidate| candidate.address);
+        candidates.dedup_by(|left, right| {
+            if left.address == right.address {
+                if left.name.len() < right.name.len() {
+                    left.name = right.name.clone();
+                }
+                left.declared_size = left.declared_size.or(right.declared_size);
+                true
+            } else {
+                false
+            }
+        });
+
+        if entry_point >= *section_address
+            && entry_point < section_end
+            && !candidates.iter().any(|candidate| candidate.address == entry_point)
+        {
+            candidates.push(FunctionCandidate {
+                name: "<entry-point>".to_owned(),
+                address: entry_point,
+                declared_size: None,
+                recovered_from: "executable_entry_point".to_owned(),
+            });
+            candidates.sort_by_key(|candidate| candidate.address);
+        }
+
+        if candidates.is_empty() {
+            limitations.push(format!(
+                "section {section_name} has no function symbols or entry point; it was not linearly decoded"
+            ));
+            continue;
+        }
+
+        for index in 0..candidates.len() {
+            if remaining_instructions == 0 || functions.len() >= MAX_FUNCTIONS {
+                break;
+            }
+            let candidate = &candidates[index];
+            let next_symbol = candidates.get(index + 1).map(|next| next.address);
+            let inferred_end = next_symbol.unwrap_or(section_end);
+            let end_address = candidate
+                .declared_size
+                .and_then(|size| candidate.address.checked_add(size))
+                .unwrap_or(inferred_end)
+                .min(section_end);
+            if end_address <= candidate.address {
+                continue;
+            }
+
+            let start_offset = (candidate.address - section_address) as usize;
+            let available = (end_address - candidate.address) as usize;
+            let function_size = available.min(MAX_FUNCTION_BYTES);
+            let code = &section_data[start_offset..start_offset + function_size];
+            let (instructions, decoder_truncated) = decode_x86(
+                bitness,
+                code,
+                candidate.address,
+                remaining_instructions,
+            );
+            remaining_instructions = remaining_instructions.saturating_sub(instructions.len());
+            if instructions.is_empty() {
+                continue;
+            }
+            let truncated = decoder_truncated || function_size < available;
+            functions.push(DisassembledFunction {
+                name: candidate.name.clone(),
+                section: section_name.clone(),
+                address: candidate.address,
+                declared_size: candidate.declared_size,
+                recovered_from: candidate.recovered_from.clone(),
+                instructions,
+                truncated,
+            });
+        }
+    }
+
+    if functions.is_empty() {
+        limitations.push("no function could be decoded from available symbols or the entry point".to_owned());
+    }
+    if remaining_instructions == 0 {
+        limitations.push(format!(
+            "instruction output capped at {instruction_limit} instructions"
+        ));
+    }
+    if functions.len() == MAX_FUNCTIONS {
+        limitations.push(format!("function output capped at {MAX_FUNCTIONS} functions"));
+    }
+    if !file.symbols().any(|symbol| symbol.kind() == SymbolKind::Text && !symbol.is_undefined()) {
+        limitations.push("no function symbols found; only the executable entry point can be used as a fallback".to_owned());
+    }
+    limitations.push("symbol-derived function boundaries are best-effort; optimized, stripped, obfuscated and hand-written code may not expose complete function boundaries".to_owned());
+    limitations.push("only little-endian x86 and x86-64 are decoded in this version; ARM, ARM64, MIPS and other architectures are not yet supported".to_owned());
+    limitations.push("linear decoding can interpret embedded data as instructions; control-flow analysis and recursive traversal are future stages".to_owned());
+
+    let decoded_instructions = functions.iter().map(|function| function.instructions.len()).sum();
+    Ok(DisassemblyReport {
+        path: display_path.into(),
+        format: format!("{:?}", file.format()),
+        architecture,
+        bitness,
+        entry_point,
+        functions,
+        decoded_instructions,
+        limitations,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_x86_64_instructions_and_direct_branch_targets() {
+        // push rbp; mov rbp,rsp; call next; pop rbp; ret
+        let code = [0x55, 0x48, 0x89, 0xE5, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x5D, 0xC3];
+        let (instructions, truncated) = decode_x86(64, &code, 0x1400, 100);
+        assert!(!truncated);
+        assert_eq!(instructions.len(), 5);
+        assert_eq!(instructions[0].mnemonic, "push");
+        assert_eq!(instructions[1].mnemonic, "mov");
+        assert_eq!(instructions[2].mnemonic, "call");
+        assert_eq!(instructions[2].branch_target, Some(0x1409));
+        assert_eq!(instructions[4].mnemonic, "ret");
+        assert!(instructions.iter().all(|instruction| instruction.valid));
+    }
+
+    #[test]
+    fn decodes_32_bit_x86_and_respects_instruction_budget() {
+        let code = [0x90, 0x90, 0xC3];
+        let (instructions, truncated) = decode_x86(32, &code, 0x1000, 2);
+        assert_eq!(instructions.len(), 2);
+        assert!(truncated);
+        assert_eq!(instructions[0].mnemonic, "nop");
+    }
+
+    #[test]
+    fn invalid_opcodes_are_reported_without_panicking() {
+        let code = [0x0F, 0x0B, 0xC3]; // ud2; ret
+        let (instructions, _) = decode_x86(64, &code, 0x2000, 10);
+        assert_eq!(instructions.len(), 2);
+        assert_eq!(instructions[0].mnemonic, "ud2");
+    }
+}
