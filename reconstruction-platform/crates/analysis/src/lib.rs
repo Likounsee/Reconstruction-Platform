@@ -195,6 +195,186 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
     matches
 }
 
+
+/// A parsed Unity SerializedFile found inside a game installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityAssetFileNode {
+    pub path: String,
+    pub unity_version: String,
+    pub target_platform: i32,
+    pub object_count: usize,
+    pub type_count: usize,
+    pub external_reference_count: usize,
+}
+
+/// An indexed object. Payload bytes remain in the original file until explicitly extracted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityAssetObjectNode {
+    pub file_path: String,
+    pub path_id: i64,
+    pub class_id: Option<i32>,
+    pub type_index: i32,
+    pub payload_offset: u64,
+    pub payload_size: u32,
+}
+
+/// A dependency declared by a SerializedFile external-reference table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityAssetFileDependency {
+    pub source_file: String,
+    pub target_path: String,
+    pub guid: String,
+    pub reference_type: i32,
+    pub resolved_target: Option<String>,
+}
+
+/// Deterministic file/object index for Unity builds. This is a file dependency
+/// graph, not yet a complete object-level PPtr graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityAssetGraph {
+    pub files: Vec<UnityAssetFileNode>,
+    pub objects: Vec<UnityAssetObjectNode>,
+    pub dependencies: Vec<UnityAssetFileDependency>,
+    pub warnings: Vec<String>,
+}
+
+const MAX_UNITY_GRAPH_FILES: usize = 100_000;
+const MAX_UNITY_GRAPH_OBJECTS: usize = 2_000_000;
+
+fn normalize_asset_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .to_ascii_lowercase()
+}
+
+fn is_unity_serialized_candidate(path: &str) -> bool {
+    let normalized = normalize_asset_path(path);
+    let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    matches!(
+        Path::new(name).extension().and_then(|value| value.to_str()),
+        Some("assets" | "asset" | "sharedassets")
+    ) || matches!(name, "globalgamemanagers" | "maindata" | "level0")
+}
+
+/// Build a deterministic index of Unity SerializedFiles from a previously
+/// scanned installation. Unrecognized or unsupported files are reported as
+/// warnings and never treated as successfully parsed assets.
+pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
+    let mut files = Vec::new();
+    let mut objects = Vec::new();
+    let mut dependencies = Vec::new();
+    let mut warnings = Vec::new();
+    let mut candidates = inventory.entries.iter()
+        .filter(|entry| is_unity_serialized_candidate(&entry.relative_path))
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| {
+        normalize_asset_path(&a.relative_path).cmp(&normalize_asset_path(&b.relative_path))
+    });
+
+    if candidates.len() > MAX_UNITY_GRAPH_FILES {
+        warnings.push(format!(
+            "Unity SerializedFile candidate count {} exceeds the {} file limit; remaining candidates were skipped",
+            candidates.len(), MAX_UNITY_GRAPH_FILES
+        ));
+        candidates.truncate(MAX_UNITY_GRAPH_FILES);
+    }
+
+    let mut path_lookup: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in &inventory.entries {
+        let normalized = normalize_asset_path(&entry.relative_path);
+        path_lookup.entry(normalized.clone()).or_default().push(entry.relative_path.clone());
+        let basename = normalized.rsplit('/').next().unwrap_or(&normalized);
+        path_lookup.entry(basename.to_string()).or_default().push(entry.relative_path.clone());
+    }
+
+    for entry in candidates {
+        let absolute_path = inventory.root.join(&entry.relative_path);
+        let parsed = match reconstruction_formats::read_unity_serialized_objects(&absolute_path) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                warnings.push(format!("{}: {error}", entry.relative_path));
+                continue;
+            }
+        };
+
+        if objects.len().saturating_add(parsed.objects.len()) > MAX_UNITY_GRAPH_OBJECTS {
+            warnings.push(format!(
+                "Unity object index reached the {} object limit; remaining files were skipped",
+                MAX_UNITY_GRAPH_OBJECTS
+            ));
+            break;
+        }
+
+        files.push(UnityAssetFileNode {
+            path: entry.relative_path.clone(),
+            unity_version: parsed.unity_version,
+            target_platform: parsed.target_platform,
+            object_count: parsed.objects.len(),
+            type_count: parsed.types.len(),
+            external_reference_count: parsed.external_references.len(),
+        });
+
+        for object in parsed.objects {
+            objects.push(UnityAssetObjectNode {
+                file_path: entry.relative_path.clone(),
+                path_id: object.path_id,
+                class_id: object.class_id,
+                type_index: object.type_index,
+                payload_offset: object.data_offset,
+                payload_size: object.size,
+            });
+        }
+
+        for external in parsed.external_references {
+            let normalized_target = normalize_asset_path(&external.path);
+            let basename = normalized_target.rsplit('/').next().unwrap_or(&normalized_target);
+            let exact = path_lookup.get(&normalized_target);
+            let suffix_matches = path_lookup.iter()
+                .filter(|(candidate, _)| candidate.ends_with(&format!("/{normalized_target}")))
+                .flat_map(|(_, paths)| paths.iter())
+                .collect::<BTreeSet<_>>();
+            let resolved_target = exact
+                .filter(|matches| matches.len() == 1)
+                .and_then(|matches| matches.first())
+                .cloned()
+                .or_else(|| {
+                    if suffix_matches.len() == 1 {
+                        suffix_matches.iter().next().map(|value| (*value).clone())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    let matches = path_lookup.get(basename)?;
+                    (matches.len() == 1).then(|| matches[0].clone())
+                });
+
+            dependencies.push(UnityAssetFileDependency {
+                source_file: entry.relative_path.clone(),
+                target_path: external.path,
+                guid: external.guid,
+                reference_type: external.reference_type,
+                resolved_target,
+            });
+        }
+    }
+
+    files.sort_by(|a, b| normalize_asset_path(&a.path).cmp(&normalize_asset_path(&b.path)));
+    objects.sort_by(|a, b| {
+        normalize_asset_path(&a.file_path)
+            .cmp(&normalize_asset_path(&b.file_path))
+            .then_with(|| a.path_id.cmp(&b.path_id))
+    });
+    dependencies.sort_by(|a, b| {
+        normalize_asset_path(&a.source_file)
+            .cmp(&normalize_asset_path(&b.source_file))
+            .then_with(|| normalize_asset_path(&a.target_path).cmp(&normalize_asset_path(&b.target_path)))
+    });
+    warnings.sort();
+
+    UnityAssetGraph { files, objects, dependencies, warnings }
+}
+
 /// Analyze an inventory. Results are ranked heuristics and must be corroborated
 /// with engine-specific metadata before claiming exact compatibility.
 pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
