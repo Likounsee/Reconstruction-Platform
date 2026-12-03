@@ -49,9 +49,18 @@ pub enum FileSignature {
     Pe,
     Elf,
     MachO,
+    JavaClass,
+    WebAssembly,
     Png,
     Jpeg,
+    Gif,
+    Bmp,
+    Tiff,
     Dds,
+    Glb,
+    Mp4,
+    Flac,
+    Fsb,
     Ogg,
     Riff,
     Unknown,
@@ -89,15 +98,32 @@ fn detect_signature(header: &[u8]) -> FileSignature {
     } else if header.starts_with(b"\\x7FELF") {
         FileSignature::Elf
     } else if header.starts_with(b"\\xFE\\xED\\xFA\\xCE") || header.starts_with(b"\\xFE\\xED\\xFA\\xCF")
-        || header.starts_with(b"\\xCE\\xFA\\xED\\xFE") || header.starts_with(b"\\xCF\\xFA\\xED\\xFE")
-        || header.starts_with(b"\\xCA\\xFE\\xBA\\xBE") {
+        || header.starts_with(b"\\xCE\\xFA\\xED\\xFE") || header.starts_with(b"\\xCF\\xFA\\xED\\xFE") {
         FileSignature::MachO
+    } else if header.starts_with(b"\\xCA\\xFE\\xBA\\xBE") {
+        FileSignature::JavaClass
+    } else if header.starts_with(b"\\0asm") {
+        FileSignature::WebAssembly
     } else if header.starts_with(b"\\x89PNG\\r\\n\\x1A\\n") {
         FileSignature::Png
     } else if header.starts_with(b"\\xFF\\xD8\\xFF") {
         FileSignature::Jpeg
+    } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        FileSignature::Gif
+    } else if header.starts_with(b"BM") {
+        FileSignature::Bmp
+    } else if header.starts_with(b"II*\\0") || header.starts_with(b"MM\\0*") {
+        FileSignature::Tiff
     } else if header.starts_with(b"DDS ") {
         FileSignature::Dds
+    } else if header.starts_with(b"glTF") {
+        FileSignature::Glb
+    } else if header.len() >= 8 && &header[4..8] == b"ftyp" {
+        FileSignature::Mp4
+    } else if header.starts_with(b"fLaC") {
+        FileSignature::Flac
+    } else if header.starts_with(b"FSB5") {
+        FileSignature::Fsb
     } else if header.starts_with(b"OggS") {
         FileSignature::Ogg
     } else if header.starts_with(b"RIFF") {
@@ -424,9 +450,18 @@ mod tests {
             (b"SQLite format 3\\0", FileSignature::Sqlite),
             (b"MZ", FileSignature::Pe),
             (b"\\x7FELF", FileSignature::Elf),
+            (b"\\xCA\\xFE\\xBA\\xBE", FileSignature::JavaClass),
+            (b"\\0asm", FileSignature::WebAssembly),
             (b"\\x89PNG\\r\\n\\x1A\\n", FileSignature::Png),
             (b"\\xFF\\xD8\\xFF", FileSignature::Jpeg),
+            (b"GIF89a", FileSignature::Gif),
+            (b"BM", FileSignature::Bmp),
+            (b"II*\\0", FileSignature::Tiff),
             (b"DDS ", FileSignature::Dds),
+            (b"glTF", FileSignature::Glb),
+            (b"\\0\\0\\0\\x18ftyp", FileSignature::Mp4),
+            (b"fLaC", FileSignature::Flac),
+            (b"FSB5", FileSignature::Fsb),
             (b"OggS", FileSignature::Ogg),
             (b"RIFF", FileSignature::Riff),
         ];
