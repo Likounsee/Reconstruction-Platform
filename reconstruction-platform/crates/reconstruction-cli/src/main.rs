@@ -3,7 +3,7 @@ use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, Ana
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
 #[derive(Parser)]
 #[command(name = "reconstruction-cli", version, about = "Reconstruction Platform tooling")]
@@ -61,6 +61,13 @@ enum Command {
     },
     /// Export raw serialized Unity resource objects and a JSON dependency manifest.
     ExportUnityResources {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Export bounded Unity Texture2D/AudioClip external stream payloads without decoding them.
+    ExportUnityStreams {
         #[arg(long)]
         path: PathBuf,
         #[arg(long)]
@@ -220,6 +227,153 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut manifest_file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
             manifest_file.write_all(&bytes)?;
             println!("exported {} resource records; manifest: {}", manifest.len(), manifest_path.display());
+        }
+        Command::ExportUnityStreams { path, output } => {
+            let inventory = scan_installation(
+                &path,
+                &ScanOptions { max_files: 1_000_000, max_depth: 64 },
+            )?;
+            let graph = build_unity_asset_graph(&inventory);
+            let root = fs::canonicalize(&inventory.root)?;
+            fs::create_dir_all(&output)?;
+            #[derive(serde::Serialize)]
+            struct StreamExport<'a> {
+                file_path: &'a str,
+                path_id: i64,
+                kind: reconstruction_analysis::UnityResourceKind,
+                source_stream: Option<String>,
+                offset: Option<u64>,
+                size: Option<u64>,
+                exported_file: Option<String>,
+                error: Option<String>,
+            }
+            let mut manifest = Vec::new();
+            let mut total_exported = 0_u64;
+            const MAX_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+            const MAX_TOTAL_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+            for resource in &graph.resources {
+                if !matches!(
+                    resource.kind,
+                    reconstruction_analysis::UnityResourceKind::Texture2D
+                        | reconstruction_analysis::UnityResourceKind::AudioClip
+                ) {
+                    continue;
+                }
+                let string_property = |name: &str| resource.properties.iter()
+                    .find(|property| property.property_path == name)
+                    .and_then(|property| match &property.value {
+                        reconstruction_formats::UnityScalarValue::String(value) => Some(value.clone()),
+                        _ => None,
+                    });
+                let integer_property = |name: &str| resource.properties.iter()
+                    .find(|property| property.property_path == name)
+                    .and_then(|property| match property.value {
+                        reconstruction_formats::UnityScalarValue::Signed(value) if value >= 0 => Some(value as u64),
+                        reconstruction_formats::UnityScalarValue::Unsigned(value) => Some(value),
+                        _ => None,
+                    });
+                let stream_path = string_property("m_StreamData.path");
+                let offset = integer_property("m_StreamData.offset");
+                let size = integer_property("m_StreamData.size");
+                let (Some(stream_path_value), Some(offset_value), Some(size_value)) =
+                    (stream_path.as_deref(), offset, size)
+                else {
+                    continue;
+                };
+                if size_value == 0 {
+                    continue;
+                }
+                let mut record = StreamExport {
+                    file_path: &resource.file_path,
+                    path_id: resource.path_id,
+                    kind: resource.kind,
+                    source_stream: Some(stream_path_value.to_owned()),
+                    offset: Some(offset_value),
+                    size: Some(size_value),
+                    exported_file: None,
+                    error: None,
+                };
+                let relative = Path::new(stream_path_value);
+                if relative.is_absolute()
+                    || stream_path_value.contains(':')
+                    || relative.components().any(|component| !matches!(component, Component::Normal(_)))
+                {
+                    record.error = Some("external stream path is not a safe relative filesystem path".into());
+                    manifest.push(record);
+                    continue;
+                }
+                if size_value > MAX_STREAM_BYTES
+                    || total_exported.checked_add(size_value).is_none_or(|sum| sum > MAX_TOTAL_STREAM_BYTES)
+                {
+                    record.error = Some("external stream exceeds per-file or total export limit".into());
+                    manifest.push(record);
+                    continue;
+                }
+
+                let asset_parent = Path::new(&resource.file_path).parent().unwrap_or(Path::new(""));
+                let candidates = [root.join(relative), root.join(asset_parent).join(relative)];
+                let mut source = None;
+                for candidate in candidates {
+                    let Ok(canonical) = fs::canonicalize(&candidate) else { continue };
+                    if !canonical.starts_with(&root) || !canonical.is_file() {
+                        continue;
+                    }
+                    source = Some(canonical);
+                    break;
+                }
+                let Some(source_path) = source else {
+                    record.error = Some("external stream file was not found inside the game directory".into());
+                    manifest.push(record);
+                    continue;
+                };
+
+                let export_result = (|| -> Result<String, Box<dyn std::error::Error>> {
+                    let mut file = fs::File::open(&source_path)?;
+                    let file_size = file.metadata()?.len();
+                    let end = offset_value.checked_add(size_value)
+                        .ok_or("external stream range overflow")?;
+                    if end > file_size {
+                        return Err("external stream range exceeds source file".into());
+                    }
+                    file.seek(SeekFrom::Start(offset_value))?;
+                    let output_name = format!(
+                        "{}-{}-{:?}-stream.bin",
+                        Path::new(&resource.file_path).file_name()
+                            .and_then(|name| name.to_str()).unwrap_or("unity"),
+                        resource.path_id,
+                        resource.kind
+                    ).replace(['/', '\\', ':'], "_");
+                    let destination = output.join(&output_name);
+                    let mut target = fs::OpenOptions::new().write(true).create_new(true).open(&destination)?;
+                    let mut limited = file.take(size_value);
+                    let copied = std::io::copy(&mut limited, &mut target)?;
+                    if copied != size_value {
+                        return Err("external stream ended before the declared size".into());
+                    }
+                    target.flush()?;
+                    Ok(output_name)
+                })();
+                match export_result {
+                    Ok(filename) => {
+                        total_exported += size_value;
+                        record.exported_file = Some(filename);
+                    }
+                    Err(error) => record.error = Some(error.to_string()),
+                }
+                manifest.push(record);
+            }
+
+            let manifest_path = output.join("unity-external-streams.json");
+            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            let mut manifest_file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+            manifest_file.write_all(&bytes)?;
+            println!(
+                "exported {} external stream records ({} bytes); manifest: {}",
+                manifest.iter().filter(|entry| entry.exported_file.is_some()).count(),
+                total_exported,
+                manifest_path.display()
+            );
         }
         Command::Discover => {
             let candidates = discover_installations();
