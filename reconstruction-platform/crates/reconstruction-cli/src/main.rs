@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use reconstruction_analysis::{analyze_inventory, AnalysisReport};
+use reconstruction_analysis::{analyze_installation, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::inspect_container;
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
@@ -91,7 +91,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Analyze { path, max_files, max_depth } => {
             let inventory = scan_installation(path, &ScanOptions { max_files, max_depth })?;
-            let analysis = analyze_inventory(&inventory);
+            let analysis = analyze_installation(&inventory);
             print_json(&InstallationAnalysis { inventory, analysis })?;
         }
         Command::Scan {
