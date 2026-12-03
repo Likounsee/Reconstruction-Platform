@@ -207,7 +207,7 @@ pub fn decode_unity_texture_rgba8(
                 target.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
             }
         }
-        10 | 11 | 12 => {
+        10 | 11 | 12 | 26 | 27 => {
             let blocks_x = width.div_ceil(4) as usize;
             let blocks_y = height.div_ceil(4) as usize;
             let block_size = if matches!(texture_format, 10 | 26) { 8 } else { 16 };
