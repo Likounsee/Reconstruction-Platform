@@ -13,6 +13,7 @@ reconstruction-scanner = { path = "../scanner" }
 reconstruction-analysis = { path = "../analysis" }
 reconstruction-formats = { path = "../formats" }
 reconstruction-binary-inspection = { path = "../binary-inspection" }
+reconstruction-disassembly = { path = "../disassembly" }
 serde.workspace = true
 serde_json.workspace = true
 [lints]
