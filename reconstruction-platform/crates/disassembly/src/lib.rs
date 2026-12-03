@@ -352,7 +352,7 @@ fn decode_x86_recursive(
 
         match flow.as_str() {
             "Call" => {
-                if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
+                if let Some(target) = branch_target {
                     call_targets.insert(target);
                 }
                 if next_address < code_end {
@@ -720,6 +720,51 @@ mod tests {
         assert_eq!(instructions[2].branch_target, Some(0x1409));
         assert_eq!(instructions[4].mnemonic, "ret");
         assert!(instructions.iter().all(|instruction| instruction.valid));
+    }
+
+    #[test]
+    fn recursive_decoder_follows_reachable_blocks_and_recovers_direct_callees() {
+        // call 0x1010; ret; unreachable padding; mov eax, 1; ret
+        let code = [
+            0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+            0xCC, 0xCC, 0xCC, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
+        ];
+
+        let (caller, truncated, callees) = decode_x86_recursive(64, &code, 0x1000, 100);
+        assert!(!truncated);
+        assert_eq!(
+            caller.iter().map(|instruction| instruction.address).collect::<Vec<_>>(),
+            vec![0x1000, 0x1005]
+        );
+        assert_eq!(callees, vec![0x1010]);
+
+        let (callee, callee_truncated, nested) =
+            decode_x86_recursive(64, &code[0x10..], 0x1010, 100);
+        assert!(!callee_truncated);
+        assert_eq!(callee.len(), 2);
+        assert!(nested.is_empty());
+        assert_eq!(callee[0].mnemonic, "mov");
+        assert_eq!(callee[1].mnemonic, "ret");
+    }
+
+    #[test]
+    fn recursive_decoder_follows_both_conditional_branch_paths() {
+        // jne 0x2004; ret; unreachable int3; ret
+        let code = [0x75, 0x02, 0xC3, 0xCC, 0xC3];
+        let (instructions, truncated, _) = decode_x86_recursive(64, &code, 0x2000, 100);
+        assert!(!truncated);
+        assert_eq!(
+            instructions.iter().map(|instruction| instruction.address).collect::<Vec<_>>(),
+            vec![0x2000, 0x2002, 0x2004]
+        );
+        let blocks = build_control_flow(&instructions);
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks[0].successors.iter().any(|edge| {
+            edge.kind == "conditional" && edge.target_block == Some(0x2004)
+        }));
+        assert!(blocks[0].successors.iter().any(|edge| {
+            edge.kind == "fallthrough" && edge.target_block == Some(0x2002)
+        }));
     }
 
     #[test]
