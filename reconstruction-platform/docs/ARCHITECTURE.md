@@ -48,7 +48,7 @@ Les crates métier ne dépendent pas de l'interface desktop, de GitHub ou d'un b
 - `reconstruction-save-crypto` : format GhostSave existant.
 - `reconstruction-cli` : commandes de validation, découverte, inventaire et analyse.
 
-La découverte automatique reste best-effort : les dossiers autonomes et bibliothèques personnalisées sont pris en charge par sélection manuelle. Le scanner ne suit pas les liens symboliques, calcule les empreintes en flux et impose des limites de profondeur et de nombre de fichiers. Le crate formats lit les métadonnées UnityFS (formats 6 à 8) et Godot PCK (formats 0 à 4). Il parse les index non chiffrés des PCK v2 à v4 avec limites de taille, de nombre d’entrées et de longueur des chemins, puis valide les plages de données. Les PCK chiffrés ne sont pas déchiffrés. La table de blocs UnityFS n’est pas encore décompressée et aucune ressource n’est encore extraite.
+La découverte automatique reste best-effort : les dossiers autonomes et bibliothèques personnalisées sont pris en charge par sélection manuelle. Le scanner ne suit pas les liens symboliques, calcule les empreintes en flux et impose des limites de profondeur et de nombre de fichiers. Le crate formats lit les métadonnées UnityFS (formats 6 à 8) et Godot PCK (formats 0 à 4). Il parse les index non chiffrés des PCK v2 à v4 avec limites de taille, de nombre d’entrées et de longueur des chemins, puis valide les plages de données. Les PCK chiffrés ne sont pas déchiffrés. Les tables UnityFS non chiffrées sont décompressées en LZ4/LZ4HC et leurs blocs/nœuds sont inspectés ; LZMA et LZHAM restent à implémenter. Aucune ressource n’est encore extraite.
 
 ## 3. Modèle de domaine
 
