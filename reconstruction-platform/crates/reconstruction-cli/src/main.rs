@@ -2397,7 +2397,7 @@ mod tests {
         let exported = build_unity_prefab_instance_export(&prefab, &[], &[], &[], &[]);
         assert!(exported["component_overlays"].as_array().unwrap().is_empty());
         assert_eq!(exported["unapplied_overrides"].as_array().unwrap().len(), 1);
-        assert!(exported["unapplied_overrides"][0]["reason"].as_str().unwrap().contains("not an indexed component"));
+        assert!(exported["unapplied_overrides"][0]["reason"].as_str().unwrap().contains("no resolved source-to-instance mapping"));
     }
 
     #[test]
