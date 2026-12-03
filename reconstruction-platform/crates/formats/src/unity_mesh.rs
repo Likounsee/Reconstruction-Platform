@@ -1062,3 +1062,230 @@ mod tests {
     }
 
 }
+
+
+/// A scene-resolved joint used when exporting a Unity skinned mesh.
+/// Parent indices refer to this array; missing bones must not be guessed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnityGltfJoint {
+    pub name: String,
+    pub translation: [f32; 3],
+    /// glTF quaternion order: x, y, z, w.
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub parent: Option<usize>,
+}
+
+/// Scene-specific skin data. Joint and inverse-bind-matrix order must match
+/// the SkinnedMeshRenderer m_Bones array.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnityGltfSkin {
+    pub name: Option<String>,
+    pub joints: Vec<UnityGltfJoint>,
+    /// Unity Matrix4x4 components in serialized e00..e33 row-major order.
+    pub inverse_bind_matrices: Vec<[f32; 16]>,
+}
+
+fn validate_gltf_skin(mesh: &UnityDecodedMesh, skin: &UnityGltfSkin) -> Result<Vec<usize>, UnityMeshError> {
+    if mesh.joints0.is_none() || mesh.weights0.is_none() {
+        return Err(UnityMeshError::Gltf("a glTF skin requires JOINTS_0 and WEIGHTS_0".into()));
+    }
+    if skin.joints.is_empty() || skin.joints.len() > 65_536 {
+        return Err(UnityMeshError::Gltf("skin joint count is empty or exceeds 65536".into()));
+    }
+    if skin.inverse_bind_matrices.len() != skin.joints.len() {
+        return Err(UnityMeshError::Gltf("inverse bind matrix count must equal joint count".into()));
+    }
+    for (index, joint) in skin.joints.iter().enumerate() {
+        if joint.name.is_empty()
+            || joint.translation.iter().chain(joint.rotation.iter()).chain(joint.scale.iter()).any(|v| !v.is_finite())
+        {
+            return Err(UnityMeshError::Gltf(format!("joint {index} has an empty name or non-finite transform")));
+        }
+        let norm = joint.rotation.iter().map(|v| v * v).sum::<f32>();
+        if norm <= f32::EPSILON {
+            return Err(UnityMeshError::Gltf(format!("joint {index} has a zero quaternion")));
+        }
+        if let Some(parent) = joint.parent {
+            if parent >= skin.joints.len() || parent == index {
+                return Err(UnityMeshError::Gltf(format!("joint {index} has an invalid parent index")));
+            }
+        }
+        if skin.inverse_bind_matrices[index].iter().any(|v| !v.is_finite()) {
+            return Err(UnityMeshError::Gltf(format!("joint {index} has a non-finite inverse bind matrix")));
+        }
+    }
+    let mut state = vec![0_u8; skin.joints.len()];
+    for start in 0..skin.joints.len() {
+        let mut cursor = Some(start);
+        let mut chain = Vec::new();
+        while let Some(index) = cursor {
+            if state[index] == 2 { break; }
+            if state[index] == 1 {
+                return Err(UnityMeshError::Gltf("joint hierarchy contains a cycle".into()));
+            }
+            state[index] = 1;
+            chain.push(index);
+            cursor = skin.joints[index].parent;
+        }
+        for index in chain { state[index] = 2; }
+    }
+    let joint_count = skin.joints.len();
+    if mesh.joints0.as_ref().is_some_and(|vertices| {
+        vertices.iter().flatten().any(|joint| usize::from(*joint) >= joint_count)
+    }) {
+        return Err(UnityMeshError::Gltf("JOINTS_0 references a joint outside the skin".into()));
+    }
+    let roots = skin.joints.iter().enumerate()
+        .filter_map(|(index, joint)| joint.parent.is_none().then_some(index))
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Err(UnityMeshError::Gltf("skin has no root joint".into()));
+    }
+    Ok(roots)
+}
+
+/// Encode a scene-resolved Unity skinned mesh as glTF 2.0.
+/// Matrices are transposed from Unity serialized row-major fields to glTF
+/// column-major MAT4 storage.
+pub fn encode_unity_mesh_gltf_with_skin(
+    mesh: &UnityDecodedMesh,
+    skin: &UnityGltfSkin,
+) -> Result<UnityGltfAsset, UnityMeshError> {
+    let roots = validate_gltf_skin(mesh, skin)?;
+    let mut asset = encode_unity_mesh_gltf(mesh)?;
+    let mut document: Value = serde_json::from_str(&asset.json)
+        .map_err(|error| UnityMeshError::Gltf(error.to_string()))?;
+    let first_joint_node = 1_usize;
+    let mut nodes = vec![json!({"mesh":0,"skin":0})];
+    for (index, joint) in skin.joints.iter().enumerate() {
+        let mut node = json!({
+            "name": joint.name,
+            "translation": joint.translation,
+            "rotation": joint.rotation,
+            "scale": joint.scale
+        });
+        let children = skin.joints.iter().enumerate()
+            .filter_map(|(child_index, candidate)| (candidate.parent == Some(index)).then_some(first_joint_node + child_index))
+            .collect::<Vec<_>>();
+        if !children.is_empty() { node["children"] = json!(children); }
+        nodes.push(node);
+    }
+
+    align4(&mut asset.binary);
+    let matrix_offset = asset.binary.len();
+    for matrix in &skin.inverse_bind_matrices {
+        for column in 0..4 {
+            for row in 0..4 {
+                asset.binary.extend_from_slice(&matrix[row * 4 + column].to_le_bytes());
+            }
+        }
+        if asset.binary.len() > MAX_BUFFER_BYTES {
+            return Err(UnityMeshError::LimitExceeded("glTF buffer exceeds 512 MiB".into()));
+        }
+    }
+    let views = document["bufferViews"].as_array_mut()
+        .ok_or_else(|| UnityMeshError::Gltf("bufferViews array is missing".into()))?;
+    let matrix_view = views.len();
+    views.push(json!({"buffer":0,"byteOffset":matrix_offset,"byteLength":asset.binary.len() - matrix_offset}));
+    let accessors = document["accessors"].as_array_mut()
+        .ok_or_else(|| UnityMeshError::Gltf("accessors array is missing".into()))?;
+    let matrix_accessor = accessors.len();
+    accessors.push(json!({
+        "bufferView":matrix_view,
+        "byteOffset":0,
+        "componentType":5126,
+        "count":skin.joints.len(),
+        "type":"MAT4"
+    }));
+    let scene_roots = std::iter::once(0_usize)
+        .chain(roots.into_iter().map(|index| first_joint_node + index))
+        .collect::<Vec<_>>();
+    document["nodes"] = json!(nodes);
+    document["scenes"][0]["nodes"] = json!(scene_roots);
+    document["skins"] = json!([{
+        "name":skin.name,
+        "joints":(0..skin.joints.len()).map(|index| first_joint_node + index).collect::<Vec<_>>(),
+        "skeleton":first_joint_node + skin.joints.iter().position(|joint| joint.parent.is_none()).unwrap_or(0),
+        "inverseBindMatrices":matrix_accessor
+    }]);
+    document["buffers"][0]["byteLength"] = json!(asset.binary.len());
+    asset.json = serde_json::to_string_pretty(&document)
+        .map_err(|error| UnityMeshError::Gltf(error.to_string()))?;
+    Ok(asset)
+}
+
+#[cfg(test)]
+mod skin_export_tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn mesh() -> UnityDecodedMesh {
+        UnityDecodedMesh {
+            positions: vec![[0.0, 0.0, 0.0]],
+            normals: None, tangents: None,
+            texcoord0: None, texcoord1: None, texcoord2: None, texcoord3: None,
+            texcoord4: None, texcoord5: None, texcoord6: None, texcoord7: None,
+            colors0: None,
+            joints0: Some(vec![[0, 1, 0, 0]]),
+            weights0: Some(vec![[0.5, 0.5, 0.0, 0.0]]),
+            bind_poses: Vec::new(),
+            primitives: vec![UnityMeshPrimitive { indices: vec![0], mode: 0 }],
+        }
+    }
+
+    fn skin() -> UnityGltfSkin {
+        UnityGltfSkin {
+            name: Some("TestRig".into()),
+            joints: vec![
+                UnityGltfJoint {
+                    name: "Root".into(), translation: [0.0; 3],
+                    rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], parent: None,
+                },
+                UnityGltfJoint {
+                    name: "Child".into(), translation: [0.0, 1.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], parent: Some(0),
+                },
+            ],
+            inverse_bind_matrices: vec![
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0],
+                [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    #[test]
+    fn exports_joint_hierarchy_and_inverse_bind_matrices() {
+        let asset = encode_unity_mesh_gltf_with_skin(&mesh(), &skin()).unwrap();
+        let document: Value = serde_json::from_str(&asset.json).unwrap();
+        assert_eq!(document["nodes"][0]["skin"], 0);
+        assert_eq!(document["nodes"][1]["name"], "Root");
+        assert_eq!(document["nodes"][1]["children"][0], 2);
+        assert_eq!(document["skins"][0]["joints"], json!([1, 2]));
+        assert_eq!(document["accessors"][document["skins"][0]["inverseBindMatrices"].as_u64().unwrap() as usize]["type"], "MAT4");
+        assert_eq!(document["buffers"][0]["byteLength"], asset.binary.len());
+        let offset = document["bufferViews"].as_array().unwrap().last().unwrap()["byteOffset"].as_u64().unwrap() as usize;
+        assert_eq!(f32::from_le_bytes(asset.binary[offset..offset + 4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(asset.binary[offset + 4..offset + 8].try_into().unwrap()), 5.0);
+    }
+
+    #[test]
+    fn rejects_invalid_joint_count_and_vertex_joint_indices() {
+        let mut invalid = skin();
+        invalid.inverse_bind_matrices.pop();
+        assert!(encode_unity_mesh_gltf_with_skin(&mesh(), &invalid).is_err());
+        let mut invalid_mesh = mesh();
+        invalid_mesh.joints0 = Some(vec![[0, 2, 0, 0]]);
+        assert!(encode_unity_mesh_gltf_with_skin(&invalid_mesh, &skin()).is_err());
+    }
+
+    #[test]
+    fn rejects_joint_cycles_and_non_finite_matrices() {
+        let mut invalid = skin();
+        invalid.joints[0].parent = Some(1);
+        assert!(encode_unity_mesh_gltf_with_skin(&mesh(), &invalid).is_err());
+        let mut invalid = skin();
+        invalid.inverse_bind_matrices[0][0] = f32::NAN;
+        assert!(encode_unity_mesh_gltf_with_skin(&mesh(), &invalid).is_err());
+    }
+}
