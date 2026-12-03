@@ -361,6 +361,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &ScanOptions { max_files: 1_000_000, max_depth: 64 },
             )?;
             let graph = build_unity_asset_graph(&inventory);
+            let root = fs::canonicalize(&inventory.root)?;
             fs::create_dir_all(&output)?;
 
             #[derive(serde::Serialize)]
@@ -495,6 +496,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut exported_texture_indices = std::collections::BTreeMap::<(String, i64), usize>::new();
             let mut gltf_images = Vec::<serde_json::Value>::new();
             let mut gltf_textures = Vec::<serde_json::Value>::new();
+            let mut texture_stream_bytes = 0_u64;
 
             for material in &materials {
                 let mut warnings = Vec::new();
@@ -525,13 +527,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if gltf_texture.is_none() && edge.target_resolved {
                         if let Some(texture_resource) = texture_resources.get(&texture_key) {
                             match export_unity_texture_png(texture_resource, &root, &output) {
-                                Ok(uri) => {
+                                Ok((uri, source_bytes)) if texture_stream_bytes
+                                    .checked_add(source_bytes).is_some_and(|sum| sum <= 2 * 1024 * 1024 * 1024) => {
+                                    texture_stream_bytes += source_bytes;
                                     let texture_index = gltf_textures.len();
                                     gltf_images.push(serde_json::json!({ "uri": uri }));
                                     gltf_textures.push(serde_json::json!({ "source": texture_index }));
                                     exported_texture_indices.insert(texture_key.clone(), texture_index);
                                     gltf_texture = Some(texture_index);
                                 }
+                                Ok((_uri, _)) => warnings.push(format!(
+                                    "texture {}:{} ({property}) exceeds the aggregate 2 GiB export limit",
+                                    target_file, edge.target_path_id
+                                )),
                                 Err(error) => warnings.push(format!(
                                     "texture {}:{} ({property}) was not exported: {error}",
                                     target_file, edge.target_path_id
@@ -1163,6 +1171,140 @@ fn unity_external_stream_metadata(
     )
 }
 
+
+/// Decode one referenced Unity Texture2D external stream and write a standards-compliant
+/// PNG suitable for embedding as a glTF image URI. Inline texture data remains unsupported.
+fn export_unity_texture_png(
+    resource: &UnityResourceNode,
+    root: &Path,
+    output: &Path,
+) -> Result<(String, u64), Box<dyn std::error::Error>> {
+    if resource.kind != reconstruction_analysis::UnityResourceKind::Texture2D {
+        return Err("resource is not a Texture2D".into());
+    }
+    let integer = |name: &str| resource.properties.iter()
+        .find(|property| property.property_path == name)
+        .and_then(|property| match &property.value {
+            reconstruction_formats::UnityScalarValue::Signed(value) => Some(*value),
+            reconstruction_formats::UnityScalarValue::Unsigned(value) => i64::try_from(*value).ok(),
+            _ => None,
+        });
+    let width = u32::try_from(integer("m_Width").ok_or("texture width is missing")?)?;
+    let height = u32::try_from(integer("m_Height").ok_or("texture height is missing")?)?;
+    let format = integer("m_TextureFormat").ok_or("texture format is missing")?;
+    let (stream_path, offset, size) = unity_external_stream_metadata(resource);
+    let stream_path = stream_path.ok_or("texture stream path is missing (inline texture payloads are not supported)")?;
+    if stream_path.is_empty() {
+        return Err("texture payload is inline; inline image decoding is not implemented".into());
+    }
+    let (offset, size) = (offset.ok_or("texture stream offset is missing")?, size.ok_or("texture stream size is missing")?);
+    if size == 0 || size > 512 * 1024 * 1024 {
+        return Err("texture stream is empty or exceeds the 512 MiB per-texture limit".into());
+    }
+    let relative = Path::new(&stream_path);
+    if relative.is_absolute() || stream_path.contains(':')
+        || relative.components().any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("texture stream path is not a safe relative path".into());
+    }
+    let asset_parent = Path::new(&resource.file_path).parent().unwrap_or(Path::new(""));
+    let candidates = [root.join(relative), root.join(asset_parent).join(relative)];
+    let mut source_path = None;
+    for candidate in candidates {
+        let Ok(canonical) = fs::canonicalize(&candidate) else { continue };
+        if canonical.starts_with(root) && canonical.is_file() {
+            source_path = Some(canonical);
+            break;
+        }
+    }
+    let source_path = source_path.ok_or("texture stream was not found inside the game directory")?;
+    let mut source = fs::File::open(source_path)?;
+    let end = offset.checked_add(size).ok_or("texture stream range overflow")?;
+    if end > source.metadata()?.len() {
+        return Err("texture stream range exceeds source file".into());
+    }
+    source.seek(SeekFrom::Start(offset))?;
+    let mut encoded = Vec::with_capacity(usize::try_from(size)?);
+    source.take(size).read_to_end(&mut encoded)?;
+    if encoded.len() as u64 != size {
+        return Err("texture stream ended before its declared size".into());
+    }
+    let rgba = reconstruction_formats::decode_unity_texture_rgba8(&encoded, width, height, format)?;
+    let texture_dir = output.join("textures");
+    fs::create_dir_all(&texture_dir)?;
+    let safe_stem = resource.file_path.chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') { ch } else { '_' })
+        .collect::<String>();
+    let filename = format!("{safe_stem}-{}-{width}x{height}.png", resource.path_id);
+    write_png(&texture_dir.join(&filename), width, height, &rgba)?;
+    Ok((format!("textures/{filename}"), size))
+}
+
+fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return Err("PNG dimensions are invalid or exceed 16384 pixels".into());
+    }
+    let row_bytes = usize::try_from(u64::from(width).checked_mul(4).ok_or("PNG row size overflow")?)?;
+    let expected = row_bytes.checked_mul(usize::try_from(height)?).ok_or("PNG pixel size overflow")?;
+    if rgba.len() != expected || u64::from(width) * u64::from(height) > 64 * 1024 * 1024 {
+        return Err("RGBA data does not match safe PNG dimensions".into());
+    }
+    let raw_len = expected.checked_add(usize::try_from(height)?).ok_or("PNG scanline size overflow")?;
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in rgba.chunks_exact(row_bytes) {
+        raw.push(0); // PNG filter type None.
+        raw.extend_from_slice(row);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65_535 * 5 + 16);
+    zlib.extend_from_slice(&[0x78, 0x01]); // zlib, fastest/no-compression profile.
+    let mut cursor = 0;
+    while cursor < raw.len() {
+        let count = (raw.len() - cursor).min(65_535);
+        let final_block = cursor + count == raw.len();
+        zlib.push(if final_block { 1 } else { 0 });
+        let length = u16::try_from(count)?;
+        zlib.extend_from_slice(&length.to_le_bytes());
+        zlib.extend_from_slice(&(!length).to_le_bytes());
+        zlib.extend_from_slice(&raw[cursor..cursor + count]);
+        cursor += count;
+    }
+    let mut a = 1_u32;
+    let mut b = 0_u32;
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA.
+    append_png_chunk(&mut png, *b"IHDR", &ihdr)?;
+    append_png_chunk(&mut png, *b"IDAT", &zlib)?;
+    append_png_chunk(&mut png, *b"IEND", &[])?;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(&png)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn append_png_chunk(output: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    output.extend_from_slice(&u32::try_from(data.len())?.to_be_bytes());
+    output.extend_from_slice(&kind);
+    output.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFF_u32;
+    for byte in kind.iter().chain(data) {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    output.extend_from_slice(&(!crc).to_be_bytes());
+    Ok(())
+}
 
 fn write_pcm_wav(
     path: &Path,
