@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object, encode_unity_mesh_gltf, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -308,7 +308,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 };
-                let decoded = match decode_unity_mesh_serialized_object(&canonical_source, resource.path_id) {
+                let external_vertex_data = match read_unity_mesh_external_vertex_stream(
+                    &root,
+                    &resource.file_path,
+                    resource,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        record.error = Some(error);
+                        manifest.push(record);
+                        continue;
+                    }
+                };
+                let decoded = match decode_unity_mesh_serialized_object_with_vertex_data(
+                    &canonical_source,
+                    resource.path_id,
+                    external_vertex_data.as_deref(),
+                ) {
                     Ok(value) => value,
                     Err(error) => {
                         record.error = Some(error.to_string());
@@ -1173,6 +1189,65 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 
+
+
+/// Resolve and read an optional external Unity Mesh vertex stream. All paths are
+/// constrained to the canonical game root and all ranges are bounded before allocation.
+fn read_unity_mesh_external_vertex_stream(
+    root: &Path,
+    asset_relative: &str,
+    resource: &UnityResourceNode,
+) -> Result<Option<Vec<u8>>, String> {
+    let property = |name: &str| resource.properties.iter()
+        .find(|value| value.property_path == name)
+        .map(|value| &value.value);
+    let stream_path = match property("m_StreamData.path") {
+        Some(reconstruction_formats::UnityScalarValue::String(value)) if !value.is_empty() => value,
+        _ => return Ok(None),
+    };
+    let number = |name: &str| -> Option<u64> {
+        match property(name)? {
+            reconstruction_formats::UnityScalarValue::Unsigned(value) => Some(*value),
+            reconstruction_formats::UnityScalarValue::Signed(value) if *value >= 0 => Some(*value as u64),
+            _ => None,
+        }
+    };
+    let offset = number("m_StreamData.offset")
+        .ok_or_else(|| "external Mesh stream offset is missing or invalid".to_owned())?;
+    let size = number("m_StreamData.size")
+        .ok_or_else(|| "external Mesh stream size is missing or invalid".to_owned())?;
+    if size == 0 { return Ok(None); }
+    const MAX_MESH_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+    if size > MAX_MESH_STREAM_BYTES {
+        return Err("external Mesh vertex stream exceeds the 512 MiB limit".into());
+    }
+    let relative = Path::new(stream_path);
+    if relative.is_absolute() || stream_path.contains(':')
+        || relative.components().any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("external Mesh stream path is not a safe relative path".into());
+    }
+    let asset_parent = Path::new(asset_relative).parent().unwrap_or(Path::new(""));
+    let candidates = [root.join(relative), root.join(asset_parent).join(relative)];
+    let mut resolved = None;
+    for candidate in candidates {
+        let Ok(canonical) = fs::canonicalize(&candidate) else { continue };
+        if canonical.starts_with(root) && canonical.is_file() {
+            resolved = Some(canonical);
+            break;
+        }
+    }
+    let source = resolved.ok_or_else(|| "external Mesh stream was not found inside the game directory".to_owned())?;
+    let mut file = fs::File::open(&source).map_err(|error| format!("cannot open external Mesh stream: {error}"))?;
+    let file_size = file.metadata().map_err(|error| format!("cannot inspect external Mesh stream: {error}"))?.len();
+    let end = offset.checked_add(size).ok_or_else(|| "external Mesh stream range overflow".to_owned())?;
+    if end > file_size { return Err("external Mesh stream range exceeds source file".into()); }
+    let length = usize::try_from(size).map_err(|_| "external Mesh stream size does not fit memory".to_owned())?;
+    let mut bytes = vec![0_u8; length];
+    file.seek(SeekFrom::Start(offset)).map_err(|error| format!("cannot seek external Mesh stream: {error}"))?;
+    file.read_exact(&mut bytes).map_err(|error| format!("cannot read external Mesh stream: {error}"))?;
+    Ok(Some(bytes))
+}
 
 /// Unity Texture2D commonly stores external data in m_StreamData, while AudioClip
 /// uses the AudioResource fields m_Source/m_Offset/m_Size in many serialized versions.
