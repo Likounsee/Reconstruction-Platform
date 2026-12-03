@@ -1,0 +1,339 @@
+//! Bounded decoding of Unity Mesh vertex/index buffers and glTF 2.0 serialization.
+//!
+//! The decoder consumes the vertex/index buffers and channel/stream/submesh
+//! tables decoded from a Unity TypeTree. Compressed mesh layouts are rejected.
+use serde_json::{json, Value};
+use thiserror::Error;
+
+const MAX_VERTICES: u32 = 4_000_000;
+const MAX_INDICES: u64 = 12_000_000;
+const MAX_BUFFER_BYTES: usize = 512 * 1024 * 1024;
+const MAX_SUBMESHES: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnityVertexFormat { Float32, Float16, UNorm8, SNorm8, UNorm16, SNorm16, UInt8, SInt8, UInt16, SInt16, UInt32 }
+
+impl UnityVertexFormat {
+    pub fn from_unity(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::Float32, 1 => Self::Float16, 2 => Self::UNorm8, 3 => Self::SNorm8,
+            4 => Self::UNorm16, 5 => Self::SNorm16, 6 => Self::UInt8, 7 => Self::SInt8,
+            8 => Self::UInt16, 9 => Self::SInt16, 10 => Self::UInt32, _ => return None,
+        })
+    }
+    fn component_size(self) -> usize {
+        match self {
+            Self::Float32 | Self::UInt32 => 4,
+            Self::Float16 | Self::UNorm16 | Self::SNorm16 | Self::UInt16 | Self::SInt16 => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnityMeshVertexChannel {
+    /// Unity channel: 0 position, 1 normal, 2 tangent, 3 color, 4.. UV0..UV7.
+    pub channel: u8,
+    pub offset: u32,
+    pub format: UnityVertexFormat,
+    pub dimension: u8,
+    pub stream: u8,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnityMeshVertexStream { pub offset: u32, pub stride: u32 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnityMeshSubMesh {
+    pub first_byte: u32,
+    pub index_count: u32,
+    /// Unity MeshTopology: 0 triangles, 1 quads, 2 lines, 3 line strip, 4 points.
+    pub topology: u32,
+    pub base_vertex: i32,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+}
+#[derive(Debug, Clone)]
+pub struct UnityMeshDecodeInput<'a> {
+    pub vertex_data: &'a [u8],
+    pub index_buffer: &'a [u8],
+    pub vertex_count: u32,
+    /// Unity m_IndexFormat: 0 = UInt16, 1 = UInt32.
+    pub index_format: u32,
+    pub channels: &'a [UnityMeshVertexChannel],
+    pub streams: &'a [UnityMeshVertexStream],
+    pub submeshes: &'a [UnityMeshSubMesh],
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnityDecodedMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Option<Vec<[f32; 3]>>,
+    pub tangents: Option<Vec<[f32; 4]>>,
+    pub texcoord0: Option<Vec<[f32; 2]>>,
+    pub colors0: Option<Vec<[f32; 4]>>,
+    pub primitives: Vec<UnityMeshPrimitive>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnityMeshPrimitive { pub indices: Vec<u32>, pub mode: u32 }
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum UnityMeshError {
+    #[error("invalid or unsupported Unity Mesh layout: {0}")] InvalidLayout(String),
+    #[error("unsupported Unity vertex format {0}")] UnsupportedVertexFormat(u32),
+    #[error("unsupported Unity index format {0}")] UnsupportedIndexFormat(u32),
+    #[error("truncated Unity Mesh buffer: {0}")] Truncated(String),
+    #[error("Unity Mesh safety limit exceeded: {0}")] LimitExceeded(String),
+    #[error("glTF serialization failed: {0}")] Gltf(String),
+}
+
+fn half_to_f32(value: u16) -> f32 {
+    let sign = u32::from(value & 0x8000) << 16;
+    let exponent = (value >> 10) & 0x1f;
+    let fraction = u32::from(value & 0x03ff);
+    let bits = match exponent {
+        0 if fraction == 0 => sign,
+        0 => {
+            let mut mantissa = fraction;
+            let mut shift = 0_u32;
+            while mantissa & 0x0400 == 0 { mantissa <<= 1; shift += 1; }
+            mantissa &= 0x03ff;
+            sign | ((127 - 15 - shift + 1) << 23) | (mantissa << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (fraction << 13),
+        _ => sign | ((u32::from(exponent) + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(bits)
+}
+
+fn read_component(bytes: &[u8], format: UnityVertexFormat) -> Result<f32, UnityMeshError> {
+    let value = match format {
+        UnityVertexFormat::Float32 => f32::from_le_bytes(bytes.get(..4).ok_or_else(|| UnityMeshError::Truncated("Float32 component".into()))?.try_into().expect("four bytes")),
+        UnityVertexFormat::Float16 => half_to_f32(u16::from_le_bytes(bytes.get(..2).ok_or_else(|| UnityMeshError::Truncated("Float16 component".into()))?.try_into().expect("two bytes"))),
+        UnityVertexFormat::UNorm8 => f32::from(*bytes.first().ok_or_else(|| UnityMeshError::Truncated("UNorm8 component".into()))?) / 255.0,
+        UnityVertexFormat::SNorm8 => (f32::from(*bytes.first().ok_or_else(|| UnityMeshError::Truncated("SNorm8 component".into()))? as i8) / 127.0).max(-1.0),
+        UnityVertexFormat::UNorm16 => f32::from(u16::from_le_bytes(bytes.get(..2).ok_or_else(|| UnityMeshError::Truncated("UNorm16 component".into()))?.try_into().expect("two bytes"))) / 65535.0,
+        UnityVertexFormat::SNorm16 => (f32::from(i16::from_le_bytes(bytes.get(..2).ok_or_else(|| UnityMeshError::Truncated("SNorm16 component".into()))?.try_into().expect("two bytes"))) / 32767.0).max(-1.0),
+        UnityVertexFormat::UInt8 => f32::from(*bytes.first().ok_or_else(|| UnityMeshError::Truncated("UInt8 component".into()))?),
+        UnityVertexFormat::SInt8 => f32::from(*bytes.first().ok_or_else(|| UnityMeshError::Truncated("SInt8 component".into()))? as i8),
+        UnityVertexFormat::UInt16 => f32::from(u16::from_le_bytes(bytes.get(..2).ok_or_else(|| UnityMeshError::Truncated("UInt16 component".into()))?.try_into().expect("two bytes"))),
+        UnityVertexFormat::SInt16 => f32::from(i16::from_le_bytes(bytes.get(..2).ok_or_else(|| UnityMeshError::Truncated("SInt16 component".into()))?.try_into().expect("two bytes"))),
+        UnityVertexFormat::UInt32 => u32::from_le_bytes(bytes.get(..4).ok_or_else(|| UnityMeshError::Truncated("UInt32 component".into()))?.try_into().expect("four bytes")) as f32,
+    };
+    if !value.is_finite() { return Err(UnityMeshError::InvalidLayout("attribute contains NaN or infinity".into())); }
+    Ok(value)
+}
+
+fn channel_values(input: &UnityMeshDecodeInput<'_>, channel_index: u8, min_dim: u8, max_dim: u8) -> Result<Option<Vec<Vec<f32>>>, UnityMeshError> {
+    let Some(channel) = input.channels.iter().find(|c| c.channel == channel_index && c.dimension > 0) else { return Ok(None) };
+    if channel.dimension < min_dim || channel.dimension > max_dim {
+        return Err(UnityMeshError::InvalidLayout(format!("channel {channel_index} dimension {} is invalid", channel.dimension)));
+    }
+    let stream = input.streams.get(usize::from(channel.stream))
+        .ok_or_else(|| UnityMeshError::InvalidLayout(format!("channel {channel_index} references missing stream {}", channel.stream)))?;
+    if stream.stride == 0 { return Err(UnityMeshError::InvalidLayout(format!("stream {} has zero stride", channel.stream))); }
+    let component_size = channel.format.component_size();
+    let attribute_size = component_size.checked_mul(usize::from(channel.dimension))
+        .ok_or_else(|| UnityMeshError::LimitExceeded("attribute size overflow".into()))?;
+    let end_in_stride = (channel.offset as usize).checked_add(attribute_size)
+        .ok_or_else(|| UnityMeshError::LimitExceeded("channel offset overflow".into()))?;
+    if end_in_stride > stream.stride as usize {
+        return Err(UnityMeshError::InvalidLayout(format!("channel {channel_index} exceeds stream stride")));
+    }
+    let mut values = Vec::new();
+    values.try_reserve_exact(input.vertex_count as usize)
+        .map_err(|_| UnityMeshError::LimitExceeded("vertex attribute allocation failed".into()))?;
+    for vertex in 0..input.vertex_count as usize {
+        let start = (stream.offset as usize).checked_add(vertex.checked_mul(stream.stride as usize)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("vertex stride overflow".into()))?)
+            .and_then(|v| v.checked_add(channel.offset as usize))
+            .ok_or_else(|| UnityMeshError::LimitExceeded("vertex address overflow".into()))?;
+        let end = start.checked_add(attribute_size)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("vertex range overflow".into()))?;
+        let bytes = input.vertex_data.get(start..end)
+            .ok_or_else(|| UnityMeshError::Truncated(format!("channel {channel_index}, vertex {vertex}")))?;
+        let mut components = Vec::with_capacity(usize::from(channel.dimension));
+        for component in 0..usize::from(channel.dimension) {
+            components.push(read_component(&bytes[component * component_size..], channel.format)?);
+        }
+        values.push(components);
+    }
+    Ok(Some(values))
+}
+
+fn decode_indices(input: &UnityMeshDecodeInput<'_>) -> Result<Vec<UnityMeshPrimitive>, UnityMeshError> {
+    let index_size = match input.index_format {
+        0 => 2_usize, 1 => 4_usize,
+        other => return Err(UnityMeshError::UnsupportedIndexFormat(other)),
+    };
+    let mut primitives = Vec::new();
+    let mut total_indices = 0_u64;
+    for (submesh_index, submesh) in input.submeshes.iter().enumerate() {
+        if submesh.index_count == 0 { continue; }
+        let start = submesh.first_byte as usize;
+        let byte_count = (submesh.index_count as usize).checked_mul(index_size)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("index byte count overflow".into()))?;
+        let end = start.checked_add(byte_count)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("index range overflow".into()))?;
+        let bytes = input.index_buffer.get(start..end)
+            .ok_or_else(|| UnityMeshError::Truncated(format!("submesh {submesh_index} indices")))?;
+        let mut indices = Vec::with_capacity(submesh.index_count as usize);
+        for chunk in bytes.chunks_exact(index_size) {
+            let raw = if index_size == 2 {
+                u32::from(u16::from_le_bytes(chunk.try_into().expect("two-byte index")))
+            } else { u32::from_le_bytes(chunk.try_into().expect("four-byte index")) };
+            let adjusted = i64::from(raw) + i64::from(submesh.base_vertex);
+            if adjusted < 0 || adjusted >= i64::from(input.vertex_count) {
+                return Err(UnityMeshError::InvalidLayout(format!("submesh {submesh_index} index out of vertex range")));
+            }
+            indices.push(adjusted as u32);
+        }
+        let mode = match submesh.topology {
+            0 if indices.len() % 3 == 0 => 4,
+            2 if indices.len() % 2 == 0 => 1,
+            4 => 0,
+            0 => return Err(UnityMeshError::InvalidLayout(format!("triangle submesh {submesh_index} index count is not divisible by three"))),
+            2 => return Err(UnityMeshError::InvalidLayout(format!("line submesh {submesh_index} index count is not divisible by two"))),
+            1 | 3 => return Err(UnityMeshError::InvalidLayout(format!("topology {} needs explicit expansion", submesh.topology))),
+            other => return Err(UnityMeshError::InvalidLayout(format!("unknown Unity topology {other}"))),
+        };
+        total_indices = total_indices.checked_add(indices.len() as u64)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("total index count overflow".into()))?;
+        if total_indices > MAX_INDICES { return Err(UnityMeshError::LimitExceeded("index count exceeds safety limit".into())); }
+        primitives.push(UnityMeshPrimitive { indices, mode });
+    }
+    Ok(primitives)
+}
+
+/// Decode common uncompressed Unity Mesh vertex and index data.
+/// Supports common scalar formats and triangle, line, and point submeshes.
+/// Compressed meshes, quads, and line strips are explicitly unsupported.
+pub fn decode_unity_mesh(input: UnityMeshDecodeInput<'_>) -> Result<UnityDecodedMesh, UnityMeshError> {
+    if input.vertex_count == 0 || input.vertex_count > MAX_VERTICES {
+        return Err(UnityMeshError::LimitExceeded(format!("vertex count must be in 1..={MAX_VERTICES}")));
+    }
+    if input.submeshes.len() > MAX_SUBMESHES { return Err(UnityMeshError::LimitExceeded("submesh count exceeds limit".into())); }
+    let positions = channel_values(&input, 0, 3, 4)?
+        .ok_or_else(|| UnityMeshError::InvalidLayout("position channel is missing".into()))?
+        .into_iter().map(|v| [v[0], v[1], v[2]]).collect();
+    let normals = channel_values(&input, 1, 3, 3)?.map(|v| v.into_iter().map(|x| [x[0],x[1],x[2]]).collect());
+    let tangents = channel_values(&input, 2, 4, 4)?.map(|v| v.into_iter().map(|x| [x[0],x[1],x[2],x[3]]).collect());
+    let texcoord0 = channel_values(&input, 4, 2, 4)?.map(|v| v.into_iter().map(|x| [x[0],x[1]]).collect());
+    let colors0 = channel_values(&input, 3, 3, 4)?.map(|v| v.into_iter().map(|x| if x.len() == 3 {[x[0],x[1],x[2],1.0]} else {[x[0],x[1],x[2],x[3]]}).collect());
+    let primitives = decode_indices(&input)?;
+    if primitives.is_empty() { return Err(UnityMeshError::InvalidLayout("no supported non-empty submeshes".into())); }
+    Ok(UnityDecodedMesh { positions, normals, tangents, texcoord0, colors0, primitives })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnityGltfAsset { pub json: String, pub binary: Vec<u8> }
+fn align4(binary: &mut Vec<u8>) { while binary.len() % 4 != 0 { binary.push(0); } }
+
+fn append_f32(binary: &mut Vec<u8>, values: impl Iterator<Item=f32>) -> Result<(usize, usize), UnityMeshError> {
+    align4(binary);
+    let offset = binary.len();
+    for value in values {
+        if !value.is_finite() { return Err(UnityMeshError::Gltf("non-finite vertex attribute".into())); }
+        binary.extend_from_slice(&value.to_le_bytes());
+        if binary.len() > MAX_BUFFER_BYTES { return Err(UnityMeshError::LimitExceeded("glTF buffer exceeds 512 MiB".into())); }
+    }
+    Ok((offset, binary.len() - offset))
+}
+
+/// Create glTF 2.0 JSON and a companion mesh.bin buffer in little-endian form.
+pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset, UnityMeshError> {
+    let count = mesh.positions.len();
+    if count == 0 || count > MAX_VERTICES as usize { return Err(UnityMeshError::LimitExceeded("invalid glTF vertex count".into())); }
+    if mesh.primitives.is_empty() || mesh.primitives.len() > MAX_SUBMESHES { return Err(UnityMeshError::LimitExceeded("invalid glTF primitive count".into())); }
+    for len in [mesh.normals.as_ref().map(Vec::len),mesh.tangents.as_ref().map(Vec::len),mesh.texcoord0.as_ref().map(Vec::len),mesh.colors0.as_ref().map(Vec::len)].into_iter().flatten() {
+        if len != count { return Err(UnityMeshError::Gltf("attribute lengths differ from POSITION".into())); }
+    }
+
+    let mut binary = Vec::new();
+    let mut views: Vec<Value> = Vec::new();
+    let mut accessors: Vec<Value> = Vec::new();
+    let mut attributes = serde_json::Map::new();
+
+    let mut add_attribute = |name: &str, values: Vec<f32>, ty: &str, bounds: Option<(Vec<f32>,Vec<f32>)>| -> Result<(),UnityMeshError> {
+        let (offset,length) = append_f32(&mut binary, values.into_iter())?;
+        let view = views.len();
+        views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":length,"target":34962}));
+        let accessor = accessors.len();
+        let mut item = json!({"bufferView":view,"byteOffset":0,"componentType":5126,"count":count,"type":ty});
+        if let Some((min,max)) = bounds { item["min"] = json!(min); item["max"] = json!(max); }
+        accessors.push(item);
+        attributes.insert(name.to_owned(), json!(accessor));
+        Ok(())
+    };
+
+    let mut min = [f32::INFINITY;3]; let mut max = [f32::NEG_INFINITY;3];
+    for p in &mesh.positions { for axis in 0..3 { min[axis] = min[axis].min(p[axis]); max[axis] = max[axis].max(p[axis]); } }
+    add_attribute("POSITION",mesh.positions.iter().flat_map(|v|v.iter().copied()).collect(),"VEC3",Some((min.to_vec(),max.to_vec())))?;
+    if let Some(v)=&mesh.normals { add_attribute("NORMAL",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC3",None)?; }
+    if let Some(v)=&mesh.tangents { add_attribute("TANGENT",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC4",None)?; }
+    if let Some(v)=&mesh.texcoord0 { add_attribute("TEXCOORD_0",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
+    if let Some(v)=&mesh.colors0 { add_attribute("COLOR_0",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC4",None)?; }
+    drop(add_attribute);
+
+    let mut primitives = Vec::with_capacity(mesh.primitives.len());
+    let mut total_indices = 0_u64;
+    for primitive in &mesh.primitives {
+        if primitive.indices.is_empty() || !matches!(primitive.mode,0|1|4) { return Err(UnityMeshError::Gltf("empty or unsupported primitive".into())); }
+        total_indices = total_indices.checked_add(primitive.indices.len() as u64).ok_or_else(||UnityMeshError::LimitExceeded("index count overflow".into()))?;
+        if total_indices > MAX_INDICES { return Err(UnityMeshError::LimitExceeded("index count exceeds safety limit".into())); }
+        if primitive.indices.iter().any(|i|*i as usize>=count) { return Err(UnityMeshError::Gltf("index references missing vertex".into())); }
+        align4(&mut binary);
+        let offset=binary.len();
+        for index in &primitive.indices { binary.extend_from_slice(&index.to_le_bytes()); }
+        if binary.len()>MAX_BUFFER_BYTES { return Err(UnityMeshError::LimitExceeded("glTF buffer exceeds 512 MiB".into())); }
+        let view=views.len(); views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":binary.len()-offset,"target":34963}));
+        let accessor=accessors.len();
+        accessors.push(json!({"bufferView":view,"byteOffset":0,"componentType":5125,"count":primitive.indices.len(),"type":"SCALAR","min":[primitive.indices.iter().copied().min().unwrap_or(0)],"max":[primitive.indices.iter().copied().max().unwrap_or(0)]}));
+        primitives.push(json!({"attributes":attributes,"indices":accessor,"mode":primitive.mode}));
+    }
+    let document=json!({
+        "asset":{"version":"2.0","generator":"Reconstruction Platform"},
+        "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":primitives}],
+        "buffers":[{"uri":"mesh.bin","byteLength":binary.len()}],
+        "bufferViews":views,"accessors":accessors
+    });
+    let json=serde_json::to_string_pretty(&document).map_err(|e|UnityMeshError::Gltf(e.to_string()))?;
+    Ok(UnityGltfAsset{json,binary})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture()->(Vec<u8>,Vec<u8>,Vec<UnityMeshVertexChannel>,Vec<UnityMeshVertexStream>,Vec<UnityMeshSubMesh>){
+        let mut vertices=Vec::new();
+        for p in [[0.0_f32,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]] { for x in p {vertices.extend_from_slice(&x.to_le_bytes());} }
+        let indices=[0_u16,1,2].into_iter().flat_map(u16::to_le_bytes).collect();
+        let channels=vec![UnityMeshVertexChannel{channel:0,offset:0,format:UnityVertexFormat::Float32,dimension:3,stream:0}];
+        let streams=vec![UnityMeshVertexStream{offset:0,stride:12}];
+        let submeshes=vec![UnityMeshSubMesh{first_byte:0,index_count:3,topology:0,base_vertex:0,first_vertex:0,vertex_count:3}];
+        (vertices,indices,channels,streams,submeshes)
+    }
+    #[test] fn decodes_positions_and_triangle_indices(){
+        let(v,i,c,s,m)=fixture(); let d=decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&i,vertex_count:3,index_format:0,channels:&c,streams:&s,submeshes:&m}).unwrap();
+        assert_eq!(d.positions,vec![[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]]);
+        assert_eq!(d.primitives[0].indices,vec![0,1,2]); assert_eq!(d.primitives[0].mode,4);
+    }
+    #[test] fn decodes_u32_indices(){
+        let(v,_,c,s,m)=fixture(); let i=[0_u32,1,2].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let d=decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&i,vertex_count:3,index_format:1,channels:&c,streams:&s,submeshes:&m}).unwrap();
+        assert_eq!(d.primitives[0].indices,vec![0,1,2]);
+    }
+    #[test] fn rejects_truncated_vertex_stream_and_bad_index(){
+        let(mut v,i,c,s,m)=fixture(); v.truncate(20);
+        assert!(matches!(decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&i,vertex_count:3,index_format:0,channels:&c,streams:&s,submeshes:&m}),Err(UnityMeshError::Truncated(_))));
+        let(v,_,c,s,m)=fixture(); let bad=[0_u16,1,9].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        assert!(matches!(decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&bad,vertex_count:3,index_format:0,channels:&c,streams:&s,submeshes:&m}),Err(UnityMeshError::InvalidLayout(_))));
+    }
+    #[test] fn exports_glTF_2_with_companion_binary(){
+        let(v,i,c,s,m)=fixture(); let d=decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&i,vertex_count:3,index_format:0,channels:&c,streams:&s,submeshes:&m}).unwrap();
+        let asset=encode_unity_mesh_gltf(&d).unwrap(); let doc:Value=serde_json::from_str(&asset.json).unwrap();
+        assert_eq!(doc["asset"]["version"],"2.0"); assert_eq!(doc["accessors"][0]["count"],3);
+        assert_eq!(doc["meshes"][0]["primitives"][0]["mode"],4); assert_eq!(asset.binary.len(),48);
+    }
+    #[test] fn rejects_quad_topology_until_expansion_exists(){
+        let(v,i,c,s,_)=fixture(); let m=vec![UnityMeshSubMesh{first_byte:0,index_count:3,topology:1,base_vertex:0,first_vertex:0,vertex_count:3}];
+        assert!(matches!(decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&i,vertex_count:3,index_format:0,channels:&c,streams:&s,submeshes:&m}),Err(UnityMeshError::InvalidLayout(_))));
+    }
+}
