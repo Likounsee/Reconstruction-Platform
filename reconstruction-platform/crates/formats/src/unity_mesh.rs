@@ -78,6 +78,10 @@ pub struct UnityDecodedMesh {
     pub texcoord6: Option<Vec<[f32; 2]>>,
     pub texcoord7: Option<Vec<[f32; 2]>>,
     pub colors0: Option<Vec<[f32; 4]>>,
+    /// First four skin influences, exported as glTF JOINTS_0 / WEIGHTS_0.
+    /// Full skeleton nodes and inverse bind matrices are handled separately.
+    pub joints0: Option<Vec<[u16; 4]>>,
+    pub weights0: Option<Vec<[f32; 4]>>,
     pub primitives: Vec<UnityMeshPrimitive>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,9 +557,46 @@ pub fn decode_unity_mesh(input: UnityMeshDecodeInput<'_>) -> Result<UnityDecoded
             if dim == 3 { [x[0], x[1], x[2], 1.0] } else { [x[0], x[1], x[2], x[3]] }
         }).collect()
     });
+    let joint_channel = input.channels.iter().find(|channel| channel.channel == 13 && channel.dimension > 0);
+    let weight_channel = input.channels.iter().find(|channel| channel.channel == 12 && channel.dimension > 0);
+    if joint_channel.is_some() != weight_channel.is_some() {
+        return Err(UnityMeshError::InvalidLayout("skinning requires both blend-index and blend-weight channels".into()));
+    }
+    let (joints0, weights0) = if let (Some(joint_channel), Some(_weight_channel)) = (joint_channel, weight_channel) {
+        if !matches!(joint_channel.format, UnityVertexFormat::UInt8 | UnityVertexFormat::UInt16 | UnityVertexFormat::UInt32) {
+            return Err(UnityMeshError::InvalidLayout("blend-index channel must use an unsigned integer format".into()));
+        }
+        let (joint_dimension, joint_values) = channel_values(&input, 13, 4, 4)?
+            .ok_or_else(|| UnityMeshError::InvalidLayout("blend-index channel is missing".into()))?;
+        let (weight_dimension, weight_values) = channel_values(&input, 12, 4, 4)?
+            .ok_or_else(|| UnityMeshError::InvalidLayout("blend-weight channel is missing".into()))?;
+        if joint_dimension != 4 || weight_dimension != 4 {
+            return Err(UnityMeshError::InvalidLayout("skinning channels must contain exactly four influences".into()));
+        }
+        let joints = joint_values.chunks_exact(4).map(|values| {
+            let mut result = [0_u16; 4];
+            for (index, value) in values.iter().enumerate() {
+                if *value < 0.0 || *value > f32::from(u16::MAX) || value.fract() != 0.0 {
+                    return Err(UnityMeshError::InvalidLayout("blend index is not representable as u16".into()));
+                }
+                result[index] = *value as u16;
+            }
+            Ok(result)
+        }).collect::<Result<Vec<_>, _>>()?;
+        let weights = weight_values.chunks_exact(4).map(|values| {
+            let sum = values.iter().sum::<f32>();
+            if !sum.is_finite() || sum <= f32::EPSILON || values.iter().any(|value| *value < 0.0) {
+                return Err(UnityMeshError::InvalidLayout("blend weights must be finite, non-negative and have a positive sum".into()));
+            }
+            Ok([values[0] / sum, values[1] / sum, values[2] / sum, values[3] / sum])
+        }).collect::<Result<Vec<_>, _>>()?;
+        (Some(joints), Some(weights))
+    } else {
+        (None, None)
+    };
     let primitives = decode_indices(&input)?;
     if primitives.is_empty() { return Err(UnityMeshError::InvalidLayout("no supported non-empty submeshes".into())); }
-    Ok(UnityDecodedMesh { positions, normals, tangents, texcoord0, texcoord1, texcoord2, texcoord3, texcoord4, texcoord5, texcoord6, texcoord7, colors0, primitives })
+    Ok(UnityDecodedMesh { positions, normals, tangents, texcoord0, texcoord1, texcoord2, texcoord3, texcoord4, texcoord5, texcoord6, texcoord7, colors0, joints0, weights0, primitives })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,10 +619,13 @@ pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset,
     let count = mesh.positions.len();
     if count == 0 || count > MAX_VERTICES as usize { return Err(UnityMeshError::LimitExceeded("invalid glTF vertex count".into())); }
     if mesh.primitives.is_empty() || mesh.primitives.len() > MAX_SUBMESHES { return Err(UnityMeshError::LimitExceeded("invalid glTF primitive count".into())); }
-    for len in [mesh.normals.as_ref().map(Vec::len),mesh.tangents.as_ref().map(Vec::len),mesh.texcoord0.as_ref().map(Vec::len),mesh.texcoord1.as_ref().map(Vec::len),mesh.texcoord2.as_ref().map(Vec::len),mesh.texcoord3.as_ref().map(Vec::len),mesh.texcoord4.as_ref().map(Vec::len),mesh.texcoord5.as_ref().map(Vec::len),mesh.texcoord6.as_ref().map(Vec::len),mesh.texcoord7.as_ref().map(Vec::len),mesh.colors0.as_ref().map(Vec::len)].into_iter().flatten() {
+    for len in [mesh.normals.as_ref().map(Vec::len),mesh.tangents.as_ref().map(Vec::len),mesh.texcoord0.as_ref().map(Vec::len),mesh.texcoord1.as_ref().map(Vec::len),mesh.texcoord2.as_ref().map(Vec::len),mesh.texcoord3.as_ref().map(Vec::len),mesh.texcoord4.as_ref().map(Vec::len),mesh.texcoord5.as_ref().map(Vec::len),mesh.texcoord6.as_ref().map(Vec::len),mesh.texcoord7.as_ref().map(Vec::len),mesh.colors0.as_ref().map(Vec::len),mesh.joints0.as_ref().map(Vec::len),mesh.weights0.as_ref().map(Vec::len)].into_iter().flatten() {
         if len != count { return Err(UnityMeshError::Gltf("attribute lengths differ from POSITION".into())); }
     }
 
+    if mesh.joints0.is_some() != mesh.weights0.is_some() {
+        return Err(UnityMeshError::Gltf("JOINTS_0 and WEIGHTS_0 must be provided together".into()));
+    }
     let mut binary = Vec::new();
     let mut views: Vec<Value> = Vec::new();
     let mut accessors: Vec<Value> = Vec::new();
@@ -613,6 +657,22 @@ pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset,
     if let Some(v)=&mesh.texcoord6 { add_attribute("TEXCOORD_6",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
     if let Some(v)=&mesh.texcoord7 { add_attribute("TEXCOORD_7",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
     if let Some(v)=&mesh.colors0 { add_attribute("COLOR_0",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC4",None)?; }
+    if let Some(joints)=&mesh.joints0 {
+        align4(&mut binary);
+        let offset=binary.len();
+        for joint in joints.iter().flat_map(|values| values.iter()) {
+            binary.extend_from_slice(&joint.to_le_bytes());
+        }
+        if binary.len()>MAX_BUFFER_BYTES { return Err(UnityMeshError::LimitExceeded("glTF buffer exceeds 512 MiB".into())); }
+        let view=views.len();
+        views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":binary.len()-offset,"target":34962}));
+        let accessor=accessors.len();
+        accessors.push(json!({"bufferView":view,"byteOffset":0,"componentType":5123,"count":count,"type":"VEC4"}));
+        attributes.insert("JOINTS_0".to_owned(),json!(accessor));
+    }
+    if let Some(weights)=&mesh.weights0 {
+        add_attribute("WEIGHTS_0",weights.iter().flat_map(|values|values.iter().copied()).collect(),"VEC4",None)?;
+    }
     drop(add_attribute);
 
     let mut primitives = Vec::with_capacity(mesh.primitives.len());
@@ -676,6 +736,42 @@ mod tests {
         assert_eq!(doc["asset"]["version"],"2.0"); assert_eq!(doc["accessors"][0]["count"],3);
         assert_eq!(doc["meshes"][0]["primitives"][0]["mode"],4); assert_eq!(asset.binary.len(),48);
     }
+    #[test]
+    fn decodes_four_influence_skinning_and_exports_gltf_attributes() {
+        let mut vertices=Vec::new();
+        for (position, weights, joints) in [
+            ([0.0_f32,0.0,0.0],[0.5_f32,0.5,0.0,0.0],[0_u8,1,0,0]),
+            ([1.0,0.0,0.0],[0.25,0.25,0.25,0.25],[1,2,3,4]),
+            ([0.0,1.0,0.0],[1.0,0.0,0.0,0.0],[2,0,0,0]),
+        ] {
+            for value in position { vertices.extend_from_slice(&value.to_le_bytes()); }
+            for value in weights { vertices.extend_from_slice(&value.to_le_bytes()); }
+            vertices.extend_from_slice(&joints);
+        }
+        let indices=[0_u16,1,2].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let channels=vec![
+            UnityMeshVertexChannel{channel:0,offset:0,format:UnityVertexFormat::Float32,dimension:3,stream:0},
+            UnityMeshVertexChannel{channel:12,offset:12,format:UnityVertexFormat::Float32,dimension:4,stream:0},
+            UnityMeshVertexChannel{channel:13,offset:28,format:UnityVertexFormat::UInt8,dimension:4,stream:0},
+        ];
+        let streams=vec![UnityMeshVertexStream{offset:0,stride:32}];
+        let submeshes=vec![UnityMeshSubMesh{first_byte:0,index_count:3,topology:0,base_vertex:0,first_vertex:0,vertex_count:3}];
+        let decoded=decode_unity_mesh(UnityMeshDecodeInput{
+            vertex_data:&vertices,index_buffer:&indices,vertex_count:3,index_format:0,
+            channels:&channels,streams:&streams,submeshes:&submeshes,
+        }).unwrap();
+        assert_eq!(decoded.joints0.as_ref().unwrap()[1],[1,2,3,4]);
+        assert_eq!(decoded.weights0.as_ref().unwrap()[1],[0.25;4]);
+        let asset=encode_unity_mesh_gltf(&decoded).unwrap();
+        let document:Value=serde_json::from_str(&asset.json).unwrap();
+        let attributes=&document["meshes"][0]["primitives"][0]["attributes"];
+        assert!(attributes.get("JOINTS_0").is_some());
+        assert!(attributes.get("WEIGHTS_0").is_some());
+        let joint_accessor=document["accessors"][attributes["JOINTS_0"].as_u64().unwrap() as usize].clone();
+        assert_eq!(joint_accessor["componentType"],5123);
+        assert_eq!(joint_accessor["type"],"VEC4");
+    }
+
     #[test] fn expands_quad_and_line_strip_topologies(){
         let mut vertices=Vec::new();
         for p in [[0.0_f32,0.0,0.0],[1.0,0.0,0.0],[1.0,1.0,0.0],[0.0,1.0,0.0]] {
