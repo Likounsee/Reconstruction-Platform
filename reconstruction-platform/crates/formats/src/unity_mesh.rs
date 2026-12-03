@@ -1066,7 +1066,6 @@ mod tests {
 
 /// A scene-resolved joint used when exporting a Unity skinned mesh.
 /// Parent indices refer to this array; missing bones must not be guessed.
-#[derive(Debug, Clone, PartialEq)]
 /// A non-joint Transform retained between a joint and its nearest joint ancestor.
 /// These nodes are emitted as ordinary glTF nodes and are deliberately not
 /// added to the skin's joint list, preserving m_Bones/JOINTS_0 indices.
@@ -1259,19 +1258,19 @@ pub fn encode_unity_mesh_gltf_with_skin(
         "type":"MAT4"
     }));
     let scene_roots = std::iter::once(0_usize)
-        .chain(roots.iter().copied().map(|index| first_joint_node + index))
+        .chain(roots.iter().map(|index| intermediate_chains[*index].first().copied().unwrap_or(joint_node_indices[*index])))
         .collect::<Vec<_>>();
     document["nodes"] = json!(nodes);
     document["scenes"][0]["nodes"] = json!(scene_roots);
     let mut skin_document = json!({
-        "joints":(0..skin.joints.len()).map(|index| first_joint_node + index).collect::<Vec<_>>(),
+        "joints":joint_node_indices,
         "inverseBindMatrices":matrix_accessor
     });
     if let Some(name) = &skin.name {
         skin_document["name"] = json!(name);
     }
     if roots.len() == 1 {
-        skin_document["skeleton"] = json!(first_joint_node + roots[0]);
+        skin_document["skeleton"] = json!(intermediate_chains[roots[0]].first().copied().unwrap_or(joint_node_indices[roots[0]]));
     }
     document["skins"] = json!([skin_document]);
     document["buffers"][0]["byteLength"] = json!(asset.binary.len());
