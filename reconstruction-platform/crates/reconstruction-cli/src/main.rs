@@ -19,6 +19,11 @@ enum Command {
     ValidateFootprint { path: PathBuf },
     /// Validate a binary Playbook.
     ValidatePlaybook { path: PathBuf },
+    /// Inspect a PE, ELF or Mach-O executable without executing it.
+    InspectBinary {
+        #[arg(long)]
+        path: PathBuf,
+    },
     /// Inspect a supported game container header without extracting or decrypting it.
     InspectFormat {
         #[arg(long)]
@@ -141,6 +146,84 @@ enum Command {
 struct InstallationAnalysis {
     inventory: InventoryReport,
     analysis: AnalysisReport,
+    binary_inspections: Vec<BinaryInspectionResult>,
+}
+
+#[derive(serde::Serialize)]
+struct BinaryInspectionResult {
+    relative_path: String,
+    inspection: Option<BinaryInspection>,
+    error: Option<String>,
+}
+
+const MAX_BINARIES_PER_INSTALLATION: usize = 64;
+const MAX_TOTAL_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn inspect_installation_binaries(inventory: &InventoryReport) -> Vec<BinaryInspectionResult> {
+    let mut results = Vec::new();
+    let mut total_bytes = 0_u64;
+
+    for entry in &inventory.entries {
+        if !matches!(
+            entry.signature,
+            FileSignature::Pe | FileSignature::Elf | FileSignature::MachO
+        ) {
+            continue;
+        }
+
+        if results.len() >= MAX_BINARIES_PER_INSTALLATION {
+            results.push(BinaryInspectionResult {
+                relative_path: entry.relative_path.clone(),
+                inspection: None,
+                error: Some(format!(
+                    "binary inspection cap ({MAX_BINARIES_PER_INSTALLATION}) reached"
+                )),
+            });
+            break;
+        }
+
+        if entry.size_bytes > MAX_BINARY_SIZE {
+            results.push(BinaryInspectionResult {
+                relative_path: entry.relative_path.clone(),
+                inspection: None,
+                error: Some(format!(
+                    "binary exceeds per-file limit ({MAX_BINARY_SIZE} bytes)"
+                )),
+            });
+            continue;
+        }
+
+        if total_bytes.saturating_add(entry.size_bytes) > MAX_TOTAL_BINARY_BYTES {
+            results.push(BinaryInspectionResult {
+                relative_path: entry.relative_path.clone(),
+                inspection: None,
+                error: Some(format!(
+                    "installation binary-analysis budget ({MAX_TOTAL_BINARY_BYTES} bytes) reached"
+                )),
+            });
+            break;
+        }
+
+        total_bytes = total_bytes.saturating_add(entry.size_bytes);
+        let path = inventory.root.join(&entry.relative_path);
+        match inspect_binary(&path) {
+            Ok(mut inspection) => {
+                inspection.path = entry.relative_path.clone();
+                results.push(BinaryInspectionResult {
+                    relative_path: entry.relative_path.clone(),
+                    inspection: Some(inspection),
+                    error: None,
+                });
+            }
+            Err(error) => results.push(BinaryInspectionResult {
+                relative_path: entry.relative_path.clone(),
+                inspection: None,
+                error: Some(error.to_string()),
+            }),
+        }
+    }
+
+    results
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::Error>> {
@@ -170,7 +253,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let playbook = decode_playbook(&bytes)?;
             println!("valid Playbook: {}", playbook.id);
         }
-        Command::InspectBinary { path } => {\n            let inspection = inspect_binary(path)?;\n            print_json(&inspection)?;\n        }\n        Command::InspectFormat { path } => {
+        Command::InspectBinary { path } => {
+            let inspection = inspect_binary(path)?;
+            print_json(&inspection)?;
+        }\n        Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
             print_json(&inspection)?;
         }
@@ -1273,7 +1359,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Analyze { path, max_files, max_depth } => {
             let inventory = scan_installation(path, &ScanOptions { max_files, max_depth })?;
             let analysis = analyze_installation(&inventory);
-            print_json(&InstallationAnalysis { inventory, analysis })?;
+            let binary_inspections = inspect_installation_binaries(&inventory);
+            print_json(&InstallationAnalysis {
+                inventory,
+                analysis,
+                binary_inspections,
+            })?;
         }
         Command::Scan {
             path,
