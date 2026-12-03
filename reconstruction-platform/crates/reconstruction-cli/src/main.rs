@@ -1755,39 +1755,88 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         }
     }
     let scenes = scene_files.iter().map(|scene_file| {
-        let game_objects = graph.game_objects.iter()
+        let scene_prefab_nodes = graph.prefab_instances.iter()
+            .filter(|prefab| {
+                if prefab.file_path == *scene_file {
+                    return true;
+                }
+                let Some(parent) = &prefab.transform_parent else { return false };
+                let key = (
+                    parent.file_path.replace('\\', "/").to_ascii_lowercase(),
+                    parent.path_id,
+                );
+                transform_scenes.get(&key).is_some_and(|owners| {
+                    owners.len() == 1 && owners.contains(scene_file)
+                })
+            })
+            .collect::<Vec<_>>();
+        let prefabs = scene_prefab_nodes.iter()
+            .map(|prefab| build_unity_prefab_instance_export(
+                prefab, &graph.components, &graph.game_objects, &graph.objects,
+                &graph.prefab_object_mappings
+            ))
+            .collect::<Vec<_>>();
+
+        let reference_key = |file_path: &str, path_id: i64| {
+            (file_path.replace('\\', "/").to_ascii_lowercase(), path_id)
+        };
+        let mut removed_instances = BTreeSet::new();
+        for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter()) {
+            let retained = exported["instance_snapshot"]["objects"].as_array()
+                .into_iter().flatten()
+                .filter_map(|entry| {
+                    let reference = &entry["instance_object"];
+                    Some(reference_key(reference["file_path"].as_str()?, reference["path_id"].as_i64()?))
+                })
+                .collect::<BTreeSet<_>>();
+            for mapping in graph.prefab_object_mappings.iter().filter(|mapping| {
+                mapping.prefab_instance.path_id == prefab.path_id
+                    && mapping.prefab_instance.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                        &prefab.file_path.replace('\\', "/")
+                    )
+            }) {
+                let key = reference_key(&mapping.instance_object.file_path, mapping.instance_object.path_id);
+                if !retained.contains(&key) {
+                    removed_instances.insert(key);
+                }
+            }
+        }
+
+        let mut game_objects = graph.game_objects.iter()
             .filter(|game_object| game_object.scene_file.as_deref() == Some(scene_file.as_str()))
+            .filter(|game_object| !removed_instances.contains(&reference_key(&game_object.file_path, game_object.path_id)))
             .map(|game_object| {
                 let components = game_object.components.iter().filter_map(|reference| {
-                    let key = (reference.file_path.replace('\\', "/").to_ascii_lowercase(), reference.path_id);
-                    component_index.get(&key).copied()
+                    let key = reference_key(&reference.file_path, reference.path_id);
+                    if removed_instances.contains(&key) { return None; }
+                    component_index.get(&key).map(|component| serde_json::to_value(component).unwrap_or(serde_json::Value::Null))
                 }).collect::<Vec<_>>();
                 let mesh_links = components.iter().flat_map(|component| {
-                    component.references.iter()
-                        .filter(|edge| edge.property_path == "m_Mesh")
+                    component["references"].as_array().into_iter().flatten()
+                        .filter(|edge| edge["property_path"] == "m_Mesh")
                         .map(move |edge| serde_json::json!({
-                            "component_path_id": component.path_id,
-                            "mesh_file": edge.target_file_path,
-                            "mesh_path_id": edge.target_path_id,
-                            "resolved": edge.target_resolved
+                            "component_path_id": component["path_id"],
+                            "mesh_file": edge["target_file_path"],
+                            "mesh_path_id": edge["target_path_id"],
+                            "resolved": edge["target_resolved"]
                         }))
                 }).collect::<Vec<_>>();
                 let material_slots = components.iter().filter(|component| {
-                    component.kind == "MeshRenderer" || component.kind == "SkinnedMeshRenderer"
+                    component["kind"] == "MeshRenderer" || component["kind"] == "SkinnedMeshRenderer"
                 }).flat_map(|component| {
-                    component.references.iter()
-                        .filter(|edge| edge.property_path.contains("m_Materials") && edge.target_path_id != 0)
+                    component["references"].as_array().into_iter().flatten()
+                        .filter(|edge| edge["property_path"].as_str().is_some_and(|path| path.contains("m_Materials")) && edge["target_path_id"] != 0)
                         .map(move |edge| {
-                            let slot = edge.property_path.split("data[").nth(1)
+                            let slot = edge["property_path"].as_str().unwrap_or("").split("data[").nth(1)
                                 .and_then(|value| value.split(']').next())
                                 .and_then(|value| value.parse::<usize>().ok())
                                 .unwrap_or(0);
                             serde_json::json!({
-                                "renderer_path_id": component.path_id,
+                                "renderer_path_id": component["path_id"],
                                 "slot": slot,
-                                "material_file": edge.target_file_path,
-                                "material_path_id": edge.target_path_id,
-                                "resolved": edge.target_resolved
+                                "material_file": edge["target_file_path"],
+                                "material_path_id": edge["target_path_id"],
+                                "resolved": edge["target_resolved"]
                             })
                         })
                 }).collect::<Vec<_>>();
@@ -1806,36 +1855,161 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                         "parent": game_object.parent,
                         "children": game_object.children
                     },
-                    "components": components.iter().map(|component| serde_json::to_value(component).unwrap_or(serde_json::Value::Null)).collect::<Vec<_>>(),
+                    "components": components,
                     "mesh_links": mesh_links,
                     "material_slots": material_slots
                 })
             }).collect::<Vec<_>>();
+
+        // Apply each PrefabInstance's local object/component overlays to the scene copy.
+        // Shared source assets and the analysis graph remain immutable.
+        for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter()) {
+            let snapshot_objects = exported["instance_snapshot"]["objects"].as_array()
+                .cloned().unwrap_or_default();
+            for entry in snapshot_objects {
+                let instance = &entry["instance_object"];
+                let Some(instance_file) = instance["file_path"].as_str() else { continue };
+                let Some(instance_path_id) = instance["path_id"].as_i64() else { continue };
+                let class_id = entry["class_id"].as_i64().unwrap_or_default();
+                if class_id == 1 {
+                    if let Some(game_object) = game_objects.iter_mut().find(|value| {
+                        value["path_id"].as_i64() == Some(instance_path_id)
+                            && value["file_path"].as_str().is_some_and(|path| {
+                                path.replace('\\', "/").eq_ignore_ascii_case(&instance_file.replace('\\', "/"))
+                            })
+                    }) {
+                        if let Some(state) = entry["object_overlay"]["instance_state"].as_object() {
+                            for field in ["name", "active", "layer", "tag"] {
+                                if let Some(value) = state.get(field) { game_object[field] = value.clone(); }
+                            }
+                        }
+                    }
+                } else if class_id == 4 {
+                    let owner = &entry["transform_owner"];
+                    let Some(owner_id) = owner["path_id"].as_i64() else { continue };
+                    let Some(owner_file) = owner["file_path"].as_str() else { continue };
+                    if let Some(game_object) = game_objects.iter_mut().find(|value| {
+                        value["path_id"].as_i64() == Some(owner_id)
+                            && value["file_path"].as_str().is_some_and(|path| {
+                                path.replace('\\', "/").eq_ignore_ascii_case(&owner_file.replace('\\', "/"))
+                            })
+                    }) {
+                        if let Some(state) = entry["object_overlay"]["instance_state"].as_object() {
+                            for field in ["local_position", "local_rotation", "local_scale", "parent", "children"] {
+                                if let Some(value) = state.get(field) { game_object["transform"][field] = value.clone(); }
+                            }
+                        }
+                    }
+                } else if let Some(overlay) = entry["component_overlay"].as_object() {
+                    if let Some(game_object) = game_objects.iter_mut().find(|value| {
+                        value["components"].as_array().is_some_and(|components| components.iter().any(|component| {
+                            component["path_id"].as_i64() == Some(instance_path_id)
+                                && component["file_path"].as_str().is_some_and(|path| {
+                                    path.replace('\\', "/").eq_ignore_ascii_case(&instance_file.replace('\\', "/"))
+                                })
+                        }))
+                    }) {
+                        if let Some(component) = game_object["components"].as_array_mut().and_then(|components| {
+                            components.iter_mut().find(|component| {
+                                component["path_id"].as_i64() == Some(instance_path_id)
+                                    && component["file_path"].as_str().is_some_and(|path| {
+                                        path.replace('\\', "/").eq_ignore_ascii_case(&instance_file.replace('\\', "/"))
+                                    })
+                            })
+                        }) {
+                            if let Some(updated) = overlay.get("component") { *component = updated.clone(); }
+                        }
+                    }
+                }
+            }
+
+            // Added GameObjects are serialized objects too; include them when the graph
+            // did not already place them in this scene.
+            for added in exported["instance_snapshot"]["added_game_objects"].as_array().into_iter().flatten() {
+                if added["resolved"] != true { continue; }
+                let Some(value) = added.get("game_object") else { continue };
+                let Some(path_id) = value["path_id"].as_i64() else { continue };
+                let Some(file_path) = value["file_path"].as_str() else { continue };
+                if !game_objects.iter().any(|existing| {
+                    existing["path_id"].as_i64() == Some(path_id)
+                        && existing["file_path"].as_str().is_some_and(|path| path.eq_ignore_ascii_case(file_path))
+                }) {
+                    let mut value = value.clone();
+                    value["prefab_instance_path_id"] = serde_json::json!(prefab.path_id);
+                    game_objects.push(value);
+                }
+            }
+
+            // Attach added components to their owning GameObject without duplicating
+            // components that were already present in the scene graph.
+            for added in exported["instance_snapshot"]["added_components"].as_array().into_iter().flatten() {
+                if added["resolved"] != true { continue; }
+                let Some(component) = added.get("component") else { continue };
+                let owner = &component["owner"];
+                let (Some(owner_id), Some(owner_file), Some(component_id), Some(component_file)) = (
+                    owner["path_id"].as_i64(), owner["file_path"].as_str(),
+                    component["path_id"].as_i64(), component["file_path"].as_str()
+                ) else { continue };
+                if let Some(game_object) = game_objects.iter_mut().find(|value| {
+                    value["path_id"].as_i64() == Some(owner_id)
+                        && value["file_path"].as_str().is_some_and(|path| path.eq_ignore_ascii_case(owner_file))
+                }) {
+                    let components = game_object["components"].as_array_mut();
+                    if let Some(components) = components {
+                        if !components.iter().any(|value| value["path_id"].as_i64() == Some(component_id)
+                            && value["file_path"].as_str().is_some_and(|path| path.eq_ignore_ascii_case(component_file))) {
+                            components.push(component.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rebuild resource links from the final component copies, after Prefab overrides.
+        for game_object in &mut game_objects {
+            let components = game_object["components"].as_array().cloned().unwrap_or_default();
+            game_object["mesh_links"] = serde_json::Value::Array(components.iter().flat_map(|component| {
+                component["references"].as_array().into_iter().flatten()
+                    .filter(|edge| edge["property_path"] == "m_Mesh")
+                    .map(|edge| serde_json::json!({
+                        "component_path_id": component["path_id"],
+                        "mesh_file": edge["target_file_path"],
+                        "mesh_path_id": edge["target_path_id"],
+                        "resolved": edge["target_resolved"]
+                    }))
+            }).collect());
+            game_object["material_slots"] = serde_json::Value::Array(components.iter().filter(|component| {
+                component["kind"] == "MeshRenderer" || component["kind"] == "SkinnedMeshRenderer"
+            }).flat_map(|component| {
+                component["references"].as_array().into_iter().flatten()
+                    .filter(|edge| edge["property_path"].as_str().is_some_and(|path| path.contains("m_Materials")) && edge["target_path_id"] != 0)
+                    .map(|edge| serde_json::json!({
+                        "renderer_path_id": component["path_id"],
+                        "slot": edge["property_path"].as_str().unwrap_or("").split("data[").nth(1)
+                            .and_then(|value| value.split(']').next()).and_then(|value| value.parse::<usize>().ok()).unwrap_or(0),
+                        "material_file": edge["target_file_path"],
+                        "material_path_id": edge["target_path_id"],
+                        "resolved": edge["target_resolved"]
+                    }))
+            }).collect());
+        }
+
         let roots = graph.scene_roots.iter()
             .filter(|roots| roots.scene_file == *scene_file)
             .map(|roots| serde_json::to_value(roots).unwrap_or(serde_json::Value::Null))
-            .collect::<Vec<_>>();
-        let prefabs = graph.prefab_instances.iter()
-            .filter(|prefab| {
-                if prefab.file_path == *scene_file {
-                    return true;
-                }
-                let Some(parent) = &prefab.transform_parent else { return false };
-                let key = (
-                    parent.file_path.replace('\\', "/").to_ascii_lowercase(),
-                    parent.path_id,
-                );
-                transform_scenes.get(&key).is_some_and(|owners| {
-                    owners.len() == 1 && owners.contains(scene_file)
-                })
-            })
-            .map(|prefab| build_unity_prefab_instance_export(prefab, &graph.components, &graph.game_objects, &graph.objects, &graph.prefab_object_mappings))
             .collect::<Vec<_>>();
         serde_json::json!({
             "file_path": scene_file,
             "roots": roots,
             "game_objects": game_objects,
-            "prefab_instances": prefabs
+            "prefab_instances": prefabs,
+            "prefab_instance_merge": {
+                "applied_prefab_instances": prefabs.len(),
+                "removed_mapped_objects": removed_instances.len(),
+                "merged_added_game_objects": prefabs.iter().map(|prefab| prefab["instance_snapshot"]["added_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count())).sum::<usize>(),
+                "fully_materialized": false,
+                "remaining_work": ["nested Prefabs and variants", "complete Unity runtime component semantics"]
+            }
         })
     }).collect::<Vec<_>>();
 
