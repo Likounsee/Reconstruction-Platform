@@ -370,6 +370,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 file_path: Option<String>,
                 path_id: i64,
                 resolved: bool,
+                gltf_texture: Option<usize>,
             }
             #[derive(serde::Serialize)]
             struct MaterialRecord {
@@ -487,6 +488,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for material in &materials {
                 material_keys.insert((normalized(&material.file_path), material.path_id));
             }
+            let texture_resources = graph.resources.iter()
+                .filter(|resource| resource.kind == reconstruction_analysis::UnityResourceKind::Texture2D)
+                .map(|resource| ((normalized(&resource.file_path), resource.path_id), resource))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let mut exported_texture_indices = std::collections::BTreeMap::<(String, i64), usize>::new();
+            let mut gltf_images = Vec::<serde_json::Value>::new();
+            let mut gltf_textures = Vec::<serde_json::Value>::new();
 
             for material in &materials {
                 let mut warnings = Vec::new();
@@ -510,12 +518,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(|v| v.split(']').next()).and_then(|v| v.parse::<usize>().ok());
                     let property = index.and_then(|i| texture_names.get(&i).map(|v| v.0.clone()))
                         .unwrap_or_else(|| format!("texture@{}", edge.target_path_id));
+                    let target_file = edge.target_file_path.clone()
+                        .unwrap_or_else(|| material.file_path.clone());
+                    let texture_key = (normalized(&target_file), edge.target_path_id);
+                    let mut gltf_texture = exported_texture_indices.get(&texture_key).copied();
+                    if gltf_texture.is_none() && edge.target_resolved {
+                        if let Some(texture_resource) = texture_resources.get(&texture_key) {
+                            match export_unity_texture_png(texture_resource, &root, &output) {
+                                Ok(uri) => {
+                                    let texture_index = gltf_textures.len();
+                                    gltf_images.push(serde_json::json!({ "uri": uri }));
+                                    gltf_textures.push(serde_json::json!({ "source": texture_index }));
+                                    exported_texture_indices.insert(texture_key.clone(), texture_index);
+                                    gltf_texture = Some(texture_index);
+                                }
+                                Err(error) => warnings.push(format!(
+                                    "texture {}:{} ({property}) was not exported: {error}",
+                                    target_file, edge.target_path_id
+                                )),
+                            }
+                        } else {
+                            warnings.push(format!(
+                                "texture target {}:{} ({property}) is absent from the indexed resource graph",
+                                target_file, edge.target_path_id
+                            ));
+                        }
+                    }
                     texture_bindings.push(TextureBinding {
                         semantic: texture_semantic(&property).into(),
                         property,
-                        file_path: edge.target_file_path.clone(),
+                        file_path: Some(target_file),
                         path_id: edge.target_path_id,
                         resolved: edge.target_resolved,
+                        gltf_texture,
                     });
                 }
                 texture_bindings.sort_by(|a, b| a.property.cmp(&b.property).then_with(|| a.path_id.cmp(&b.path_id)));
@@ -575,6 +610,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(color) = material.base_color {
                     pbr["baseColorFactor"] = serde_json::json!(color.map(|v| v.clamp(0.0, 1.0)));
                 }
+                for binding in &material.texture_bindings {
+                    let Some(index) = binding.gltf_texture else { continue };
+                    let texture_info = serde_json::json!({ "index": index });
+                    match binding.semantic.as_str() {
+                        "base_color" => pbr["baseColorTexture"] = texture_info,
+                        "metallic_roughness" => pbr["metallicRoughnessTexture"] = texture_info,
+                        _ => {}
+                    }
+                }
                 let mut document = serde_json::json!({
                     "name": material.name,
                     "pbrMetallicRoughness": pbr,
@@ -589,6 +633,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 });
+                for binding in &material.texture_bindings {
+                    let Some(index) = binding.gltf_texture else { continue };
+                    let texture_info = serde_json::json!({ "index": index });
+                    match binding.semantic.as_str() {
+                        "normal" => document["normalTexture"] = texture_info,
+                        "emissive" => document["emissiveTexture"] = texture_info,
+                        "occlusion" => document["occlusionTexture"] = texture_info,
+                        _ => {}
+                    }
+                }
                 if let Some(emission) = material.emission {
                     document["emissiveFactor"] = serde_json::json!([
                         emission[0].max(0.0).min(1.0),
@@ -606,7 +660,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }).collect::<Vec<_>>();
             let gltf_document = serde_json::json!({
                 "asset": { "version": "2.0", "generator": "Reconstruction Platform" },
-                "materials": gltf_materials
+                "materials": gltf_materials,
+                "textures": gltf_textures,
+                "images": gltf_images
             });
             let gltf_path = output.join("unity-materials.gltf");
             let gltf_bytes = serde_json::to_vec_pretty(&gltf_document)?;
