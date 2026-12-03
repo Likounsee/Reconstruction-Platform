@@ -184,7 +184,9 @@ fn parse_node(
             return Err(format!("{} has an unsupported PPtr TypeTree layout", if path.is_empty() { type_name } else { &path }));
         }
         let file_id = reader.read_i32()?;
+        apply_node_alignment(&nodes[children[0]], reader)?;
         let path_id = reader.read_i64()?;
+        apply_node_alignment(&nodes[children[1]], reader)?;
         if path_id != 0 {
             if references.len() >= MAX_REFERENCES_PER_OBJECT {
                 return Err("object reference count exceeds the safety limit".into());
@@ -204,6 +206,7 @@ fn parse_node(
             return Err("Array TypeTree node does not contain size and data children".into());
         }
         let count = reader.read_i32()?;
+        apply_node_alignment(&nodes[children[0]], reader)?;
         if count < 0 || count as usize > MAX_ARRAY_ELEMENTS {
             return Err(format!("array length {count} is outside the supported range"));
         }
@@ -267,6 +270,14 @@ fn decode_object_references(
     }
     if serialized_type.type_tree_nodes.is_empty() {
         return Err("object has no inline TypeTree; semantic reference decoding is unavailable".into());
+    }
+    if serialized_type.class_id == 114
+        && serialized_type.type_tree_format_version.is_some_and(|version| version >= 32)
+    {
+        return Err(
+            "Unity 6.7+ MonoBehaviour payload may contain the out-of-tree SerializeReference registry; decoding is intentionally skipped"
+                .into(),
+        );
     }
     let mut reader = PayloadReader::new(payload, endianness);
     let mut references = Vec::new();
@@ -510,6 +521,28 @@ mod tests {
         let refs = decode_object_references(&payload, &serialized_type, MetadataEndianness::Big).unwrap();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].path_id, 99);
+    }
+
+    #[test]
+    fn refuses_unmodelled_unity_6_7_monobehaviour_registry_layout() {
+        let serialized_type = UnitySerializedType {
+            class_id: 114,
+            is_stripped: false,
+            script_type_index: -1,
+            script_id: None,
+            old_type_hash: String::new(),
+            type_tree_content_hash: None,
+            type_tree_format_version: Some(32),
+            inline_type_tree: true,
+            type_tree_nodes: vec![node(0, "MonoBehaviour", "Base", -1, 0)],
+            type_tree_strings: Vec::new(),
+            type_dependencies: Vec::new(),
+            class_name: None,
+            namespace: None,
+            assembly_name: None,
+        };
+        let error = decode_object_references(&[], &serialized_type, MetadataEndianness::Little).unwrap_err();
+        assert!(error.contains("SerializeReference registry"));
     }
 
     #[test]
