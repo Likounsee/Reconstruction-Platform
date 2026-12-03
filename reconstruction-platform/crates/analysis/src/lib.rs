@@ -1512,6 +1512,7 @@ mod tests {
         assert!(scenes[0].unresolved_roots.is_empty());
     }
 
+    #[test]
     fn unknown_engine_is_explicit() {
         let report = analyze_inventory(&inventory(vec![entry("readme.txt", FileKind::Unknown)]));
         assert!(report.engines.is_empty());
