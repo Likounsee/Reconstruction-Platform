@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BINARY_SIZE};
+use reconstruction_disassembly::disassemble_binary;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
@@ -23,6 +24,14 @@ enum Command {
     InspectBinary {
         #[arg(long)]
         path: PathBuf,
+    },
+    /// Disassemble x86/x86-64 functions from a PE, ELF or Mach-O executable.
+    DisassembleBinary {
+        #[arg(long)]
+        path: PathBuf,
+        /// Maximum number of decoded instructions in the report.
+        #[arg(long, default_value_t = 100_000)]
+        max_instructions: usize,
     },
     /// Inspect a supported game container header without extracting or decrypting it.
     InspectFormat {
@@ -256,6 +265,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectBinary { path } => {
             let inspection = inspect_binary(path)?;
             print_json(&inspection)?;
+        }
+        Command::DisassembleBinary { path, max_instructions } => {
+            let report = disassemble_binary(path, max_instructions)?;
+            print_json(&report)?;
         }
         Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
