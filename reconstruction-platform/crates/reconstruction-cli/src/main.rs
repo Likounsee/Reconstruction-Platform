@@ -1219,7 +1219,7 @@ fn build_unity_prefab_instance_export(
     objects: &[reconstruction_analysis::UnityAssetObjectNode],
     prefab_mappings: &[reconstruction_analysis::UnityPrefabObjectMapping],
 ) -> serde_json::Value {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     let mut exported = serde_json::to_value(prefab).unwrap_or(serde_json::Value::Null);
     let resolve_reference = |reference: &reconstruction_analysis::UnityAssetObjectReference| {
@@ -1506,19 +1506,50 @@ fn build_unity_prefab_instance_export(
                 &right.file_path.replace('\\', "/")
             )
     };
+    let reference_key = |reference: &reconstruction_analysis::UnityAssetObjectReference| {
+        (reference.file_path.replace('\\', "/").to_ascii_lowercase(), reference.path_id)
+    };
+    let mut removed_object_keys = BTreeSet::new();
+    for reference in &prefab.removed_components {
+        removed_object_keys.insert(reference_key(reference));
+    }
+    let mut pending_removed_game_objects = prefab.removed_game_objects.clone();
+    while let Some(reference) = pending_removed_game_objects.pop() {
+        if !removed_object_keys.insert(reference_key(&reference)) {
+            continue;
+        }
+        let Some(game_object) = game_objects.iter().find(|value| {
+            value.path_id == reference.path_id
+                && value.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace('\\', "/")
+                )
+        }) else {
+            continue;
+        };
+        if let Some(transform) = &game_object.transform {
+            removed_object_keys.insert(reference_key(transform));
+        }
+        for component in &game_object.components {
+            removed_object_keys.insert(reference_key(component));
+        }
+        for child_transform in &game_object.children {
+            if let Some(child_game_object) = game_objects.iter().find(|value| {
+                value.transform.as_ref().is_some_and(|transform| same_reference(transform, child_transform))
+            }) {
+                pending_removed_game_objects.push(reconstruction_analysis::UnityAssetObjectReference {
+                    file_path: child_game_object.file_path.clone(),
+                    path_id: child_game_object.path_id,
+                });
+            }
+        }
+    }
     let mapped_instance_objects = prefab_mappings.iter()
         .filter(|mapping| same_reference(&mapping.prefab_instance, &reconstruction_analysis::UnityAssetObjectReference {
             file_path: prefab.file_path.clone(), path_id: prefab.path_id,
         }))
         .filter(|mapping| {
-            !prefab.removed_components.iter().any(|reference| {
-                same_reference(reference, &mapping.source_object)
-                    || same_reference(reference, &mapping.instance_object)
-            })
-            && !prefab.removed_game_objects.iter().any(|reference| {
-                same_reference(reference, &mapping.source_object)
-                    || same_reference(reference, &mapping.instance_object)
-            })
+            !removed_object_keys.contains(&reference_key(&mapping.source_object))
+                && !removed_object_keys.contains(&reference_key(&mapping.instance_object))
         })
         .map(|mapping| {
             let component_overlay = component_overlays.get(&(
