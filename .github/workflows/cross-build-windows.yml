@@ -19,6 +19,8 @@ jobs:
       matrix:
         package: [reconstruction-domain, reconstruction-footprints, reconstruction-save-crypto, reconstruction-scanner, reconstruction-analysis, reconstruction-cli]
     steps:
+      - name: Configure Git for the repository SHA-256 object format
+        run: git config --global init.defaultObjectFormat sha256
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
