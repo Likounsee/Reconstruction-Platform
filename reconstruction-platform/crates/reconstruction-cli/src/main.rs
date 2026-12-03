@@ -1,10 +1,90 @@
-use clap::{Parser,Subcommand};
-use reconstruction_footprints::{decode_playbook,SourceFootprint,TargetFootprint};
-use std::{fs,path::PathBuf,process::ExitCode};
-#[derive(Parser)]#[command(name="reconstruction-cli",version)]struct Cli{#[command(subcommand)]cmd:Command}
-#[derive(Subcommand)]enum Command{ValidateFootprint{path:PathBuf},ValidatePlaybook{path:PathBuf}}
-fn run()->Result<(),Box<dyn std::error::Error>>{match Cli::parse().cmd{
- Command::ValidateFootprint{path}=>{let s=fs::read_to_string(path)?;let v:toml::Value=toml::from_str(&s)?;if v.get("engine").is_some(){let f=SourceFootprint::from_toml(&s)?;println!("valid source footprint: {}",f.id)}else{let f=TargetFootprint::from_toml(&s)?;println!("valid target footprint: {}",f.id)}},
- Command::ValidatePlaybook{path}=>{let b=fs::read(path)?;let p=decode_playbook(&b)?;println!("valid Playbook: {}",p.id)}
-}Ok(())}
-fn main()->ExitCode{match run(){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("validation failed: {e}");ExitCode::FAILURE}}}
+use clap::{Parser, Subcommand};
+use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
+use reconstruction_scanner::{discover_installations, scan_installation, ScanOptions};
+use std::{fs, path::PathBuf, process::ExitCode};
+
+#[derive(Parser)]
+#[command(name = "reconstruction-cli", version, about = "Reconstruction Platform tooling")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Validate a source or target Footprint TOML file.
+    ValidateFootprint { path: PathBuf },
+    /// Validate a binary Playbook.
+    ValidatePlaybook { path: PathBuf },
+    /// Discover locally installed games from supported platform manifests.
+    Discover,
+    /// Scan a game directory and emit a deterministic SHA-256 inventory as JSON.
+    Scan {
+        /// Root directory of the original game installation.
+        #[arg(long)]
+        path: PathBuf,
+        /// Maximum number of files to hash (safety limit).
+        #[arg(long, default_value_t = 1_000_000)]
+        max_files: usize,
+        /// Maximum directory traversal depth (safety limit).
+        #[arg(long, default_value_t = 64)]
+        max_depth: usize,
+    },
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::Error>> {
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    serde_json::to_writer_pretty(&mut output, value)?;
+    use std::io::Write;
+    writeln!(output)?;
+    Ok(())
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    match Cli::parse().cmd {
+        Command::ValidateFootprint { path } => {
+            let source = fs::read_to_string(path)?;
+            let value: toml::Value = toml::from_str(&source)?;
+            if value.get("engine").is_some() {
+                let footprint = SourceFootprint::from_toml(&source)?;
+                println!("valid source footprint: {}", footprint.id);
+            } else {
+                let footprint = TargetFootprint::from_toml(&source)?;
+                println!("valid target footprint: {}", footprint.id);
+            }
+        }
+        Command::ValidatePlaybook { path } => {
+            let bytes = fs::read(path)?;
+            let playbook = decode_playbook(&bytes)?;
+            println!("valid Playbook: {}", playbook.id);
+        }
+        Command::Discover => {
+            let candidates = discover_installations();
+            print_json(&candidates)?;
+        }
+        Command::Scan {
+            path,
+            max_files,
+            max_depth,
+        } => {
+            let options = ScanOptions {
+                max_files,
+                max_depth,
+            };
+            let report = scan_installation(path, &options)?;
+            print_json(&report)?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("operation failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
