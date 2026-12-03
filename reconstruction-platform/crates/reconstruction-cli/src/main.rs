@@ -197,7 +197,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let basename = PathBuf::from(&resource.file_path)
                     .file_name().and_then(|name| name.to_str()).unwrap_or("unity-assets");
                 let filename = format!("{}-{}-{:?}.unityobj", basename, resource.path_id, resource.kind)
-                    .replace(['/', '\\\\', ':'], "_");
+                    .replace('/', "_").replace('\\\\', "_").replace(':', "_");
                 let destination = output.join(&filename);
                 let write_result = (|| -> Result<(), Box<dyn std::error::Error>> {
                     use std::io::Write;
