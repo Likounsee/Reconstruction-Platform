@@ -1,7 +1,7 @@
 //! Bounded decoding of common Unity Texture2D stream formats into RGBA8 pixels.
 //!
 //! Supported Unity TextureFormat values: RGB24 (3), RGBA32 (4), DXT1 (10),
-//! DXT5 (12), and BGRA32 (14). Other formats are rejected explicitly.
+//! DXT3 (11), DXT5 (12), and BGRA32 (14). Other formats are rejected explicitly.
 use thiserror::Error;
 
 const MAX_DIMENSION: u32 = 16_384;
@@ -71,6 +71,19 @@ fn decode_bc1_block(block: &[u8], output: &mut [u8], width: usize, height: usize
     }
 }
 
+fn decode_bc2_block(block: &[u8], output: &mut [u8], width: usize, height: usize, bx: usize, by: usize) {
+    let alpha_bits = u64::from_le_bytes(block[0..8].try_into().expect("fixed BC2 alpha block"));
+    let palette = color_palette(&block[8..16], true);
+    let color_indices = u32::from_le_bytes(block[12..16].try_into().expect("fixed BC2 color block"));
+    for pixel in 0..16 {
+        let color_index = ((color_indices >> (pixel * 2)) & 3) as usize;
+        let alpha = ((alpha_bits >> (pixel * 4)) & 0x0f) as u8 * 17;
+        let mut color = palette[color_index];
+        color[3] = alpha;
+        write_block_pixel(output, width, height, bx, by, pixel % 4, pixel / 4, color);
+    }
+}
+
 fn decode_bc3_block(block: &[u8], output: &mut [u8], width: usize, height: usize, bx: usize, by: usize) {
     let alpha0 = block[0];
     let alpha1 = block[1];
@@ -120,7 +133,7 @@ pub fn decode_unity_texture_rgba8(
         3 => usize::try_from(pixels.checked_mul(3).ok_or(UnityTextureError::SizeOverflow)?)
             .map_err(|_| UnityTextureError::SizeOverflow)?,
         4 | 14 => pixel_bytes,
-        10 | 12 => {
+        10 | 11 | 12 => {
             let blocks_x = u64::from(width.div_ceil(4));
             let blocks_y = u64::from(height.div_ceil(4));
             let block_bytes = if texture_format == 10 { 8 } else { 16 };
@@ -156,6 +169,8 @@ pub fn decode_unity_texture_rgba8(
                     let block = &bytes[offset..offset + block_size];
                     if texture_format == 10 {
                         decode_bc1_block(block, &mut output, width as usize, height as usize, bx, by);
+                    } else if texture_format == 11 {
+                        decode_bc2_block(block, &mut output, width as usize, height as usize, bx, by);
                     } else {
                         decode_bc3_block(block, &mut output, width as usize, height as usize, bx, by);
                     }
@@ -186,6 +201,16 @@ mod tests {
         let rgba = decode_unity_texture_rgba8(&block, 4, 4, 10).unwrap();
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         assert_eq!(rgba.len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn decodes_dxt3_explicit_alpha() {
+        let mut block = vec![0xff; 8];
+        block.extend_from_slice(&0x07e0_u16.to_le_bytes());
+        block.extend_from_slice(&0x0000_u16.to_le_bytes());
+        block.extend_from_slice(&[0; 4]);
+        let rgba = decode_unity_texture_rgba8(&block, 4, 4, 11).unwrap();
+        assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
     }
 
     #[test]
