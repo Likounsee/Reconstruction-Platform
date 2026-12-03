@@ -2974,11 +2974,11 @@ mod tests {
         });
         let objects = vec![
             serde_json::json!({"name":"Root","transform":tr(10, serde_json::Value::Null, 0.0)}),
-            serde_json::json!({"name":"SpacerA","transform":tr(11, {"file_path":"level0","path_id":10}, 1.0)}),
-            serde_json::json!({"name":"SpacerB","transform":tr(12, {"file_path":"level0","path_id":11}, 2.0)}),
-            serde_json::json!({"name":"Left","transform":tr(20, {"file_path":"level0","path_id":12}, 3.0)}),
-            serde_json::json!({"name":"SpacerC","transform":tr(13, {"file_path":"level0","path_id":10}, 4.0)}),
-            serde_json::json!({"name":"Right","transform":tr(30, {"file_path":"level0","path_id":13}, 5.0)})
+            serde_json::json!({"name":"SpacerA","transform":tr(11, serde_json::json!({"file_path":"level0","path_id":10}), 1.0)}),
+            serde_json::json!({"name":"SpacerB","transform":tr(12, serde_json::json!({"file_path":"level0","path_id":11}), 2.0)}),
+            serde_json::json!({"name":"Left","transform":tr(20, serde_json::json!({"file_path":"level0","path_id":12}), 3.0)}),
+            serde_json::json!({"name":"SpacerC","transform":tr(13, serde_json::json!({"file_path":"level0","path_id":10}), 4.0)}),
+            serde_json::json!({"name":"Right","transform":tr(30, serde_json::json!({"file_path":"level0","path_id":13}), 5.0)})
         ];
         let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0];3];
         let skin = build_unity_gltf_skin_for_renderer(&component, &objects, &bind_poses).unwrap();
