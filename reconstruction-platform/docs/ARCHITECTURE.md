@@ -38,6 +38,17 @@ Couches :
 
 Les crates métier ne dépendent pas de l'interface desktop, de GitHub ou d'un backend graphique concret. Les intégrations passent par des traits et des adaptateurs versionnés.
 
+### Crates Rust actuellement créées
+
+- `reconstruction-domain` : identifiants typés, modèles d'installation et machine à états des tâches.
+- `reconstruction-scanner` : découverte best-effort Steam/Epic/GOG, parcours borné et inventaire SHA-256.
+- `reconstruction-analysis` : classement heuristique des moteurs avec preuves associées ; aucune compatibilité n'est déduite de ce seul classement.
+- `reconstruction-footprints` : Footprints et format binaire des Playbooks.
+- `reconstruction-save-crypto` : format GhostSave existant.
+- `reconstruction-cli` : commandes de validation, découverte, inventaire et analyse.
+
+La découverte automatique reste best-effort : les dossiers autonomes et bibliothèques personnalisées sont pris en charge par sélection manuelle. Le scanner ne suit pas les liens symboliques, calcule les empreintes en flux et impose des limites de profondeur et de nombre de fichiers.
+
 ## 3. Modèle de domaine
 
 Entités principales :
