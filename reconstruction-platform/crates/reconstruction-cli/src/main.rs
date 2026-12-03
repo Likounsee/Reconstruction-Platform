@@ -1530,7 +1530,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 }
-}
 
 fn main() -> ExitCode {
     match run() {
