@@ -529,7 +529,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let mut gltf_texture = exported_texture_indices.get(&export_key).copied();
                     if gltf_texture.is_none() && edge.target_resolved {
                         if let Some(texture_resource) = texture_resources.get(&texture_key) {
-                            match export_unity_texture_png(texture_resource, &root, &output, &semantic) {
+                            match export_unity_texture_png(
+                                texture_resource,
+                                &root,
+                                &output,
+                                &semantic,
+                                2 * 1024 * 1024 * 1024 - texture_stream_bytes,
+                            ) {
                                 Ok((uri, source_bytes)) if texture_stream_bytes
                                     .checked_add(source_bytes).is_some_and(|sum| sum <= 2 * 1024 * 1024 * 1024) => {
                                     texture_stream_bytes += source_bytes;
@@ -1196,6 +1202,8 @@ fn remap_unity_texture_channels(rgba: &mut [u8], semantic: &str, texture_format:
                 let x = f32::from(pixel[0]) / 127.5 - 1.0;
                 let y = f32::from(pixel[1]) / 127.5 - 1.0;
                 let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+                let length = (x * x + y * y + z * z).sqrt().max(f32::EPSILON);
+                let (x, y, z) = (x / length, y / length, z / length);
                 pixel[0] = ((x * 0.5 + 0.5) * 255.0).round() as u8;
                 pixel[1] = ((y * 0.5 + 0.5) * 255.0).round() as u8;
                 pixel[2] = ((z * 0.5 + 0.5) * 255.0).round() as u8;
@@ -1213,6 +1221,7 @@ fn export_unity_texture_png(
     root: &Path,
     output: &Path,
     semantic: &str,
+    remaining_budget: u64,
 ) -> Result<(String, u64), Box<dyn std::error::Error>> {
     if resource.kind != reconstruction_analysis::UnityResourceKind::Texture2D {
         return Err("resource is not a Texture2D".into());
@@ -1235,6 +1244,9 @@ fn export_unity_texture_png(
     let (offset, size) = (offset.ok_or("texture stream offset is missing")?, size.ok_or("texture stream size is missing")?);
     if size == 0 || size > 512 * 1024 * 1024 {
         return Err("texture stream is empty or exceeds the 512 MiB per-texture limit".into());
+    }
+    if size > remaining_budget {
+        return Err("referenced textures exceed the aggregate 2 GiB export limit".into());
     }
     let relative = Path::new(&stream_path);
     if relative.is_absolute() || stream_path.contains(':')
@@ -1268,10 +1280,12 @@ fn export_unity_texture_png(
     remap_unity_texture_channels(&mut rgba, semantic, format);
     let texture_dir = output.join("textures");
     fs::create_dir_all(&texture_dir)?;
-    let safe_stem = resource.file_path.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') { ch } else { '_' })
-        .collect::<String>();
-    let filename = format!("{safe_stem}-{}-{semantic}-{width}x{height}.png", resource.path_id);
+    let mut path_hash = 0xCBF2_9CE4_8422_2325_u64;
+    for byte in resource.file_path.bytes() {
+        path_hash ^= u64::from(byte);
+        path_hash = path_hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    let filename = format!("texture-{path_hash:016x}-{}-{semantic}-{width}x{height}.png", resource.path_id);
     write_png(&texture_dir.join(&filename), width, height, &rgba)?;
     Ok((format!("textures/{filename}"), size))
 }
