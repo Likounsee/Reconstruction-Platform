@@ -35,10 +35,26 @@ pub struct UnityObjectReference {
     pub property_path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum UnityScalarValue {
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+    String(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnityObjectProperty {
+    pub property_path: String,
+    pub value: UnityScalarValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnityObjectReferenceScan {
     pub source_path_id: i64,
     pub references: Vec<UnityObjectReference>,
+    pub properties: Vec<UnityObjectProperty>,
     /// A per-object warning does not invalidate references found in other objects.
     pub warning: Option<String>,
 }
@@ -167,6 +183,7 @@ fn parse_node(
     parent_path: &str,
     depth: usize,
     is_array_data_element: bool,
+    properties: &mut Vec<UnityObjectProperty>,
 ) -> Result<usize, String> {
     if depth > MAX_TREE_DEPTH {
         return Err("TypeTree nesting exceeds the 256-level safety limit".into());
@@ -227,7 +244,7 @@ fn parse_node(
             } else {
                 format!("{path}[{element}]")
             };
-            parse_node(nodes, data_index, reader, references, &element_path, depth + 1, true)?;
+            parse_node(nodes, data_index, reader, references, &element_path, depth + 1, true, properties)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -238,7 +255,14 @@ fn parse_node(
         if length < 0 || length as usize > MAX_STRING_OR_BLOB_BYTES {
             return Err(format!("string length {length} is outside the supported range"));
         }
-        reader.skip(length as usize)?;
+        let bytes = reader.take(length as usize)?;
+        let value = std::str::from_utf8(bytes)
+            .map_err(|_| format!("string at '{}' is not valid UTF-8", path))?
+            .to_owned();
+        properties.push(UnityObjectProperty {
+            property_path: path,
+            value: UnityScalarValue::String(value),
+        });
         // Unity strings use aligned-string serialization independently of
         // whether a particular TypeTree revision sets the alignment flag.
         reader.align_to_4()?;
@@ -256,14 +280,81 @@ fn parse_node(
     }
 
     if let Some(size) = primitive_size(type_name) {
-        reader.skip(size)?;
+        let bytes = reader.take(size)?;
+        let value = match type_name {
+            "bool" => Some(UnityScalarValue::Bool(bytes[0] != 0)),
+            "char" | "UInt8" => Some(UnityScalarValue::Unsigned(u64::from(bytes[0]))),
+            "SInt8" => Some(UnityScalarValue::Signed(i64::from(bytes[0] as i8))),
+            "short" | "SInt16" => {
+                let raw: [u8; 2] = bytes.try_into().expect("validated two-byte primitive");
+                Some(UnityScalarValue::Signed(i64::from(match reader.endianness {
+                    MetadataEndianness::Little => i16::from_le_bytes(raw),
+                    MetadataEndianness::Big => i16::from_be_bytes(raw),
+                })))
+            }
+            "UInt16" | "unsigned short" => {
+                let raw: [u8; 2] = bytes.try_into().expect("validated two-byte primitive");
+                Some(UnityScalarValue::Unsigned(u64::from(match reader.endianness {
+                    MetadataEndianness::Little => u16::from_le_bytes(raw),
+                    MetadataEndianness::Big => u16::from_be_bytes(raw),
+                })))
+            }
+            "int" | "SInt32" => {
+                let raw: [u8; 4] = bytes.try_into().expect("validated four-byte primitive");
+                Some(UnityScalarValue::Signed(i64::from(match reader.endianness {
+                    MetadataEndianness::Little => i32::from_le_bytes(raw),
+                    MetadataEndianness::Big => i32::from_be_bytes(raw),
+                })))
+            }
+            "UInt32" | "unsigned int" => {
+                let raw: [u8; 4] = bytes.try_into().expect("validated four-byte primitive");
+                Some(UnityScalarValue::Unsigned(u64::from(match reader.endianness {
+                    MetadataEndianness::Little => u32::from_le_bytes(raw),
+                    MetadataEndianness::Big => u32::from_be_bytes(raw),
+                })))
+            }
+            "float" => {
+                let raw: [u8; 4] = bytes.try_into().expect("validated four-byte primitive");
+                Some(UnityScalarValue::Float(f64::from(match reader.endianness {
+                    MetadataEndianness::Little => f32::from_le_bytes(raw),
+                    MetadataEndianness::Big => f32::from_be_bytes(raw),
+                })))
+            }
+            "long long" | "SInt64" => {
+                let raw: [u8; 8] = bytes.try_into().expect("validated eight-byte primitive");
+                Some(UnityScalarValue::Signed(match reader.endianness {
+                    MetadataEndianness::Little => i64::from_le_bytes(raw),
+                    MetadataEndianness::Big => i64::from_be_bytes(raw),
+                }))
+            }
+            "UInt64" | "unsigned long long" | "FileSize" => {
+                let raw: [u8; 8] = bytes.try_into().expect("validated eight-byte primitive");
+                Some(UnityScalarValue::Unsigned(match reader.endianness {
+                    MetadataEndianness::Little => u64::from_le_bytes(raw),
+                    MetadataEndianness::Big => u64::from_be_bytes(raw),
+                }))
+            }
+            "double" => {
+                let raw: [u8; 8] = bytes.try_into().expect("validated eight-byte primitive");
+                Some(UnityScalarValue::Float(match reader.endianness {
+                    MetadataEndianness::Little => f64::from_le_bytes(raw),
+                    MetadataEndianness::Big => f64::from_be_bytes(raw),
+                }))
+            }
+            // Hash128 is opaque metadata, not a scalar property used by scene reconstruction.
+            "Hash128" => None,
+            _ => None,
+        };
+        if let Some(value) = value {
+            properties.push(UnityObjectProperty { property_path: path, value });
+        }
         apply_node_alignment(node, reader)?;
         return Ok(end);
     }
 
     if !children.is_empty() {
         for child in children {
-            parse_node(nodes, child, reader, references, &path, depth + 1, false)?;
+            parse_node(nodes, child, reader, references, &path, depth + 1, false, properties)?;
         }
         apply_node_alignment(node, reader)?;
         return Ok(end);
@@ -286,7 +377,7 @@ fn decode_object_references(
     payload: &[u8],
     serialized_type: &UnitySerializedType,
     endianness: MetadataEndianness,
-) -> Result<Vec<UnityObjectReference>, String> {
+) -> Result<(Vec<UnityObjectReference>, Vec<UnityObjectProperty>), String> {
     if payload.len() > MAX_OBJECT_PAYLOAD_BYTES {
         return Err("object payload exceeds the 256 MiB decoding limit".into());
     }
@@ -303,6 +394,7 @@ fn decode_object_references(
     }
     let mut reader = PayloadReader::new(payload, endianness);
     let mut references = Vec::new();
+    let mut properties = Vec::new();
     parse_node(
         &serialized_type.type_tree_nodes,
         0,
@@ -311,11 +403,12 @@ fn decode_object_references(
         "",
         0,
         false,
+        &mut properties,
     )?;
     if reader.position > payload.len() {
         return Err("TypeTree parser advanced beyond the object payload".into());
     }
-    Ok(references)
+    Ok((references, properties))
 }
 
 /// Extracts PPtr references from each object using its inline TypeTree.
@@ -346,6 +439,7 @@ pub fn scan_unity_object_references(
             objects.push(UnityObjectReferenceScan {
                 source_path_id: object.path_id,
                 references: Vec::new(),
+                properties: Vec::new(),
                 warning: Some(warning),
             });
             continue;
@@ -408,7 +502,7 @@ pub fn scan_unity_object_references(
         })?;
 
         match decode_object_references(&payload, serialized_type, endianness) {
-            Ok(mut references) => {
+            Ok((mut references, properties)) => {
                 let remaining = MAX_REFERENCES_PER_FILE.saturating_sub(total_references);
                 let truncated = references.len() > remaining;
                 if truncated {
@@ -425,6 +519,7 @@ pub fn scan_unity_object_references(
                 objects.push(UnityObjectReferenceScan {
                     source_path_id: object.path_id,
                     references,
+                    properties,
                     warning,
                 });
             },
