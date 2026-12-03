@@ -11,6 +11,9 @@ use thiserror::Error;
 
 const MAX_STRING_BYTES: usize = 4096;
 const MAX_HEADER_BYTES: u64 = 1024 * 1024;
+const MAX_PCK_ENTRIES: u32 = 250_000;
+const MAX_PCK_PATH_BYTES: u32 = 16 * 1024;
+const MAX_PCK_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "format", rename_all = "snake_case")]
@@ -261,15 +264,16 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
         }
         file.seek(SeekFrom::Start(directory_position)).map_err(|e| io_error(path, e))?;
         let file_count = read_u32_le(&mut file, path)?;
-        const MAX_PCK_ENTRIES: u32 = 1_000_000;
-        const MAX_PCK_PATH_BYTES: u32 = 16 * 1024;
         if file_count > MAX_PCK_ENTRIES {
             return Err(FormatError::InvalidHeader {
                 format: "Godot PCK",
                 reason: format!("directory entry count {file_count} exceeds safety limit {MAX_PCK_ENTRIES}"),
             });
         }
-        entries.reserve(file_count.min(100_000) as usize);
+        entries.try_reserve(file_count.min(100_000) as usize).map_err(|_| FormatError::InvalidHeader {
+            format: "Godot PCK", reason: "unable to reserve bounded directory storage".into(),
+        })?;
+        let mut directory_bytes = 4_u64;
 
         for index in 0..file_count {
             let path_len = read_u32_le(&mut file, path)?;
@@ -277,6 +281,13 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
                 return Err(FormatError::InvalidHeader {
                     format: "Godot PCK",
                     reason: format!("entry {index} has invalid path length {path_len}"),
+                });
+            }
+            directory_bytes = directory_bytes.saturating_add(u64::from(path_len) + 40);
+            if directory_bytes > MAX_PCK_DIRECTORY_BYTES {
+                return Err(FormatError::InvalidHeader {
+                    format: "Godot PCK",
+                    reason: "directory exceeds the 64 MiB inspection budget".into(),
                 });
             }
             let remaining = actual_size.saturating_sub(file.stream_position().map_err(|e| io_error(path, e))?);
@@ -293,6 +304,11 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
                 format: "Godot PCK",
                 reason: format!("entry {index} path is not valid UTF-8"),
             })?;
+            if entry_path.is_empty() {
+                return Err(FormatError::InvalidHeader {
+                    format: "Godot PCK", reason: format!("entry {index} has an empty path"),
+                });
+            }
 
             let relative_offset = read_u64_le(&mut file, path)?;
             let size = read_u64_le(&mut file, path)?;
@@ -322,7 +338,9 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
                 }
             }
 
-            if entry_path.starts_with('/') || entry_path.contains("../") || entry_path.contains("..\\") {
+            if entry_path.starts_with('/') || entry_path.starts_with('\\')
+                || entry_path.contains("../") || entry_path.contains("..\\")
+                || entry_path.contains(":/") || entry_path.contains(":\\") {
                 warnings.push(format!("entry {index} contains a path that requires traversal checks before extraction"));
             }
             if encrypted {
@@ -464,6 +482,37 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn parses_godot_pck_v3_directory_entries_and_offsets() {
+        let mut bytes = vec![0_u8; 256];
+        bytes[0..4].copy_from_slice(b"GDPC");
+        bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&4_u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&104_u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&128_u64.to_le_bytes());
+        bytes[104..108].copy_from_slice(b"DATA");
+        bytes[128..132].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[132..136].copy_from_slice(&16_u32.to_le_bytes());
+        bytes[136..149].copy_from_slice(b"res://main.gd");
+        bytes[152..160].copy_from_slice(&0_u64.to_le_bytes());
+        bytes[160..168].copy_from_slice(&4_u64.to_le_bytes());
+        bytes[168..184].copy_from_slice(&[0xAB; 16]);
+        bytes[184..188].copy_from_slice(&0_u32.to_le_bytes());
+
+        let path = temp_file("godot-entry", &bytes);
+        let result = inspect_container(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let FormatInspection::GodotPck(header) = result else { panic!("expected Godot PCK") };
+        assert_eq!(header.entries.len(), 1);
+        assert_eq!(header.entries[0].path, "res://main.gd");
+        assert_eq!(header.entries[0].absolute_offset, Some(104));
+        assert_eq!(header.entries[0].size, 4);
+        assert_eq!(header.entries[0].md5, "ab".repeat(16));
+    }
+
     fn reports_encrypted_godot_directory_without_decrypting() {
         let mut bytes = b"GDPC".to_vec();
         for value in [2_u32, 4, 2, 0, 1] {
