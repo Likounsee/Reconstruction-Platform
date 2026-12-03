@@ -1317,4 +1317,3 @@ mod object_table_tests {
         assert_eq!(nodes[0].field_name.as_deref(), Some("m_X"));
     }
 }
-}
