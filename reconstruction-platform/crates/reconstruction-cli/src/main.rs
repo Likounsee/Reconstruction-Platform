@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_installation, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, ExtractionOptions, FormatInspection};
+use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, ExtractionOptions, FormatInspection};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, path::PathBuf, process::ExitCode};
 
@@ -32,6 +32,15 @@ enum Command {
     InspectUnityObjects {
         #[arg(long)]
         path: PathBuf,
+    },
+    /// Extract one raw Unity object payload selected by PathID (maximum 256 MiB).
+    ExtractUnityObject {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        path_id: i64,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Extract a non-encrypted Godot PCK into a new staging directory.
     ExtractFormat {
@@ -112,6 +121,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectUnityObjects { path } => {
             let objects = read_unity_serialized_objects(path)?;
             print_json(&objects)?;
+        }
+        Command::ExtractUnityObject { path, path_id, output } => {
+            let payload = read_unity_serialized_object_payload(path, path_id)?;
+            use std::io::Write;
+            let mut destination = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output)?;
+            destination.write_all(&payload)?;
+            println!("extracted PathID {path_id}: {} bytes -> {}", payload.len(), output.display());
         }
         Command::ExtractFormat { path, output } => {
             let inspection = inspect_container(&path)?;
