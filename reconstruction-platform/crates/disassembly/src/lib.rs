@@ -40,6 +40,9 @@ pub struct DisassembledInstruction {
     pub operands: String,
     pub flow: String,
     pub branch_target: Option<u64>,
+    /// Absolute address of a RIP-relative memory operand, when present.
+    /// This is the address of the memory slot, not the value stored there.
+    pub memory_reference_address: Option<u64>,
     pub valid: bool,
 }
 
@@ -49,6 +52,19 @@ pub struct CodeReference {
     pub target_address: u64,
     pub kind: String,
     pub target_function: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct IndirectControlFlowSite {
+    pub instruction_address: u64,
+    pub function: String,
+    /// "indirect_call" or "indirect_branch".
+    pub kind: String,
+    pub mnemonic: String,
+    pub operands: String,
+    /// For RIP-relative x86/x64 operands, this identifies the memory slot only.
+    /// It is not treated as the resolved call/jump destination.
+    pub memory_reference_address: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -88,6 +104,7 @@ pub struct DisassemblyReport {
     pub bitness: u32,
     pub entry_point: u64,
     pub functions: Vec<DisassembledFunction>,
+    pub indirect_control_flow_sites: Vec<IndirectControlFlowSite>,
     pub decoded_instructions: usize,
     pub limitations: Vec<String>,
 }
@@ -346,6 +363,9 @@ fn decode_x86_recursive(
                 operands,
                 flow: flow.clone(),
                 branch_target,
+                memory_reference_address: instruction
+                    .is_ip_rel_memory_operand()
+                    .then(|| instruction.ip_rel_memory_address()),
                 valid: !instruction.is_invalid(),
             },
         );
@@ -437,6 +457,7 @@ fn decode_aarch64_recursive(
                         operands: format!("0x{raw_word:08X}"),
                         flow: "Next".to_owned(),
                         branch_target: None,
+                        memory_reference_address: None,
                         valid: false,
                     },
                 );
@@ -481,6 +502,7 @@ fn decode_aarch64_recursive(
                 operands,
                 flow: flow.to_owned(),
                 branch_target,
+                memory_reference_address: None,
                 valid: true,
             },
         );
@@ -566,6 +588,9 @@ fn decode_x86(
             operands,
             flow: format!("{:?}", instruction.flow_control()),
             branch_target,
+            memory_reference_address: instruction
+                .is_ip_rel_memory_operand()
+                .then(|| instruction.ip_rel_memory_address()),
             valid: !instruction.is_invalid(),
         });
     }
@@ -575,6 +600,33 @@ fn decode_x86(
 }
 
 /// Disassemble an executable from disk without loading or executing it.
+fn collect_indirect_control_flow_sites(
+    functions: &[DisassembledFunction],
+) -> Vec<IndirectControlFlowSite> {
+    let mut sites = functions
+        .iter()
+        .flat_map(|function| {
+            function.instructions.iter().filter_map(move |instruction| {
+                let kind = match instruction.flow.as_str() {
+                    "Call" if instruction.branch_target.is_none() => "indirect_call",
+                    "IndirectBranch" => "indirect_branch",
+                    _ => return None,
+                };
+                Some(IndirectControlFlowSite {
+                    instruction_address: instruction.address,
+                    function: function.name.clone(),
+                    kind: kind.to_owned(),
+                    mnemonic: instruction.mnemonic.clone(),
+                    operands: instruction.operands.clone(),
+                    memory_reference_address: instruction.memory_reference_address,
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    sites.sort_by_key(|site| (site.instruction_address, site.kind.clone()));
+    sites
+}
+
 pub fn disassemble_binary(
     path: impl AsRef<Path>,
     max_instructions: usize,
@@ -829,6 +881,7 @@ pub fn disassemble_binary_bytes(
     limitations.push("recursive traversal follows reachable direct branches and calls; indirect branch targets, jump tables and complete function boundaries remain best-effort".to_owned());
 
     attach_references(&mut functions);
+    let indirect_control_flow_sites = collect_indirect_control_flow_sites(&functions);
     let decoded_instructions = functions.iter().map(|function| function.instructions.len()).sum();
     Ok(DisassemblyReport {
         path: display_path.into(),
@@ -837,6 +890,7 @@ pub fn disassemble_binary_bytes(
         bitness,
         entry_point,
         functions,
+        indirect_control_flow_sites,
         decoded_instructions,
         limitations,
     })
@@ -998,6 +1052,7 @@ mod tests {
             operands: "2000h".to_owned(),
             flow: "Call".to_owned(),
             branch_target: Some(0x2000),
+            memory_reference_address: None,
             valid: true,
         };
         let mut functions = vec![
@@ -1047,6 +1102,7 @@ mod tests {
             operands: String::new(),
             flow: flow.to_owned(),
             branch_target: target,
+            memory_reference_address: None,
             valid: true,
         };
         let instructions = vec![
@@ -1070,6 +1126,70 @@ mod tests {
             edge.kind == "unconditional" && edge.target_block == Some(0x1004)
         }));
         assert!(blocks[3].successors.is_empty());
+    }
+
+
+    #[test]
+    fn records_rip_relative_indirect_call_slot_without_fabricating_target() {
+        // call qword ptr [rip + 2]; ret
+        let code = [0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC3];
+        let (instructions, truncated, callees) =
+            decode_x86_recursive(64, &code, 0x4000, 100);
+        assert!(!truncated);
+        assert!(callees.is_empty());
+        assert_eq!(instructions.len(), 2);
+        assert_eq!(instructions[0].flow, "Call");
+        assert_eq!(instructions[0].branch_target, None);
+        assert_eq!(instructions[0].memory_reference_address, Some(0x4008));
+
+        let function = DisassembledFunction {
+            name: "caller".to_owned(),
+            section: ".text".to_owned(),
+            address: 0x4000,
+            range_end: 0x4007,
+            declared_size: None,
+            recovered_from: "test".to_owned(),
+            basic_blocks: build_control_flow(&instructions),
+            instructions,
+            references: Vec::new(),
+            truncated: false,
+        };
+        let sites = collect_indirect_control_flow_sites(&[function]);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].kind, "indirect_call");
+        assert_eq!(sites[0].instruction_address, 0x4000);
+        assert_eq!(sites[0].memory_reference_address, Some(0x4008));
+    }
+
+    #[test]
+    fn records_register_indirect_jump_without_a_target_or_fallthrough() {
+        // jmp rax; unreachable ret
+        let code = [0xFF, 0xE0, 0xC3];
+        let (instructions, truncated, callees) =
+            decode_x86_recursive(64, &code, 0x5000, 100);
+        assert!(!truncated);
+        assert!(callees.is_empty());
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].flow, "IndirectBranch");
+        assert_eq!(instructions[0].branch_target, None);
+        assert_eq!(instructions[0].memory_reference_address, None);
+
+        let function = DisassembledFunction {
+            name: "jump_table_dispatch".to_owned(),
+            section: ".text".to_owned(),
+            address: 0x5000,
+            range_end: 0x5002,
+            declared_size: None,
+            recovered_from: "test".to_owned(),
+            basic_blocks: build_control_flow(&instructions),
+            instructions,
+            references: Vec::new(),
+            truncated: false,
+        };
+        let sites = collect_indirect_control_flow_sites(&[function]);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].kind, "indirect_branch");
+        assert_eq!(sites[0].memory_reference_address, None);
     }
 
     #[test]
