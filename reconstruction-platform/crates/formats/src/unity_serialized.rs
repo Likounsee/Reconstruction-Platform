@@ -221,17 +221,33 @@ mod tests {
 
     fn fixture(endianness: MetadataEndianness, version: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&8_u32.to_be_bytes());
-        bytes.extend_from_slice(&(if version >= 22 { 56_u32 } else { 32_u32 }).to_be_bytes());
-        bytes.extend_from_slice(&version.to_be_bytes());
-        bytes.extend_from_slice(&(if version >= 22 { 56_u32 } else { 28_u32 }).to_be_bytes());
-        bytes.push(match endianness {
-            MetadataEndianness::Little => 0,
-            MetadataEndianness::Big => 1,
-        });
-        bytes.extend_from_slice(&[0; 3]);
+        if version < 22 {
+            bytes.extend_from_slice(&8_u32.to_be_bytes());
+            bytes.extend_from_slice(&32_u32.to_be_bytes());
+            bytes.extend_from_slice(&version.to_be_bytes());
+            bytes.extend_from_slice(&28_u32.to_be_bytes());
+            bytes.push(match endianness {
+                MetadataEndianness::Little => 0,
+                MetadataEndianness::Big => 1,
+            });
+            bytes.extend_from_slice(&[0; 3]);
+        } else {
+            // Modern header: unused legacy prefix, version, reserved bytes,
+            // 64-bit metadata/file/data fields, endianness, seven reserved bytes.
+            bytes.extend_from_slice(&[0; 8]);
+            bytes.extend_from_slice(&version.to_be_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&8_u64.to_be_bytes());
+            bytes.extend_from_slice(&56_u64.to_be_bytes());
+            bytes.extend_from_slice(&56_u64.to_be_bytes());
+            bytes.push(match endianness {
+                MetadataEndianness::Little => 0,
+                MetadataEndianness::Big => 1,
+            });
+            bytes.extend_from_slice(&[0; 7]);
+        }
         let platform = match endianness {
-            MetadataEndianness::Little =>  StandalonePlatform::value().to_le_bytes(),
+            MetadataEndianness::Little => StandalonePlatform::value().to_le_bytes(),
             MetadataEndianness::Big => StandalonePlatform::value().to_be_bytes(),
         };
         let type_count = match endianness {
@@ -240,12 +256,8 @@ mod tests {
         };
         bytes.extend_from_slice(&platform);
         bytes.extend_from_slice(&type_count);
-        bytes.extend_from_slice(&[0; 4]);
-        if version >= 22 {
-            bytes.extend_from_slice(&8_u64.to_be_bytes());
-            bytes.extend_from_slice(&56_u64.to_be_bytes());
-            bytes.extend_from_slice(&56_u64.to_be_bytes());
-            bytes.extend_from_slice(&[0; 8]);
+        if version < 22 {
+            bytes.extend_from_slice(&[0; 4]);
         }
         bytes
     }
