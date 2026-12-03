@@ -40,7 +40,8 @@
 - [ ] Interface GhostEngine 2D et mesure du poids inférieur à 50 Mo.
 
 ## V2 — Reconstruction
-- [ ] Décodage des flux Texture2D (formats RGB/RGBA, DXT/BCn, ETC/ASTC) et conversion PNG/KTX2.
+- [x] Décodage Texture2D externe RGB24/RGBA32/BGRA32/DXT1/DXT5 en RGBA8 et export TGA avec manifeste, limites mémoire et validation des plages.
+- [ ] Formats Texture2D restants (BC4/BC5/BC6H/BC7, ETC/EAC, ASTC, formats HDR) et payloads inline ; conversion PNG/KTX2.
 - [ ] Décodage des flux Mesh (vertex streams, index buffers, submeshes, normales, UV, compression) et conversion glTF 2.0.
 - [ ] Décodage des flux AudioClip et conversion vers des formats audio portables.
 - [ ] Conversion des Materials/Shaders et reconstruction des liaisons textures.
