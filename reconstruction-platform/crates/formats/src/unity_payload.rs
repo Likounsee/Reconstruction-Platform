@@ -457,7 +457,8 @@ fn decode_object_references_with_binary(
 /// Unsupported or stripped object types are reported per object and do not
 /// prevent other objects in the same file from being scanned.
 
-/// Backwards-compatible scalar/reference decoder. Opaque binary fields are skipped.
+/// Backwards-compatible scalar/reference decoder used by focused parser tests.
+#[cfg(test)]
 fn decode_object_references(
     payload: &[u8],
     serialized_type: &UnitySerializedType,
