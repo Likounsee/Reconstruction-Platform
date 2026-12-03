@@ -68,6 +68,13 @@ pub struct UnityDecodedMesh {
     pub normals: Option<Vec<[f32; 3]>>,
     pub tangents: Option<Vec<[f32; 4]>>,
     pub texcoord0: Option<Vec<[f32; 2]>>,
+    pub texcoord1: Option<Vec<[f32; 2]>>,
+    pub texcoord2: Option<Vec<[f32; 2]>>,
+    pub texcoord3: Option<Vec<[f32; 2]>>,
+    pub texcoord4: Option<Vec<[f32; 2]>>,
+    pub texcoord5: Option<Vec<[f32; 2]>>,
+    pub texcoord6: Option<Vec<[f32; 2]>>,
+    pub texcoord7: Option<Vec<[f32; 2]>>,
     pub colors0: Option<Vec<[f32; 4]>>,
     pub primitives: Vec<UnityMeshPrimitive>,
 }
@@ -192,18 +199,50 @@ fn decode_indices(input: &UnityMeshDecodeInput<'_>) -> Result<Vec<UnityMeshPrimi
             }
             indices.push(adjusted as u32);
         }
-        let mode = match submesh.topology {
-            0 if indices.len() % 3 == 0 => 4,
-            2 if indices.len() % 2 == 0 => 1,
-            4 => 0,
+        let (mode, expanded_count) = match submesh.topology {
+            0 if indices.len() % 3 == 0 => (4, indices.len()),
+            1 if indices.len() % 4 == 0 => (
+                4,
+                indices.len().checked_div(4).and_then(|quads| quads.checked_mul(6))
+                    .ok_or_else(|| UnityMeshError::LimitExceeded("quad expansion overflow".into()))?,
+            ),
+            2 if indices.len() % 2 == 0 => (1, indices.len()),
+            3 if indices.len() >= 2 => (
+                1,
+                indices.len().checked_sub(1).and_then(|segments| segments.checked_mul(2))
+                    .ok_or_else(|| UnityMeshError::LimitExceeded("line strip expansion overflow".into()))?,
+            ),
+            4 => (0, indices.len()),
             0 => return Err(UnityMeshError::InvalidLayout(format!("triangle submesh {submesh_index} index count is not divisible by three"))),
+            1 => return Err(UnityMeshError::InvalidLayout(format!("quad submesh {submesh_index} index count is not divisible by four"))),
             2 => return Err(UnityMeshError::InvalidLayout(format!("line submesh {submesh_index} index count is not divisible by two"))),
-            1 | 3 => return Err(UnityMeshError::InvalidLayout(format!("topology {} needs explicit expansion", submesh.topology))),
+            3 => return Err(UnityMeshError::InvalidLayout(format!("line strip submesh {submesh_index} needs at least two indices"))),
             other => return Err(UnityMeshError::InvalidLayout(format!("unknown Unity topology {other}"))),
         };
-        total_indices = total_indices.checked_add(indices.len() as u64)
-            .ok_or_else(|| UnityMeshError::LimitExceeded("total index count overflow".into()))?;
-        if total_indices > MAX_INDICES { return Err(UnityMeshError::LimitExceeded("index count exceeds safety limit".into())); }
+        total_indices = total_indices.checked_add(expanded_count as u64)
+            .ok_or_else(|| UnityMeshError::LimitExceeded("total expanded index count overflow".into()))?;
+        if total_indices > MAX_INDICES { return Err(UnityMeshError::LimitExceeded("expanded index count exceeds safety limit".into())); }
+        let indices = match submesh.topology {
+            1 => {
+                let mut expanded = Vec::new();
+                expanded.try_reserve_exact(expanded_count)
+                    .map_err(|_| UnityMeshError::LimitExceeded("quad expansion allocation failed".into()))?;
+                for quad in indices.chunks_exact(4) {
+                    expanded.extend_from_slice(&[quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
+                }
+                expanded
+            }
+            3 => {
+                let mut expanded = Vec::new();
+                expanded.try_reserve_exact(expanded_count)
+                    .map_err(|_| UnityMeshError::LimitExceeded("line strip expansion allocation failed".into()))?;
+                for segment in indices.windows(2) {
+                    expanded.extend_from_slice(segment);
+                }
+                expanded
+            }
+            _ => indices,
+        };
         primitives.push(UnityMeshPrimitive { indices, mode });
     }
     Ok(primitives)
@@ -227,9 +266,19 @@ pub fn decode_unity_mesh(input: UnityMeshDecodeInput<'_>) -> Result<UnityDecoded
     let tangents = channel_values(&input, 2, 4, 4)?.map(|(_, v)| {
         v.chunks_exact(4).map(|x| [x[0], x[1], x[2], x[3]]).collect()
     });
-    let texcoord0 = channel_values(&input, 4, 2, 4)?.map(|(dim, v)| {
-        v.chunks_exact(usize::from(dim)).map(|x| [x[0], x[1]]).collect()
-    });
+    let decode_uv = |channel: u8| -> Result<Option<Vec<[f32; 2]>>, UnityMeshError> {
+        Ok(channel_values(&input, channel, 2, 4)?.map(|(dim, values)| {
+            values.chunks_exact(usize::from(dim)).map(|value| [value[0], value[1]]).collect()
+        }))
+    };
+    let texcoord0 = decode_uv(4)?;
+    let texcoord1 = decode_uv(5)?;
+    let texcoord2 = decode_uv(6)?;
+    let texcoord3 = decode_uv(7)?;
+    let texcoord4 = decode_uv(8)?;
+    let texcoord5 = decode_uv(9)?;
+    let texcoord6 = decode_uv(10)?;
+    let texcoord7 = decode_uv(11)?;
     let colors0 = channel_values(&input, 3, 3, 4)?.map(|(dim, v)| {
         v.chunks_exact(usize::from(dim)).map(|x| {
             if dim == 3 { [x[0], x[1], x[2], 1.0] } else { [x[0], x[1], x[2], x[3]] }
@@ -237,7 +286,7 @@ pub fn decode_unity_mesh(input: UnityMeshDecodeInput<'_>) -> Result<UnityDecoded
     });
     let primitives = decode_indices(&input)?;
     if primitives.is_empty() { return Err(UnityMeshError::InvalidLayout("no supported non-empty submeshes".into())); }
-    Ok(UnityDecodedMesh { positions, normals, tangents, texcoord0, colors0, primitives })
+    Ok(UnityDecodedMesh { positions, normals, tangents, texcoord0, texcoord1, texcoord2, texcoord3, texcoord4, texcoord5, texcoord6, texcoord7, colors0, primitives })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,7 +309,7 @@ pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset,
     let count = mesh.positions.len();
     if count == 0 || count > MAX_VERTICES as usize { return Err(UnityMeshError::LimitExceeded("invalid glTF vertex count".into())); }
     if mesh.primitives.is_empty() || mesh.primitives.len() > MAX_SUBMESHES { return Err(UnityMeshError::LimitExceeded("invalid glTF primitive count".into())); }
-    for len in [mesh.normals.as_ref().map(Vec::len),mesh.tangents.as_ref().map(Vec::len),mesh.texcoord0.as_ref().map(Vec::len),mesh.colors0.as_ref().map(Vec::len)].into_iter().flatten() {
+    for len in [mesh.normals.as_ref().map(Vec::len),mesh.tangents.as_ref().map(Vec::len),mesh.texcoord0.as_ref().map(Vec::len),mesh.texcoord1.as_ref().map(Vec::len),mesh.texcoord2.as_ref().map(Vec::len),mesh.texcoord3.as_ref().map(Vec::len),mesh.texcoord4.as_ref().map(Vec::len),mesh.texcoord5.as_ref().map(Vec::len),mesh.texcoord6.as_ref().map(Vec::len),mesh.texcoord7.as_ref().map(Vec::len),mesh.colors0.as_ref().map(Vec::len)].into_iter().flatten() {
         if len != count { return Err(UnityMeshError::Gltf("attribute lengths differ from POSITION".into())); }
     }
 
@@ -287,6 +336,13 @@ pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset,
     if let Some(v)=&mesh.normals { add_attribute("NORMAL",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC3",None)?; }
     if let Some(v)=&mesh.tangents { add_attribute("TANGENT",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC4",None)?; }
     if let Some(v)=&mesh.texcoord0 { add_attribute("TEXCOORD_0",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
+    if let Some(v)=&mesh.texcoord1 { add_attribute("TEXCOORD_1",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
+    if let Some(v)=&mesh.texcoord2 { add_attribute("TEXCOORD_2",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
+    if let Some(v)=&mesh.texcoord3 { add_attribute("TEXCOORD_3",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
+    if let Some(v)=&mesh.texcoord4 { add_attribute("TEXCOORD_4",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
+    if let Some(v)=&mesh.texcoord5 { add_attribute("TEXCOORD_5",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
+    if let Some(v)=&mesh.texcoord6 { add_attribute("TEXCOORD_6",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
+    if let Some(v)=&mesh.texcoord7 { add_attribute("TEXCOORD_7",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC2",None)?; }
     if let Some(v)=&mesh.colors0 { add_attribute("COLOR_0",v.iter().flat_map(|x|x.iter().copied()).collect(),"VEC4",None)?; }
     drop(add_attribute);
 
@@ -351,7 +407,46 @@ mod tests {
         assert_eq!(doc["asset"]["version"],"2.0"); assert_eq!(doc["accessors"][0]["count"],3);
         assert_eq!(doc["meshes"][0]["primitives"][0]["mode"],4); assert_eq!(asset.binary.len(),48);
     }
-    #[test] fn rejects_quad_topology_until_expansion_exists(){
+    #[test] fn expands_quad_and_line_strip_topologies(){
+        let mut vertices=Vec::new();
+        for p in [[0.0_f32,0.0,0.0],[1.0,0.0,0.0],[1.0,1.0,0.0],[0.0,1.0,0.0]] {
+            for x in p { vertices.extend_from_slice(&x.to_le_bytes()); }
+        }
+        let indices=[0_u16,1,2,3,0,1,2,3].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let channels=vec![UnityMeshVertexChannel{channel:0,offset:0,format:UnityVertexFormat::Float32,dimension:3,stream:0}];
+        let streams=vec![UnityMeshVertexStream{offset:0,stride:12}];
+        let submeshes=vec![
+            UnityMeshSubMesh{first_byte:0,index_count:4,topology:1,base_vertex:0,first_vertex:0,vertex_count:4},
+            UnityMeshSubMesh{first_byte:8,index_count:4,topology:3,base_vertex:0,first_vertex:0,vertex_count:4},
+        ];
+        let decoded=decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&vertices,index_buffer:&indices,vertex_count:4,index_format:0,channels:&channels,streams:&streams,submeshes:&submeshes}).unwrap();
+        assert_eq!(decoded.primitives[0].indices,vec![0,1,2,0,2,3]);
+        assert_eq!(decoded.primitives[0].mode,4);
+        assert_eq!(decoded.primitives[1].indices,vec![0,1,1,2,2,3]);
+        assert_eq!(decoded.primitives[1].mode,1);
+    }
+    #[test] fn decodes_uv_channels_one_and_seven_and_exports_them(){
+        let mut vertices=Vec::new();
+        for i in 0..3 {
+            for x in [i as f32,0.0,0.0, i as f32 + 0.25, 0.75] { vertices.extend_from_slice(&x.to_le_bytes()); }
+        }
+        let indices=[0_u16,1,2].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let channels=vec![
+            UnityMeshVertexChannel{channel:0,offset:0,format:UnityVertexFormat::Float32,dimension:3,stream:0},
+            UnityMeshVertexChannel{channel:5,offset:12,format:UnityVertexFormat::Float32,dimension:2,stream:0},
+        ];
+        let streams=vec![UnityMeshVertexStream{offset:0,stride:20}];
+        let submeshes=vec![UnityMeshSubMesh{first_byte:0,index_count:3,topology:0,base_vertex:0,first_vertex:0,vertex_count:3}];
+        let decoded=decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&vertices,index_buffer:&indices,vertex_count:3,index_format:0,channels:&channels,streams:&streams,submeshes:&submeshes}).unwrap();
+        assert_eq!(decoded.texcoord1.as_ref().unwrap()[0],[0.25,0.75]);
+        let mut gltf_mesh=decoded.clone();
+        gltf_mesh.texcoord7=decoded.texcoord1.clone();
+        let asset=encode_unity_mesh_gltf(&gltf_mesh).unwrap();
+        let doc:Value=serde_json::from_str(&asset.json).unwrap();
+        assert!(doc["meshes"][0]["primitives"][0]["attributes"].get("TEXCOORD_1").is_some());
+        assert!(doc["meshes"][0]["primitives"][0]["attributes"].get("TEXCOORD_7").is_some());
+    }
+    #[test] fn rejects_malformed_quad_index_count(){
         let(v,i,c,s,_)=fixture(); let m=vec![UnityMeshSubMesh{first_byte:0,index_count:3,topology:1,base_vertex:0,first_vertex:0,vertex_count:3}];
         assert!(matches!(decode_unity_mesh(UnityMeshDecodeInput{vertex_data:&v,index_buffer:&i,vertex_count:3,index_format:0,channels:&c,streams:&s,submeshes:&m}),Err(UnityMeshError::InvalidLayout(_))));
     }
