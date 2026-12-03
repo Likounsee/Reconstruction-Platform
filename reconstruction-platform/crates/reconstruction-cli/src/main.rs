@@ -73,6 +73,13 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Decode supported Unity Texture2D external streams to portable TGA images.
+    ConvertUnityTextures {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Discover locally installed games from supported platform manifests.
     Discover,
     /// Analyze a game directory, inventory its files and rank likely engine families.
@@ -375,6 +382,160 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 manifest_path.display()
             );
         }
+        Command::ConvertUnityTextures { path, output } => {
+            let inventory = scan_installation(
+                &path,
+                &ScanOptions { max_files: 1_000_000, max_depth: 64 },
+            )?;
+            let graph = build_unity_asset_graph(&inventory);
+            let root = fs::canonicalize(&inventory.root)?;
+            fs::create_dir_all(&output)?;
+            #[derive(serde::Serialize)]
+            struct TextureExport<'a> {
+                file_path: &'a str,
+                path_id: i64,
+                width: Option<u32>,
+                height: Option<u32>,
+                texture_format: Option<i64>,
+                source_stream: Option<String>,
+                output_file: Option<String>,
+                error: Option<String>,
+            }
+            let mut manifest = Vec::new();
+            let mut total_stream_bytes = 0_u64;
+            const MAX_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+            const MAX_TOTAL_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+            for resource in &graph.resources {
+                if resource.kind != reconstruction_analysis::UnityResourceKind::Texture2D {
+                    continue;
+                }
+                let integer_property = |name: &str| resource.properties.iter()
+                    .find(|property| property.property_path == name)
+                    .and_then(|property| match &property.value {
+                        reconstruction_formats::UnityScalarValue::Signed(value) => Some(*value),
+                        reconstruction_formats::UnityScalarValue::Unsigned(value) => i64::try_from(*value).ok(),
+                        _ => None,
+                    });
+                let string_property = |name: &str| resource.properties.iter()
+                    .find(|property| property.property_path == name)
+                    .and_then(|property| match &property.value {
+                        reconstruction_formats::UnityScalarValue::String(value) => Some(value.clone()),
+                        _ => None,
+                    });
+                let width = integer_property("m_Width").and_then(|value| u32::try_from(value).ok());
+                let height = integer_property("m_Height").and_then(|value| u32::try_from(value).ok());
+                let texture_format = integer_property("m_TextureFormat");
+                let stream_path = string_property("m_StreamData.path");
+                let mut record = TextureExport {
+                    file_path: &resource.file_path,
+                    path_id: resource.path_id,
+                    width,
+                    height,
+                    texture_format,
+                    source_stream: stream_path.clone(),
+                    output_file: None,
+                    error: None,
+                };
+
+                let (Some(width), Some(height), Some(texture_format), Some(stream_path)) =
+                    (width, height, texture_format, stream_path)
+                else {
+                    record.error = Some("texture metadata is incomplete or unavailable in its TypeTree".into());
+                    manifest.push(record);
+                    continue;
+                };
+                if stream_path.is_empty() {
+                    record.error = Some("texture data is inline in the SerializedFile; inline image payload decoding is not implemented yet".into());
+                    manifest.push(record);
+                    continue;
+                }
+                let relative = Path::new(&stream_path);
+                if relative.is_absolute()
+                    || stream_path.contains(':')
+                    || relative.components().any(|component| !matches!(component, Component::Normal(_)))
+                {
+                    record.error = Some("external stream path is not a safe relative filesystem path".into());
+                    manifest.push(record);
+                    continue;
+                }
+                let offset = integer_property("m_StreamData.offset").and_then(|value| u64::try_from(value).ok());
+                let size = integer_property("m_StreamData.size").and_then(|value| u64::try_from(value).ok());
+                let (Some(offset), Some(size)) = (offset, size) else {
+                    record.error = Some("external stream offset or size is missing".into());
+                    manifest.push(record);
+                    continue;
+                };
+                if size == 0 || size > MAX_STREAM_BYTES
+                    || total_stream_bytes.checked_add(size).is_none_or(|sum| sum > MAX_TOTAL_STREAM_BYTES)
+                {
+                    record.error = Some("external stream is empty or exceeds export safety limits".into());
+                    manifest.push(record);
+                    continue;
+                }
+
+                let asset_parent = Path::new(&resource.file_path).parent().unwrap_or(Path::new(""));
+                let candidates = [root.join(relative), root.join(asset_parent).join(relative)];
+                let mut source_path = None;
+                for candidate in candidates {
+                    let Ok(canonical) = fs::canonicalize(&candidate) else { continue };
+                    if canonical.starts_with(&root) && canonical.is_file() {
+                        source_path = Some(canonical);
+                        break;
+                    }
+                }
+                let Some(source_path) = source_path else {
+                    record.error = Some("external stream file was not found inside the game directory".into());
+                    manifest.push(record);
+                    continue;
+                };
+
+                let conversion = (|| -> Result<String, Box<dyn std::error::Error>> {
+                    let mut source = fs::File::open(&source_path)?;
+                    let end = offset.checked_add(size).ok_or("external stream range overflow")?;
+                    if end > source.metadata()?.len() {
+                        return Err("external stream range exceeds source file".into());
+                    }
+                    source.seek(SeekFrom::Start(offset))?;
+                    let mut limited = source.take(size);
+                    let mut encoded = Vec::with_capacity(usize::try_from(size)?);
+                    limited.read_to_end(&mut encoded)?;
+                    if encoded.len() as u64 != size {
+                        return Err("external stream ended before the declared size".into());
+                    }
+                    let rgba = reconstruction_formats::decode_unity_texture_rgba8(
+                        &encoded, width, height, texture_format,
+                    )?;
+                    let output_name = format!(
+                        "{}-{}-{}x{}-{}.tga",
+                        Path::new(&resource.file_path).file_name()
+                            .and_then(|name| name.to_str()).unwrap_or("unity"),
+                        resource.path_id, width, height, texture_format
+                    ).chars().map(|ch| if matches!(ch, '/' | '\\' | ':') { '_' } else { ch }).collect::<String>();
+                    write_tga(&output.join(&output_name), width, height, &rgba)?;
+                    Ok(output_name)
+                })();
+                match conversion {
+                    Ok(filename) => {
+                        total_stream_bytes += size;
+                        record.output_file = Some(filename);
+                    }
+                    Err(error) => record.error = Some(error.to_string()),
+                }
+                manifest.push(record);
+            }
+
+            let manifest_path = output.join("unity-texture-conversion.json");
+            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            let mut manifest_file = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+            manifest_file.write_all(&bytes)?;
+            println!(
+                "converted {} Unity textures ({} source bytes); manifest: {}",
+                manifest.iter().filter(|entry| entry.output_file.is_some()).count(),
+                total_stream_bytes,
+                manifest_path.display()
+            );
+        }
         Command::Discover => {
             let candidates = discover_installations();
             print_json(&candidates)?;
@@ -397,6 +558,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_json(&report)?;
         }
     }
+    Ok(())
+}
+
+
+fn write_tga(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let expected = usize::try_from(u64::from(width) * u64::from(height) * 4)?;
+    if rgba.len() != expected {
+        return Err("RGBA buffer length does not match texture dimensions".into());
+    }
+    let width16 = u16::try_from(width)?;
+    let height16 = u16::try_from(height)?;
+    let mut header = [0_u8; 18];
+    header[2] = 2;
+    header[12..14].copy_from_slice(&width16.to_le_bytes());
+    header[14..16].copy_from_slice(&height16.to_le_bytes());
+    header[16] = 32;
+    header[17] = 0x28;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(&header)?;
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for pixel in rgba.chunks_exact(4) {
+        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    file.write_all(&bgra)?;
+    file.flush()?;
     Ok(())
 }
 
