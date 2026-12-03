@@ -334,7 +334,7 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
                     format: "Godot PCK",
                     reason: format!("entry {index} file range overflow"),
                 })?;
-                if end > directory_position {
+                if end > if pack_format_version >= 3 { directory_position } else { actual_size } {
                     return Err(FormatError::InvalidHeader {
                         format: "Godot PCK",
                         reason: format!("entry {index} file range extends beyond the pack"),
@@ -475,6 +475,7 @@ mod tests {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.resize(256, 0);
+        bytes[128..132].copy_from_slice(&0_u32.to_le_bytes());
         let path = temp_file("godot", &bytes);
         let result = inspect_container(&path).unwrap();
         fs::remove_file(path).unwrap();
