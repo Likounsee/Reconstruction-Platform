@@ -208,7 +208,7 @@ pub struct UnityAssetFileNode {
 }
 
 /// An indexed object. Payload bytes remain in the original file until explicitly extracted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnityAssetObjectNode {
     pub file_path: String,
     pub path_id: i64,
@@ -242,7 +242,7 @@ pub struct UnityAssetObjectDependency {
 }
 
 /// A GameObject's structural links reconstructed from its component and Transform PPtrs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnityGameObjectHierarchyNode {
     pub file_path: String,
     pub path_id: i64,
@@ -270,7 +270,7 @@ pub struct UnityAssetObjectReference {
 
 /// File, object, and partial GameObject hierarchy graph. Edges are resolved only
 /// when their target file and PathID are indexed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnityAssetGraph {
     pub files: Vec<UnityAssetFileNode>,
     pub objects: Vec<UnityAssetObjectNode>,
