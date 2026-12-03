@@ -1,11 +1,12 @@
 //! Evidence-based, best-effort engine identification from a local file inventory.
 //! This crate never executes game files or assumes a format from an extension alone.
 
+use reconstruction_formats::{inspect_container, FormatInspection};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineFamily {
     Unreal,
@@ -32,7 +33,7 @@ pub struct EngineMatch {
     /// Heuristic confidence, not a compatibility guarantee.
     pub confidence: u8,
     pub evidence: Vec<EngineEvidence>,
-    /// Deliberately empty until a version is established from validated metadata.
+    /// Exact version only when a validated container header establishes it.
     pub version: Option<String>,
 }
 
@@ -217,6 +218,64 @@ pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
         engines,
         limitations,
     }
+}
+
+
+/// Analyze an installation and enrich engine candidates with versions read from
+/// validated UnityFS/Godot PCK headers. Conflicting versions are left unresolved.
+pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
+    let mut report = analyze_inventory(inventory);
+    let mut versions: BTreeMap<EngineFamily, BTreeMap<String, String>> = BTreeMap::new();
+
+    for entry in &inventory.entries {
+        let family = match entry.signature {
+            FileSignature::UnityFs => EngineFamily::Unity,
+            FileSignature::GodotPck => EngineFamily::Godot,
+            _ => continue,
+        };
+        let path = Path::new(&inventory.root).join(&entry.relative_path);
+        let Ok(inspection) = inspect_container(&path) else { continue };
+        let version = match inspection {
+            FormatInspection::UnityFs(header) => {
+                if family != EngineFamily::Unity { continue; }
+                header.engine_version
+            }
+            FormatInspection::GodotPck(header) => {
+                if family != EngineFamily::Godot { continue; }
+                header.engine_version
+            }
+        };
+        versions.entry(family).or_default()
+            .entry(version).or_insert_with(|| entry.relative_path.clone());
+    }
+
+    for engine in &mut report.engines {
+        let Some(candidates) = versions.get(&engine.family) else { continue };
+        if candidates.len() == 1 {
+            if let Some((version, path)) = candidates.iter().next() {
+                engine.version = Some(version.clone());
+                engine.evidence.push(EngineEvidence {
+                    path: path.clone(),
+                    reason: format!("validated container header reports engine version {version}"),
+                    weight: 20,
+                });
+            }
+        } else if candidates.len() > 1 {
+            report.limitations.push(format!(
+                "Conflicting {:?} engine versions were found in container metadata; exact version left unresolved: {}",
+                engine.family,
+                candidates.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+
+    report.limitations.retain(|limitation| {
+        limitation != "Engine version is not inferred unless validated version metadata is added."
+    });
+    report.limitations.push(
+        "Exact engine versions are populated only from validated UnityFS/Godot PCK headers; other engine families may remain version-unknown.".into()
+    );
+    report
 }
 
 #[cfg(test)]
