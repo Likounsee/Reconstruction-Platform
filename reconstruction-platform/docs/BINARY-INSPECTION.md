@@ -26,7 +26,7 @@ La commande produit un rapport JSON contenant :
 
 ## Désassemblage x86/x86-64
 
-La crate `reconstruction-disassembly` et la commande CLI dédiée décodent les sections de code PE/ELF/Mach-O en instructions x86/x86-64, avec formatage Intel. Les débuts de fonctions proviennent des symboles statiques et dynamiques de code ; pour un binaire dépouillé, le point d'entrée constitue uniquement un point de départ de secours. Les plages de symboles sont bornées par le symbole suivant. Les instructions incluent adresse virtuelle, octets, mnémonique, opérandes, type de flot et cible directe lorsqu'elle est encodée. Le rapport relie ces cibles aux plages des fonctions récupérées et expose les références directes avec leur type (appel, branchement conditionnel ou inconditionnel).
+La crate `reconstruction-disassembly` et la commande CLI dédiée décodent les sections de code PE/ELF/Mach-O en instructions x86/x86-64, avec formatage Intel. Les débuts de fonctions proviennent des symboles statiques et dynamiques de code ; pour un binaire dépouillé, le point d'entrée constitue uniquement un point de départ de secours. Les plages de symboles sont bornées par le symbole suivant. Les instructions incluent adresse virtuelle, octets, mnémonique, opérandes, type de flot et cible directe lorsqu'elle est encodée. Le rapport relie ces cibles aux plages des fonctions récupérées et expose les références directes avec leur type (appel, branchement conditionnel ou inconditionnel). Chaque fonction possède également un premier graphe de flot de contrôle composé de blocs de base et d'arêtes conditionnelles, inconditionnelles, de retour ou de continuation.
 
 Commande :
 
