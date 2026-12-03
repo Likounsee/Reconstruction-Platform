@@ -12,7 +12,8 @@ use std::{
 };
 use thiserror::Error;
 
-const HEADER_SIZE: u64 = 20;
+const LEGACY_HEADER_SIZE: u64 = 20;
+const MODERN_HEADER_SIZE: u64 = 48;
 const MAX_METADATA_SIZE: u32 = 64 * 1024 * 1024;
 const MAX_TYPE_COUNT: u32 = 1_000_000;
 
@@ -25,13 +26,14 @@ pub enum MetadataEndianness {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitySerializedFileHeader {
-    pub metadata_size: u32,
-    pub file_size: u32,
+    pub metadata_size: u64,
+    pub file_size: u64,
     pub version: u32,
-    pub data_offset: u32,
+    pub data_offset: u64,
     pub endianness: MetadataEndianness,
     pub target_platform: i32,
     pub serialized_type_count: u32,
+    pub header_size: u64,
     pub metadata_offset: u64,
     pub metadata_end: u64,
     pub warnings: Vec<String>,
@@ -64,8 +66,8 @@ fn read_u32(bytes: &[u8], endian: MetadataEndianness) -> u32 {
 }
 
 /// Inspects the bounded header and metadata prefix of a Unity SerializedFile.
-/// Versions 9–21 use the classic 32-bit file header; version 22's extended
-/// 64-bit header is intentionally rejected until it has a dedicated parser.
+/// Versions 9–21 use the classic 20-byte header; versions 22+ use Unity's
+/// 48-byte large-file header with 64-bit metadata/file/data offsets.
 pub fn inspect_unity_serialized_file(
     path: impl AsRef<Path>,
 ) -> Result<UnitySerializedFileHeader, UnitySerializedFileError> {
@@ -79,49 +81,94 @@ pub fn inspect_unity_serialized_file(
         source,
     })?.len();
 
-    if actual_size < HEADER_SIZE {
+    if actual_size < LEGACY_HEADER_SIZE {
         return Err(invalid("file is shorter than the 20-byte classic header"));
     }
 
-    let mut header = [0_u8; HEADER_SIZE as usize];
-    file.read_exact(&mut header).map_err(|source| UnitySerializedFileError::Io {
+    let mut legacy = [0_u8; LEGACY_HEADER_SIZE as usize];
+    file.read_exact(&mut legacy).map_err(|source| UnitySerializedFileError::Io {
         path: path.to_path_buf(),
         source,
     })?;
 
-    let metadata_size = u32::from_be_bytes(header[0..4].try_into().expect("fixed header"));
-    let file_size = u32::from_be_bytes(header[4..8].try_into().expect("fixed header"));
-    let version = u32::from_be_bytes(header[8..12].try_into().expect("fixed header"));
-    let data_offset = u32::from_be_bytes(header[12..16].try_into().expect("fixed header"));
-
-    if !(9..=21).contains(&version) {
+    let version = u32::from_be_bytes(legacy[8..12].try_into().expect("fixed header"));
+    if !(9..=50).contains(&version) {
         return Err(UnitySerializedFileError::UnsupportedVersion(version));
     }
-    if u64::from(file_size) != actual_size {
-        return Err(invalid(format!(
-            "declared file size {file_size} does not match actual size {actual_size}"
-        )));
-    }
-    if metadata_size < 8 || metadata_size > MAX_METADATA_SIZE {
+
+    let (metadata_size, file_size, data_offset, endianness, header_size) = if version < 22 {
+        let metadata_size = u64::from(u32::from_be_bytes(
+            legacy[0..4].try_into().expect("fixed header"),
+        ));
+        let file_size = u64::from(u32::from_be_bytes(
+            legacy[4..8].try_into().expect("fixed header"),
+        ));
+        let data_offset = u64::from(u32::from_be_bytes(
+            legacy[12..16].try_into().expect("fixed header"),
+        ));
+        let endianness = match legacy[16] {
+            0 => MetadataEndianness::Little,
+            1 => MetadataEndianness::Big,
+            other => return Err(invalid(format!("invalid metadata endianness marker {other}"))),
+        };
+        if legacy[17..20] != [0, 0, 0] {
+            return Err(invalid("reserved header bytes are not zero"));
+        }
+        if file_size != actual_size {
+            return Err(invalid(format!(
+                "declared file size {file_size} does not match actual size {actual_size}"
+            )));
+        }
+        (metadata_size, file_size, data_offset, endianness, LEGACY_HEADER_SIZE)
+    } else {
+        if actual_size < MODERN_HEADER_SIZE {
+            return Err(invalid("file is shorter than the 48-byte modern header"));
+        }
+        let mut modern = [0_u8; MODERN_HEADER_SIZE as usize];
+        modern[..LEGACY_HEADER_SIZE as usize].copy_from_slice(&legacy);
+        file.read_exact(&mut modern[LEGACY_HEADER_SIZE as usize..]).map_err(|source| {
+            UnitySerializedFileError::Io { path: path.to_path_buf(), source }
+        })?;
+
+        // Unity's large-file header keeps the version at byte 8, reserves
+        // bytes 12..16, then stores three 64-bit fields and endianness.
+        let metadata_size = u64::from_be_bytes(
+            modern[16..24].try_into().expect("fixed modern header"),
+        );
+        let file_size = u64::from_be_bytes(
+            modern[24..32].try_into().expect("fixed modern header"),
+        );
+        let data_offset = u64::from_be_bytes(
+            modern[32..40].try_into().expect("fixed modern header"),
+        );
+        let endianness = match modern[40] {
+            0 => MetadataEndianness::Little,
+            1 => MetadataEndianness::Big,
+            other => return Err(invalid(format!("invalid metadata endianness marker {other}"))),
+        };
+        if modern[41..48] != [0; 7] {
+            return Err(invalid("modern header reserved bytes are not zero"));
+        }
+        // Some Unity files include up to 1 KiB of trailing padding.
+        if file_size > actual_size || actual_size - file_size > 1024 {
+            return Err(invalid(format!(
+                "declared file size {file_size} is inconsistent with actual size {actual_size}"
+            )));
+        }
+        (metadata_size, file_size, data_offset, endianness, MODERN_HEADER_SIZE)
+    };
+
+    if metadata_size < 8 || metadata_size > u64::from(MAX_METADATA_SIZE) {
         return Err(invalid(format!(
             "metadata size {metadata_size} is outside the supported 8..={MAX_METADATA_SIZE} byte range"
         )));
     }
 
-    let endianness = match header[16] {
-        0 => MetadataEndianness::Little,
-        1 => MetadataEndianness::Big,
-        other => return Err(invalid(format!("invalid metadata endianness marker {other}"))),
-    };
-    if header[17..20] != [0, 0, 0] {
-        return Err(invalid("reserved header bytes are not zero"));
-    }
-
-    let metadata_offset = HEADER_SIZE;
+    let metadata_offset = header_size;
     let metadata_end = metadata_offset
-        .checked_add(u64::from(metadata_size))
+        .checked_add(metadata_size)
         .ok_or_else(|| invalid("metadata end offset overflow"))?;
-    if metadata_end > u64::from(data_offset) || u64::from(data_offset) > actual_size {
+    if metadata_end > data_offset || data_offset > file_size || file_size > actual_size {
         return Err(invalid("metadata and data offsets are inconsistent with the file size"));
     }
 
@@ -145,6 +192,12 @@ pub fn inspect_unity_serialized_file(
     if data_offset % 4 != 0 {
         warnings.push("data section is not four-byte aligned".into());
     }
+    if file_size < actual_size {
+        warnings.push(format!(
+            "file contains {} trailing padding bytes beyond the declared size",
+            actual_size - file_size
+        ));
+    }
 
     Ok(UnitySerializedFileHeader {
         metadata_size,
@@ -154,6 +207,7 @@ pub fn inspect_unity_serialized_file(
         endianness,
         target_platform,
         serialized_type_count,
+        header_size,
         metadata_offset,
         metadata_end,
         warnings,
@@ -168,9 +222,9 @@ mod tests {
     fn fixture(endianness: MetadataEndianness, version: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&8_u32.to_be_bytes());
-        bytes.extend_from_slice(&32_u32.to_be_bytes());
+        bytes.extend_from_slice(&(if version >= 22 { 56_u32 } else { 32_u32 }).to_be_bytes());
         bytes.extend_from_slice(&version.to_be_bytes());
-        bytes.extend_from_slice(&28_u32.to_be_bytes());
+        bytes.extend_from_slice(&(if version >= 22 { 56_u32 } else { 28_u32 }).to_be_bytes());
         bytes.push(match endianness {
             MetadataEndianness::Little => 0,
             MetadataEndianness::Big => 1,
@@ -187,6 +241,12 @@ mod tests {
         bytes.extend_from_slice(&platform);
         bytes.extend_from_slice(&type_count);
         bytes.extend_from_slice(&[0; 4]);
+        if version >= 22 {
+            bytes.extend_from_slice(&8_u64.to_be_bytes());
+            bytes.extend_from_slice(&56_u64.to_be_bytes());
+            bytes.extend_from_slice(&56_u64.to_be_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+        }
         bytes
     }
 
@@ -226,7 +286,7 @@ mod tests {
 
     #[test]
     fn rejects_extended_and_unknown_versions_explicitly() {
-        for version in [8, 22, 99] {
+        for version in [8, 51, 99] {
             let path = temp_file(&fixture(MetadataEndianness::Little, version));
             assert!(matches!(
                 inspect_unity_serialized_file(&path),
@@ -249,5 +309,35 @@ mod tests {
         let path = temp_file(&bytes);
         assert!(matches!(inspect_unity_serialized_file(&path), Err(UnitySerializedFileError::InvalidFile(_))));
         fs::remove_file(path).unwrap();
+    } 
+    #[test]
+    fn reads_modern_64_bit_header() {
+        for endianness in [MetadataEndianness::Little, MetadataEndianness::Big] {
+            let path = temp_file(&fixture(endianness, 22));
+            let result = inspect_unity_serialized_file(&path).unwrap();
+            fs::remove_file(path).unwrap();
+            assert_eq!(result.version, 22);
+            assert_eq!(result.header_size, 48);
+            assert_eq!(result.metadata_offset, 48);
+            assert_eq!(result.metadata_end, 56);
+            assert_eq!(result.file_size, 56);
+            assert_eq!(result.data_offset, 56);
+            assert_eq!(result.endianness, endianness);
+            assert_eq!(result.target_platform, 13);
+            assert_eq!(result.serialized_type_count, 3);
+        }
     }
+
+    #[test]
+    fn rejects_nonzero_modern_reserved_bytes() {
+        let mut bytes = fixture(MetadataEndianness::Little, 22);
+        bytes[47] = 1;
+        let path = temp_file(&bytes);
+        assert!(matches!(
+            inspect_unity_serialized_file(&path),
+            Err(UnitySerializedFileError::InvalidFile(_))
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
 }
