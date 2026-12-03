@@ -2282,6 +2282,82 @@ mod tests {
 
 
     #[test]
+    fn merges_prefab_game_object_and_transform_overrides_into_scene_export() {
+        use reconstruction_analysis::{
+            UnityAssetGraph as Graph, UnityAssetObjectNode as ObjectNode,
+            UnityAssetObjectReference as Ref, UnityGameObjectHierarchyNode as GameObject,
+            UnityPrefabInstanceNode as Prefab, UnityPrefabModification as Modification,
+            UnityPrefabObjectMapping as Mapping,
+        };
+        use reconstruction_formats::UnityScalarValue as Scalar;
+        let source_go = Ref { file_path: "sharedassets0.assets".into(), path_id: 1 };
+        let source_transform = Ref { file_path: "sharedassets0.assets".into(), path_id: 2 };
+        let instance_go = Ref { file_path: "level0".into(), path_id: 11 };
+        let instance_transform = Ref { file_path: "level0".into(), path_id: 12 };
+        let prefab_ref = Ref { file_path: "level0".into(), path_id: 99 };
+        let prefab = Prefab {
+            file_path: "level0".into(), path_id: 99, source_prefab: None,
+            transform_parent: None,
+            modifications: vec![
+                Modification {
+                    target: Some(source_go.clone()), property_path: Some("m_Name".into()),
+                    value: Some(Scalar::String("Overridden".into())), object_reference: None,
+                },
+                Modification {
+                    target: Some(source_transform.clone()), property_path: Some("m_LocalPosition.x".into()),
+                    value: Some(Scalar::Float(42.0)), object_reference: None,
+                },
+            ],
+            added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
+            unresolved_references: Vec::new(),
+        };
+        let mappings = vec![
+            Mapping {
+                instance_object: instance_go.clone(), source_object: source_go,
+                prefab_instance: prefab_ref.clone(), class_id: Some(1),
+            },
+            Mapping {
+                instance_object: instance_transform.clone(), source_object: source_transform,
+                prefab_instance: prefab_ref, class_id: Some(4),
+            },
+        ];
+        let game_object = GameObject {
+            file_path: "level0".into(), path_id: 11,
+            transform: Some(instance_transform.clone()), components: Vec::new(),
+            parent: None, children: Vec::new(), name: Some("Original".into()),
+            layer: Some(0), tag: Some("Untagged".into()), active: Some(true),
+            scene_file: Some("level0".into()), local_position: Some([0.0, 0.0, 0.0]),
+            local_rotation: Some([0.0, 0.0, 0.0, 1.0]), local_scale: Some([1.0, 1.0, 1.0]),
+        };
+        let object_node = |reference: &Ref, class_id: i32, type_name: &str| ObjectNode {
+            file_path: reference.file_path.clone(), path_id: reference.path_id,
+            class_id: Some(class_id), type_index: 0, type_name: Some(type_name.into()),
+            script_type_index: None, script_id: None, type_tree_format_version: None,
+            payload_offset: 0, payload_size: 0, properties: Vec::new(),
+        };
+        let graph = Graph {
+            files: Vec::new(), objects: vec![
+                object_node(&instance_go, 1, "GameObject"),
+                object_node(&instance_transform, 4, "Transform"),
+                object_node(&Ref { file_path: "level0".into(), path_id: 99 }, 1001, "PrefabInstance"),
+            ],
+            dependencies: Vec::new(), object_dependencies: Vec::new(),
+            game_objects: vec![game_object], components: Vec::new(), scene_roots: Vec::new(),
+            prefab_instances: vec![prefab], prefab_object_mappings: mappings,
+            resources: Vec::new(), hierarchy_warnings: Vec::new(), warnings: Vec::new(),
+        };
+        let exported = build_unity_scene_export(&graph);
+        let scene = &exported["scenes"][0];
+        let objects = scene["game_objects"].as_array().unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["name"], "Overridden");
+        assert_eq!(objects[0]["transform"]["local_position"][0], 42.0);
+        assert_eq!(scene["prefab_instance_merge"]["applied_prefab_instances"], 1);
+        assert_eq!(scene["prefab_instance_merge"]["fully_materialized"], false);
+    }
+
+    #[test]
     fn resolves_audio_resource_stream_metadata_and_legacy_fallback() {
         let resource = |properties| UnityResourceNode {
             file_path: "Data/sharedassets0.assets".into(),
