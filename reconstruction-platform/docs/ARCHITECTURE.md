@@ -43,11 +43,12 @@ Les crates métier ne dépendent pas de l'interface desktop, de GitHub ou d'un b
 - `reconstruction-domain` : identifiants typés, modèles d'installation et machine à états des tâches.
 - `reconstruction-scanner` : découverte best-effort Steam/Epic/GOG, parcours borné et inventaire SHA-256.
 - `reconstruction-analysis` : classement heuristique des moteurs avec preuves associées ; aucune compatibilité n'est déduite de ce seul classement.
+- `reconstruction-formats` : inspection bornée des en-têtes UnityFS et Godot PCK, validation des plages déclarées et signalement des indicateurs de chiffrement sans déchiffrement.
 - `reconstruction-footprints` : Footprints et format binaire des Playbooks.
 - `reconstruction-save-crypto` : format GhostSave existant.
 - `reconstruction-cli` : commandes de validation, découverte, inventaire et analyse.
 
-La découverte automatique reste best-effort : les dossiers autonomes et bibliothèques personnalisées sont pris en charge par sélection manuelle. Le scanner ne suit pas les liens symboliques, calcule les empreintes en flux et impose des limites de profondeur et de nombre de fichiers.
+La découverte automatique reste best-effort : les dossiers autonomes et bibliothèques personnalisées sont pris en charge par sélection manuelle. Le scanner ne suit pas les liens symboliques, calcule les empreintes en flux et impose des limites de profondeur et de nombre de fichiers. Le crate formats lit les métadonnées UnityFS (formats 6 à 8) et Godot PCK (formats 0 à 4), sans encore parser les tables de blocs/répertoires ni extraire les ressources.
 
 ## 3. Modèle de domaine
 
