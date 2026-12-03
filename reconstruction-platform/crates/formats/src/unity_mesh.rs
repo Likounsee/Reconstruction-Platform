@@ -1067,6 +1067,19 @@ mod tests {
 /// A scene-resolved joint used when exporting a Unity skinned mesh.
 /// Parent indices refer to this array; missing bones must not be guessed.
 #[derive(Debug, Clone, PartialEq)]
+/// A non-joint Transform retained between a joint and its nearest joint ancestor.
+/// These nodes are emitted as ordinary glTF nodes and are deliberately not
+/// added to the skin's joint list, preserving m_Bones/JOINTS_0 indices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnityGltfNodeTransform {
+    pub name: String,
+    pub translation: [f32; 3],
+    /// glTF quaternion order: x, y, z, w.
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct UnityGltfJoint {
     pub name: String,
     pub translation: [f32; 3],
@@ -1074,6 +1087,8 @@ pub struct UnityGltfJoint {
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
     pub parent: Option<usize>,
+    /// Ordered from the nearest joint ancestor (or scene root) to this joint.
+    pub intermediates: Vec<UnityGltfNodeTransform>,
 }
 
 /// Scene-specific skin data. Joint and inverse-bind-matrix order must match
@@ -1113,6 +1128,18 @@ fn validate_gltf_skin(mesh: &UnityDecodedMesh, skin: &UnityGltfSkin) -> Result<V
         }
         if skin.inverse_bind_matrices[index].iter().any(|v| !v.is_finite()) {
             return Err(UnityMeshError::Gltf(format!("joint {index} has a non-finite inverse bind matrix")));
+        }
+    }
+    for (joint_index, joint) in skin.joints.iter().enumerate() {
+        for (node_index, node) in joint.intermediates.iter().enumerate() {
+            if node.name.is_empty()
+                || node.translation.iter().chain(node.rotation.iter()).chain(node.scale.iter()).any(|value| !value.is_finite())
+            {
+                return Err(UnityMeshError::Gltf(format!("joint {joint_index} intermediate Transform {node_index} has an empty name or non-finite transform")));
+            }
+            if node.rotation.iter().map(|value| value * value).sum::<f32>() <= f32::EPSILON {
+                return Err(UnityMeshError::Gltf(format!("joint {joint_index} intermediate Transform {node_index} has a zero quaternion")));
+            }
         }
     }
     let mut state = vec![0_u8; skin.joints.len()];
@@ -1156,23 +1183,54 @@ pub fn encode_unity_mesh_gltf_with_skin(
     let mut asset = encode_unity_mesh_gltf(mesh)?;
     let mut document: Value = serde_json::from_str(&asset.json)
         .map_err(|error| UnityMeshError::Gltf(error.to_string()))?;
-    let first_joint_node = 1_usize;
     let mut nodes = vec![json!({"mesh":0,"skin":0})];
+    let joint_node_indices = (0..skin.joints.len()).map(|_| {
+        let index = nodes.len();
+        nodes.push(serde_json::Value::Null);
+        index
+    }).collect::<Vec<_>>();
+    let mut intermediate_chains = vec![Vec::<usize>::new(); skin.joints.len()];
+    for (joint_index, joint) in skin.joints.iter().enumerate() {
+        for transform in &joint.intermediates {
+            let rotation_norm = transform.rotation.iter().map(|value| value * value).sum::<f32>().sqrt();
+            let normalized_rotation = transform.rotation.map(|value| value / rotation_norm);
+            let node_index = nodes.len();
+            nodes.push(json!({
+                "name": transform.name,
+                "translation": transform.translation,
+                "rotation": normalized_rotation,
+                "scale": transform.scale
+            }));
+            intermediate_chains[joint_index].push(node_index);
+        }
+    }
     for (index, joint) in skin.joints.iter().enumerate() {
         let rotation_norm = joint.rotation.iter().map(|value| value * value).sum::<f32>().sqrt();
         let normalized_rotation = joint.rotation.map(|value| value / rotation_norm);
-        let mut node = json!({
+        nodes[joint_node_indices[index]] = json!({
             "name": joint.name,
             "translation": joint.translation,
             "rotation": normalized_rotation,
             "scale": joint.scale
         });
-        let children = skin.joints.iter().enumerate()
-            .filter_map(|(child_index, candidate)| (candidate.parent == Some(index)).then_some(first_joint_node + child_index))
-            .collect::<Vec<_>>();
-        if !children.is_empty() { node["children"] = json!(children); }
-        nodes.push(node);
+        let chain = &intermediate_chains[index];
+        let first_child = chain.first().copied().unwrap_or(joint_node_indices[index]);
+        if let Some(parent) = joint.parent {
+            let parent_node = joint_node_indices[parent];
+            let mut parent_children = nodes[parent_node]["children"].as_array().cloned().unwrap_or_default();
+            parent_children.push(json!(first_child));
+            nodes[parent_node]["children"] = json!(parent_children);
+        }
+        for (position, node_index) in chain.iter().enumerate() {
+            let child = chain.get(position + 1).copied().unwrap_or(joint_node_indices[index]);
+            nodes[*node_index]["children"] = json!([child]);
+        }
     }
+    let scene_roots = std::iter::once(0_usize)
+        .chain(roots.iter().map(|index| {
+            intermediate_chains[*index].first().copied().unwrap_or(joint_node_indices[*index])
+        }))
+        .collect::<Vec<_>>();
 
     align4(&mut asset.binary);
     let matrix_offset = asset.binary.len();
@@ -1247,11 +1305,11 @@ mod skin_export_tests {
             joints: vec![
                 UnityGltfJoint {
                     name: "Root".into(), translation: [0.0; 3],
-                    rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], parent: None,
+                    rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], parent: None, intermediates: Vec::new(),
                 },
                 UnityGltfJoint {
                     name: "Child".into(), translation: [0.0, 1.0, 0.0],
-                    rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], parent: Some(0),
+                    rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], parent: Some(0), intermediates: Vec::new(),
                 },
             ],
             inverse_bind_matrices: vec![
