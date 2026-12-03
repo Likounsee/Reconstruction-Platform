@@ -298,6 +298,7 @@ pub struct UnityAssetGraph {
     pub dependencies: Vec<UnityAssetFileDependency>,
     pub object_dependencies: Vec<UnityAssetObjectDependency>,
     pub game_objects: Vec<UnityGameObjectHierarchyNode>,
+    pub components: Vec<UnityComponentNode>,
     pub hierarchy_warnings: Vec<String>,
     pub warnings: Vec<String>,
 }
