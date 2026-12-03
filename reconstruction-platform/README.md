@@ -31,7 +31,7 @@ Depuis ce dossier :
 - `cargo run -p reconstruction-cli -- inspect-unity-objects --path "/chemin/vers/sharedassets0.assets"` : index JSON des types, TypeTrees, objets, références MonoScript/externes et métadonnées SerializeReference (formats 19–26).
 - `cargo run -p reconstruction-cli -- extract-unity-object --path "/chemin/vers/sharedassets0.assets" --path-id 123 --output "/chemin/vers/object-123.bin"` : extraction des octets bruts d'un objet (256 Mio maximum ; la sortie ne doit pas déjà exister).
 - `cargo run -p reconstruction-cli -- inspect-unity-references --path "/chemin/vers/sharedassets0.assets"` : extraction des références PPtr objet-à-objet à partir des TypeTrees inline.
-- `cargo run -p reconstruction-cli -- index-unity --path "/chemin/vers/le/jeu"` : graphe JSON des fichiers, objets, dépendances externes et références PPtr ; les cibles ne sont marquées résolues que si le fichier et le PathID existent dans l'index.
+- `cargo run -p reconstruction-cli -- index-unity --path "/chemin/vers/le/jeu"` : graphe JSON des fichiers, objets, dépendances externes, références PPtr, propriétés scalaires décodées et hiérarchie GameObject/Transform.
 - `cargo test --workspace` : tests du workspace.
 
 La découverte automatique n'est pas exhaustive. Les installations autonomes et les emplacements personnalisés peuvent être ajoutés en sélectionnant leur dossier. Le scanner ne suit pas les liens symboliques, lit les fichiers par blocs et signale les entrées illisibles. Il identifie aussi des signatures de conteneurs et de ressources depuis les premiers octets (UnityFS, Godot PCK, VPK, BSA/BA2, ZIP, 7z, WAD, DDS, PNG, etc.) sans se fier à l'extension. Le crate `reconstruction-formats` inspecte les en-têtes UnityFS et Godot PCK, et `reconstruction-analysis` réutilise ces métadonnées pour renseigner les versions exactes Unreal/Unity/Godot quand elles concordent. Il décompresse les tables UnityFS non chiffrées en LZ4/LZ4HC et lit leurs blocs et nœuds ; LZMA et LZHAM sont identifiés mais pas encore décodés. Pour les PCK v2 à v4 non chiffrés, il lit l’index puis peut extraire les fichiers en staging avec vérification MD5 et validation stricte des chemins. UnityFS peut aussi extraire les nœuds depuis des blocs bruts, LZMA, LZ4/LZ4HC, avec contrôle des tailles, des plages et des chemins ; LZHAM reste à prendre en charge. Les données chiffrées ne sont jamais déchiffrées. Les archives Unreal PAK nécessitent une analyse de leur footer et ne sont pas reconnues par cette seule détection d'en-tête.
@@ -48,13 +48,18 @@ of external shared-subtree blobs are not implemented yet.
 
 Individual object payloads can be extracted by PathID as raw bytes, with a
 256 MiB limit and no execution. `inspect-unity-references` walks inline
-TypeTrees to extract PPtr references from supported primitive, structure,
-array, string, and typeless-data layouts. `index-unity` adds deterministic
+TypeTrees to extract PPtr references and scalar properties (booleans, integers,
+floats, strings) from supported primitive, structure, array, string, and
+typeless-data layouts. `index-unity` adds deterministic
 object-to-object edges and resolves targets only when both the external file
 and target PathID are present in the scanned installation. Unsupported payload
 shapes are reported per object rather than silently treated as decoded. Unity 6.7+
 MonoBehaviour payloads are conservatively skipped because their SerializeReference
 registry can precede script fields without a corresponding TypeTree node.
-Complete SerializeReference registry decoding, GameObject names and scene
-membership, full component payload decoding, resource conversion, gameplay
-reconstruction, and playable game output remain future work. This is still a partial parser, not full Unity asset compatibility.
+GameObject names, layer, tag and active state are now decoded when TypeTrees
+are present. Transform/RectTransform local position, rotation and scale are
+reconstructed, and objects stored in `levelN` files are associated with that
+scene file. This is not a full scene serializer: exact scene-root metadata,
+external shared TypeTrees, complete SerializeReference registry decoding,
+all component schemas, resource conversion, gameplay reconstruction, and
+playable game output remain future work. This is still a partial parser, not full Unity asset compatibility.
