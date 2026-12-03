@@ -1227,4 +1227,94 @@ mod object_table_tests {
         little_u32(0, &mut blob);
         assert!(parse_type_tree_blob(&blob, MetadataEndianness::Little, true).is_err());
     }
+    #[test]
+    fn parses_unity_6_7_reference_types_and_shared_subtrees() {
+        let mut metadata = b"6000.7.0f1\0".to_vec();
+        little_i32(13, &mut metadata);
+        metadata.push(1);
+        little_i32(1, &mut metadata); // regular type count
+
+        little_i32(1, &mut metadata); // class ID
+        metadata.push(0);
+        metadata.extend_from_slice(&(-1_i16).to_le_bytes());
+        metadata.extend_from_slice(&[0x11; 16]); // old type hash
+        metadata.extend_from_slice(&[0x22; 16]); // TypeTree content hash
+        little_u32(16, &mut metadata);
+        little_u32(TYPE_TREE_BLOB_MAGIC, &mut metadata);
+        little_u32(32, &mut metadata); // independent TypeTree format version
+        little_u32(0, &mut metadata);
+        little_u32(0, &mut metadata);
+        little_i32(0, &mut metadata); // no dependencies
+
+        little_i32(0, &mut metadata); // object count
+        little_i32(0, &mut metadata); // script type count
+        little_i32(0, &mut metadata); // external reference count
+        little_i32(1, &mut metadata); // SerializeReference type count
+
+        little_i32(-1, &mut metadata);
+        metadata.push(0);
+        metadata.extend_from_slice(&(-1_i16).to_le_bytes());
+        metadata.extend_from_slice(&[0x33; 16]); // script ID
+        metadata.extend_from_slice(&[0x44; 16]); // old type hash
+        metadata.extend_from_slice(&[0x55; 16]); // TypeTree content hash
+        little_u32(16, &mut metadata);
+        little_u32(TYPE_TREE_BLOB_MAGIC, &mut metadata);
+        little_u32(32, &mut metadata);
+        little_u32(0, &mut metadata);
+        little_u32(0, &mut metadata);
+        metadata.extend_from_slice(b"MyClass\0Example\0GameAssembly\0");
+
+        little_i32(1, &mut metadata); // shared subtree count
+        metadata.extend_from_slice(&[0x66; 16]);
+        little_u32(0, &mut metadata); // external TypeTree store
+
+        let data_offset = 48_u64 + metadata.len() as u64;
+        let mut bytes = vec![0_u8; 48];
+        bytes[8..12].copy_from_slice(&26_u32.to_be_bytes());
+        bytes[16..24].copy_from_slice(&(metadata.len() as u64).to_be_bytes());
+        bytes[24..32].copy_from_slice(&data_offset.to_be_bytes());
+        bytes[32..40].copy_from_slice(&data_offset.to_be_bytes());
+        bytes[40] = 0;
+        bytes.extend_from_slice(&metadata);
+
+        let path = temp_file(&bytes, "unity-6-7");
+        let parsed = read_unity_serialized_objects(&path).unwrap();
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(parsed.types.len(), 1);
+        assert_eq!(parsed.types[0].type_tree_format_version, Some(32));
+        assert!(parsed.types[0].inline_type_tree);
+        assert_eq!(parsed.reference_types.len(), 1);
+        assert_eq!(parsed.reference_types[0].class_id, -1);
+        assert_eq!(parsed.reference_types[0].class_name.as_deref(), Some("MyClass"));
+        assert_eq!(parsed.reference_types[0].namespace.as_deref(), Some("Example"));
+        assert_eq!(parsed.reference_types[0].assembly_name.as_deref(), Some("GameAssembly"));
+        assert_eq!(parsed.shared_type_trees.len(), 1);
+        assert!(!parsed.shared_type_trees[0].inline);
+        assert_eq!(parsed.shared_type_trees[0].content_hash, "66".repeat(16));
+    }
+
+    #[test]
+    fn parses_big_endian_type_tree_headers() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&1_u32.to_be_bytes());
+        blob.extend_from_slice(&8_u32.to_be_bytes());
+        blob.extend_from_slice(&1_u16.to_be_bytes());
+        blob.push(0);
+        blob.push(0);
+        blob.extend_from_slice(&0_u32.to_be_bytes());
+        blob.extend_from_slice(&4_u32.to_be_bytes());
+        blob.extend_from_slice(&(-1_i32).to_be_bytes());
+        blob.extend_from_slice(&0_i32.to_be_bytes());
+        blob.extend_from_slice(&0_i32.to_be_bytes());
+        blob.extend_from_slice(&0_u64.to_be_bytes());
+        blob.extend_from_slice(b"int\0m_X\0");
+
+        let (_, nodes, _) =
+            parse_type_tree_blob(&blob, MetadataEndianness::Big, false).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].type_name.as_deref(), Some("int"));
+        assert_eq!(nodes[0].field_name.as_deref(), Some("m_X"));
+    }
+}
 }
