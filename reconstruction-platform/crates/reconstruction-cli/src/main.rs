@@ -2973,7 +2973,7 @@ mod tests {
             "local_position":[x,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
         });
         let objects = vec![
-            serde_json::json!({"name":"Root","transform":tr(10, null, 0.0)}),
+            serde_json::json!({"name":"Root","transform":tr(10, serde_json::Value::Null, 0.0)}),
             serde_json::json!({"name":"SpacerA","transform":tr(11, {"file_path":"level0","path_id":10}, 1.0)}),
             serde_json::json!({"name":"SpacerB","transform":tr(12, {"file_path":"level0","path_id":11}, 2.0)}),
             serde_json::json!({"name":"Left","transform":tr(20, {"file_path":"level0","path_id":12}, 3.0)}),
