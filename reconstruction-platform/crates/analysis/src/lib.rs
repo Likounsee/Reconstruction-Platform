@@ -272,6 +272,23 @@ pub struct UnityAssetObjectReference {
     pub path_id: i64,
 }
 
+/// A component attached to a GameObject, with its decoded properties and PPtr edges.
+/// This is a data-oriented representation: it does not instantiate Unity runtime classes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnityComponentNode {
+    pub file_path: String,
+    pub path_id: i64,
+    pub owner: UnityAssetObjectReference,
+    pub class_id: Option<i32>,
+    pub type_name: Option<String>,
+    /// Stable best-effort category derived from Unity's class ID or TypeTree root.
+    pub kind: String,
+    pub enabled: Option<bool>,
+    pub properties: Vec<UnityObjectProperty>,
+    /// Includes unresolved edges so downstream reconstruction can report missing assets.
+    pub references: Vec<UnityAssetObjectDependency>,
+}
+
 /// File, object, and partial GameObject hierarchy graph. Edges are resolved only
 /// when their target file and PathID are indexed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -599,6 +616,100 @@ fn build_unity_game_object_hierarchy(
     (result, hierarchy_warnings)
 }
 
+fn unity_component_kind(class_id: Option<i32>, type_name: Option<&str>) -> String {
+    let by_class = match class_id {
+        Some(4) => Some("Transform"),
+        Some(224) => Some("RectTransform"),
+        Some(20) => Some("Camera"),
+        Some(23) => Some("MeshRenderer"),
+        Some(33) => Some("MeshFilter"),
+        Some(50) => Some("Rigidbody2D"),
+        Some(54) => Some("Rigidbody"),
+        Some(61) => Some("BoxCollider2D"),
+        Some(65) => Some("BoxCollider"),
+        Some(82) => Some("AudioSource"),
+        Some(95) => Some("Animator"),
+        Some(108) => Some("Light"),
+        Some(111) => Some("Animation"),
+        Some(135) => Some("SphereCollider"),
+        Some(136) => Some("CapsuleCollider"),
+        Some(137) => Some("SkinnedMeshRenderer"),
+        Some(198) => Some("ParticleSystem"),
+        Some(212) => Some("SpriteRenderer"),
+        Some(223) => Some("Canvas"),
+        _ => None,
+    };
+    by_class.map(str::to_owned)
+        .or_else(|| type_name.map(str::to_owned))
+        .unwrap_or_else(|| "UnknownComponent".to_owned())
+}
+
+fn build_unity_component_nodes(
+    objects: &[UnityAssetObjectNode],
+    dependencies: &[UnityAssetObjectDependency],
+) -> Vec<UnityComponentNode> {
+    let object_index = objects.iter()
+        .map(|object| ((normalize_asset_path(&object.file_path), object.path_id), object))
+        .collect::<BTreeMap<_, _>>();
+    let mut owners = BTreeMap::<(String, i64), BTreeSet<UnityAssetObjectReference>>::new();
+    for dependency in dependencies {
+        if !dependency.property_path.starts_with("m_Component[") || !dependency.target_resolved {
+            continue;
+        }
+        let Some(target_path) = dependency.target_file_path.as_ref() else { continue };
+        let Some(owner) = object_index.get(&(
+            normalize_asset_path(&dependency.source_file),
+            dependency.source_path_id,
+        )) else { continue };
+        if owner.class_id != Some(1) {
+            continue;
+        }
+        let component_key = (normalize_asset_path(target_path), dependency.target_path_id);
+        if !object_index.contains_key(&component_key) {
+            continue;
+        }
+        owners.entry(component_key).or_default().insert(UnityAssetObjectReference {
+            file_path: owner.file_path.clone(),
+            path_id: owner.path_id,
+        });
+    }
+
+    let mut result = Vec::new();
+    for ((normalized_path, path_id), component_owners) in owners {
+        let Some(object) = object_index.get(&(normalized_path, path_id)) else { continue };
+        let references = dependencies.iter()
+            .filter(|edge| {
+                normalize_asset_path(&edge.source_file) == normalize_asset_path(&object.file_path)
+                    && edge.source_path_id == object.path_id
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let kind = unity_component_kind(object.class_id, object.type_name.as_deref());
+        let enabled = unity_property_bool(&object.properties, "m_Enabled");
+        for owner in component_owners {
+            result.push(UnityComponentNode {
+                file_path: object.file_path.clone(),
+                path_id: object.path_id,
+                owner,
+                class_id: object.class_id,
+                type_name: object.type_name.clone(),
+                kind: kind.clone(),
+                enabled,
+                properties: object.properties.clone(),
+                references: references.clone(),
+            });
+        }
+    }
+    result.sort_by(|a, b| {
+        normalize_asset_path(&a.owner.file_path)
+            .cmp(&normalize_asset_path(&b.owner.file_path))
+            .then_with(|| a.owner.path_id.cmp(&b.owner.path_id))
+            .then_with(|| normalize_asset_path(&a.file_path).cmp(&normalize_asset_path(&b.file_path)))
+            .then_with(|| a.path_id.cmp(&b.path_id))
+    });
+    result
+}
+
 pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     let mut files = Vec::new();
     let mut objects = Vec::new();
@@ -786,6 +897,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     });
     let (game_objects, hierarchy_warnings) =
         build_unity_game_object_hierarchy(&objects, &object_dependencies);
+    let components = build_unity_component_nodes(&objects, &object_dependencies);
 
     warnings.sort();
 
@@ -795,6 +907,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         dependencies,
         object_dependencies,
         game_objects,
+        components,
         hierarchy_warnings,
         warnings,
     }
@@ -1191,6 +1304,58 @@ mod tests {
     }
 
     #[test]
+        #[test]
+    fn indexes_attached_unity_components_with_properties_and_asset_edges() {
+        let objects = vec![
+            UnityAssetObjectNode {
+                file_path: "Data/level0".into(), path_id: 1, class_id: Some(1),
+                type_index: 0, type_name: Some("GameObject".into()), script_type_index: None,
+                script_id: None, type_tree_format_version: None, payload_offset: 0,
+                payload_size: 0, properties: Vec::new(),
+            },
+            UnityAssetObjectNode {
+                file_path: "Data/level0".into(), path_id: 2, class_id: Some(23),
+                type_index: 1, type_name: Some("MeshRenderer".into()), script_type_index: None,
+                script_id: None, type_tree_format_version: None, payload_offset: 0,
+                payload_size: 0,
+                properties: vec![
+                    UnityObjectProperty {
+                        property_path: "m_Enabled".into(),
+                        value: UnityScalarValue::Bool(true),
+                    },
+                    UnityObjectProperty {
+                        property_path: "m_CastShadows".into(),
+                        value: UnityScalarValue::Signed(1),
+                    },
+                ],
+            },
+        ];
+        let dependencies = vec![
+            UnityAssetObjectDependency {
+                source_file: "Data/level0".into(), source_path_id: 1,
+                property_path: "m_Component[0].component".into(), target_file_id: 0,
+                target_file_path: Some("Data/level0".into()), target_path_id: 2,
+                target_resolved: true,
+            },
+            UnityAssetObjectDependency {
+                source_file: "Data/level0".into(), source_path_id: 2,
+                property_path: "m_Materials[0]".into(), target_file_id: 1,
+                target_file_path: Some("Data/sharedassets0.assets".into()), target_path_id: 99,
+                target_resolved: false,
+            },
+        ];
+
+        let components = build_unity_component_nodes(&objects, &dependencies);
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].kind, "MeshRenderer");
+        assert_eq!(components[0].owner.path_id, 1);
+        assert_eq!(components[0].path_id, 2);
+        assert_eq!(components[0].enabled, Some(true));
+        assert_eq!(components[0].properties.len(), 2);
+        assert_eq!(components[0].references.len(), 1);
+        assert!(!components[0].references[0].target_resolved);
+    }
+
     fn unknown_engine_is_explicit() {
         let report = analyze_inventory(&inventory(vec![entry("readme.txt", FileKind::Unknown)]));
         assert!(report.engines.is_empty());
