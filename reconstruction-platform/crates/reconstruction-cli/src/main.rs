@@ -1217,6 +1217,7 @@ fn build_unity_prefab_instance_export(
     components: &[reconstruction_analysis::UnityComponentNode],
     game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
     objects: &[reconstruction_analysis::UnityAssetObjectNode],
+    prefab_mappings: &[reconstruction_analysis::UnityPrefabObjectMapping],
 ) -> serde_json::Value {
     use std::collections::BTreeMap;
 
@@ -1242,16 +1243,33 @@ fn build_unity_prefab_instance_export(
             }));
             continue;
         };
-        let target_key = target.file_path.replace('\\', "/").to_ascii_lowercase();
-        let component = components.iter().find(|component| {
-            component.path_id == target.path_id
-                && component.file_path.replace('\\', "/").eq_ignore_ascii_case(&target_key)
+        let mapping = prefab_mappings.iter().find(|mapping| {
+            mapping.prefab_instance.path_id == prefab.path_id
+                && mapping.prefab_instance.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                    &prefab.file_path.replace('\\', "/")
+                )
+                && mapping.source_object.path_id == target.path_id
+                && mapping.source_object.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                    &target.file_path.replace('\\', "/")
+                )
         });
+        let instance_target = mapping.map(|mapping| &mapping.instance_object).unwrap_or(target);
+        let target_key = instance_target.file_path.replace('\\', "/").to_ascii_lowercase();
+        let source_target_key = target.file_path.replace('\\', "/").to_ascii_lowercase();
+        let component = components.iter().find(|component| {
+            component.path_id == instance_target.path_id
+                && component.file_path.replace('\\', "/").eq_ignore_ascii_case(&target_key)
+        }).or_else(|| components.iter().find(|component| {
+            component.path_id == target.path_id
+                && component.file_path.replace('\\', "/").eq_ignore_ascii_case(&source_target_key)
+        }));
         if let Some(component) = component {
             let key = (component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id);
             let overlay = component_overlays.entry(key).or_insert_with(|| {
                 serde_json::json!({
-                    "target": target,
+                    "target": instance_target,
+                    "source_target": target,
+                    "source_to_instance_mapping": mapping.map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
                     "component": serde_json::to_value(component).unwrap_or(serde_json::Value::Null),
                     "applied_properties": [],
                     "reference_overrides": []
@@ -1292,7 +1310,7 @@ fn build_unity_prefab_instance_export(
         // not a component. Build a per-instance state copy and never mutate graph data.
         let game_object_match = game_objects.iter().find_map(|game_object| {
             let object_key = game_object.file_path.replace('\\', "/").to_ascii_lowercase();
-            if object_key == target_key && game_object.path_id == target.path_id {
+            if object_key == target_key && game_object.path_id == instance_target.path_id {
                 Some((game_object, false))
             } else if game_object.transform.as_ref().is_some_and(|transform| {
                 transform.path_id == target.path_id
@@ -1314,12 +1332,14 @@ fn build_unity_prefab_instance_export(
             continue;
         };
         let key = (
-            target.file_path.replace('\\', "/").to_ascii_lowercase(),
-            target.path_id,
+            instance_target.file_path.replace('\\', "/").to_ascii_lowercase(),
+            instance_target.path_id,
         );
         let overlay = object_overlays.entry(key).or_insert_with(|| {
             serde_json::json!({
-                "target": target,
+                "target": instance_target,
+                "source_target": target,
+                "source_to_instance_mapping": mapping.map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
                 "object_kind": if is_transform { "transform" } else { "game_object" },
                 "instance_state": serde_json::to_value(game_object).unwrap_or(serde_json::Value::Null),
                 "applied_properties": [],
@@ -1589,7 +1609,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     owners.len() == 1 && owners.contains(scene_file)
                 })
             })
-            .map(|prefab| build_unity_prefab_instance_export(prefab, &graph.components, &graph.game_objects, &graph.objects))
+            .map(|prefab| build_unity_prefab_instance_export(prefab, &graph.components, &graph.game_objects, &graph.objects, &graph.prefab_object_mappings))
             .collect::<Vec<_>>();
         serde_json::json!({
             "file_path": scene_file,
@@ -2173,7 +2193,7 @@ mod tests {
                 payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
         ];
-        let exported = build_unity_prefab_instance_export(&prefab, &[component.clone()], &[], &indexed_objects);
+        let exported = build_unity_prefab_instance_export(&prefab, &[component.clone()], &[], &indexed_objects, &[]);
         assert_eq!(exported["component_overlays"].as_array().unwrap().len(), 1);
         assert_eq!(exported["component_overlays"][0]["component"]["properties"][0]["value"], serde_json::json!({"Bool":false}));
         assert_eq!(exported["component_overlays"][0]["applied_properties"].as_array().unwrap().len(), 1);
@@ -2217,7 +2237,7 @@ mod tests {
             removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
-        let exported = build_unity_prefab_instance_export(&prefab, &[], &[game_object.clone()], &[]);
+        let exported = build_unity_prefab_instance_export(&prefab, &[], &[game_object.clone()], &[], &[]);
         let overlays = exported["object_overlays"].as_array().unwrap();
         assert_eq!(overlays.len(), 2);
         let go = overlays.iter().find(|entry| entry["object_kind"] == "game_object").unwrap();
@@ -2254,7 +2274,7 @@ mod tests {
             added_game_objects: vec![added_go_ref], removed_components: vec![removed_component_ref],
             removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
         };
-        let exported = build_unity_prefab_instance_export(&prefab, &[component], &[game_object.clone()], &[]);
+        let exported = build_unity_prefab_instance_export(&prefab, &[component], &[game_object.clone()], &[], &[]);
         assert_eq!(exported["instance_operations"]["added_game_objects"].as_array().unwrap().len(), 1);
         assert_eq!(exported["instance_operations"]["added_game_objects"][0]["resolved"], true);
         assert_eq!(exported["instance_operations"]["added_game_objects"][0]["game_object"]["name"], "Added");
@@ -2280,7 +2300,7 @@ mod tests {
             removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
-        let exported = build_unity_prefab_instance_export(&prefab, &[], &[], &[]);
+        let exported = build_unity_prefab_instance_export(&prefab, &[], &[], &[], &[]);
         assert!(exported["component_overlays"].as_array().unwrap().is_empty());
         assert_eq!(exported["unapplied_overrides"].as_array().unwrap().len(), 1);
         assert!(exported["unapplied_overrides"][0]["reason"].as_str().unwrap().contains("not an indexed component"));
