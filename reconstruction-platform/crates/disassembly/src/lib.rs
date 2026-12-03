@@ -447,6 +447,53 @@ mod tests {
     }
 
     #[test]
+    fn direct_references_resolve_to_recovered_function_ranges() {
+        let instruction = DisassembledInstruction {
+            address: 0x1004,
+            size: 5,
+            bytes: "E8 00 00 00 00".to_owned(),
+            mnemonic: "call".to_owned(),
+            operands: "2000h".to_owned(),
+            flow: "Call".to_owned(),
+            branch_target: Some(0x2000),
+            valid: true,
+        };
+        let mut functions = vec![
+            DisassembledFunction {
+                name: "caller".to_owned(),
+                section: ".text".to_owned(),
+                address: 0x1000,
+                range_end: 0x1100,
+                declared_size: Some(0x100),
+                recovered_from: "symbol_table".to_owned(),
+                instructions: vec![instruction],
+                references: Vec::new(),
+                truncated: false,
+            },
+            DisassembledFunction {
+                name: "callee".to_owned(),
+                section: ".text".to_owned(),
+                address: 0x2000,
+                range_end: 0x2100,
+                declared_size: Some(0x100),
+                recovered_from: "symbol_table".to_owned(),
+                instructions: Vec::new(),
+                references: Vec::new(),
+                truncated: false,
+            },
+        ];
+
+        attach_references(&mut functions);
+        assert_eq!(functions[0].references.len(), 1);
+        assert_eq!(functions[0].references[0].target_address, 0x2000);
+        assert_eq!(
+            functions[0].references[0].target_function.as_deref(),
+            Some("callee")
+        );
+        assert_eq!(functions[0].references[0].kind, "Call");
+    }
+
+    #[test]
     fn invalid_opcodes_are_reported_without_panicking() {
         let code = [0x0F, 0x0B, 0xC3]; // ud2; ret
         let (instructions, _) = decode_x86(64, &code, 0x2000, 10);
