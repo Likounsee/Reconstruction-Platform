@@ -15,6 +15,7 @@ use thiserror::Error;
 const LEGACY_HEADER_SIZE: u64 = 20;
 const MODERN_HEADER_SIZE: u64 = 48;
 const MAX_METADATA_SIZE: u32 = 64 * 1024 * 1024;
+const MAX_UNITY_VERSION_BYTES: usize = 64;
 const MAX_TYPE_COUNT: u32 = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,8 +32,9 @@ pub struct UnitySerializedFileHeader {
     pub version: u32,
     pub data_offset: u64,
     pub endianness: MetadataEndianness,
+    pub unity_version: String,
     pub target_platform: i32,
-    pub serialized_type_count: u32,
+    pub enable_type_tree: bool,
     pub header_size: u64,
     pub metadata_offset: u64,
     pub metadata_end: u64,
@@ -158,9 +160,9 @@ pub fn inspect_unity_serialized_file(
         (metadata_size, file_size, data_offset, endianness, MODERN_HEADER_SIZE)
     };
 
-    if metadata_size < 8 || metadata_size > u64::from(MAX_METADATA_SIZE) {
+    if metadata_size < 6 || metadata_size > u64::from(MAX_METADATA_SIZE) {
         return Err(invalid(format!(
-            "metadata size {metadata_size} is outside the supported 8..={MAX_METADATA_SIZE} byte range"
+            "metadata size {metadata_size} is outside the supported 6..={MAX_METADATA_SIZE} byte range"
         )));
     }
 
@@ -172,21 +174,45 @@ pub fn inspect_unity_serialized_file(
         return Err(invalid("metadata and data offsets are inconsistent with the file size"));
     }
 
-    // The metadata prefix is platform (i32) followed by serialized type count (i32).
-    let mut prefix = [0_u8; 8];
+    // Metadata begins with a NUL-terminated Unity version, then target platform
+    // (i32) and the one-byte EnableTypeTree flag. Type counts follow later, after
+    // version-dependent type records, and are deliberately not parsed here.
     file.seek(SeekFrom::Start(metadata_offset)).map_err(|source| {
         UnitySerializedFileError::Io { path: path.to_path_buf(), source }
     })?;
-    file.read_exact(&mut prefix).map_err(|source| {
+    let mut version_bytes = Vec::new();
+    loop {
+        if version_bytes.len() >= MAX_UNITY_VERSION_BYTES {
+            return Err(invalid("Unity version string exceeds the 64-byte safety limit"));
+        }
+        let mut byte = [0_u8; 1];
+        file.read_exact(&mut byte).map_err(|source| {
+            UnitySerializedFileError::Io { path: path.to_path_buf(), source }
+        })?;
+        if byte[0] == 0 {
+            break;
+        }
+        version_bytes.push(byte[0]);
+    }
+    if version_bytes.is_empty() {
+        return Err(invalid("Unity version string is empty"));
+    }
+    let unity_version = String::from_utf8(version_bytes)
+        .map_err(|_| invalid("Unity version string is not valid UTF-8"))?;
+    let mut platform_bytes = [0_u8; 4];
+    file.read_exact(&mut platform_bytes).map_err(|source| {
         UnitySerializedFileError::Io { path: path.to_path_buf(), source }
     })?;
-    let target_platform = read_u32(&prefix[0..4], endianness) as i32;
-    let serialized_type_count = read_u32(&prefix[4..8], endianness);
-    if serialized_type_count > MAX_TYPE_COUNT {
-        return Err(invalid(format!(
-            "serialized type count {serialized_type_count} exceeds safety limit {MAX_TYPE_COUNT}"
-        )));
-    }
+    let target_platform = read_u32(&platform_bytes, endianness) as i32;
+    let mut type_tree_flag = [0_u8; 1];
+    file.read_exact(&mut type_tree_flag).map_err(|source| {
+        UnitySerializedFileError::Io { path: path.to_path_buf(), source }
+    })?;
+    let enable_type_tree = match type_tree_flag[0] {
+        0 => false,
+        1 => true,
+        other => return Err(invalid(format!("invalid EnableTypeTree flag {other}"))),
+    };
 
     let mut warnings = Vec::new();
     if data_offset % 4 != 0 {
@@ -205,8 +231,9 @@ pub fn inspect_unity_serialized_file(
         version,
         data_offset,
         endianness,
+        unity_version,
         target_platform,
-        serialized_type_count,
+        enable_type_tree,
         header_size,
         metadata_offset,
         metadata_end,
@@ -220,12 +247,17 @@ mod tests {
     use std::{fs, time::{SystemTime, UNIX_EPOCH}};
 
     fn fixture(endianness: MetadataEndianness, version: u32) -> Vec<u8> {
+        let unity_version = b"2022.3.1f1\0";
+        let metadata_size = (unity_version.len() + 5) as u64;
+        let header_size = if version < 22 { 20_u64 } else { 48_u64 };
+        let data_offset = header_size + metadata_size;
+        let file_size = data_offset + 4;
         let mut bytes = Vec::new();
         if version < 22 {
-            bytes.extend_from_slice(&8_u32.to_be_bytes());
-            bytes.extend_from_slice(&32_u32.to_be_bytes());
+            bytes.extend_from_slice(&(metadata_size as u32).to_be_bytes());
+            bytes.extend_from_slice(&(file_size as u32).to_be_bytes());
             bytes.extend_from_slice(&version.to_be_bytes());
-            bytes.extend_from_slice(&28_u32.to_be_bytes());
+            bytes.extend_from_slice(&(data_offset as u32).to_be_bytes());
             bytes.push(match endianness {
                 MetadataEndianness::Little => 0,
                 MetadataEndianness::Big => 1,
@@ -237,28 +269,23 @@ mod tests {
             bytes.extend_from_slice(&[0; 8]);
             bytes.extend_from_slice(&version.to_be_bytes());
             bytes.extend_from_slice(&[0; 4]);
-            bytes.extend_from_slice(&8_u64.to_be_bytes());
-            bytes.extend_from_slice(&56_u64.to_be_bytes());
-            bytes.extend_from_slice(&56_u64.to_be_bytes());
+            bytes.extend_from_slice(&metadata_size.to_be_bytes());
+            bytes.extend_from_slice(&file_size.to_be_bytes());
+            bytes.extend_from_slice(&data_offset.to_be_bytes());
             bytes.push(match endianness {
                 MetadataEndianness::Little => 0,
                 MetadataEndianness::Big => 1,
             });
             bytes.extend_from_slice(&[0; 7]);
         }
+        bytes.extend_from_slice(unity_version);
         let platform = match endianness {
             MetadataEndianness::Little => StandalonePlatform::value().to_le_bytes(),
             MetadataEndianness::Big => StandalonePlatform::value().to_be_bytes(),
         };
-        let type_count = match endianness {
-            MetadataEndianness::Little => 3_u32.to_le_bytes(),
-            MetadataEndianness::Big => 3_u32.to_be_bytes(),
-        };
         bytes.extend_from_slice(&platform);
-        bytes.extend_from_slice(&type_count);
-        if version < 22 {
-            bytes.extend_from_slice(&[0; 4]);
-        }
+        bytes.push(1);
+        bytes.extend_from_slice(&[0; 4]);
         bytes
     }
 
@@ -283,8 +310,9 @@ mod tests {
         assert_eq!(result.version, 17);
         assert_eq!(result.endianness, MetadataEndianness::Little);
         assert_eq!(result.target_platform, 13);
-        assert_eq!(result.serialized_type_count, 3);
-        assert_eq!(result.data_offset, 28);
+        assert_eq!(result.unity_version, "2022.3.1f1");
+        assert!(result.enable_type_tree);
+        assert_eq!(result.data_offset, 36);
     }
 
     #[test]
@@ -332,12 +360,13 @@ mod tests {
             assert_eq!(result.version, 22);
             assert_eq!(result.header_size, 48);
             assert_eq!(result.metadata_offset, 48);
-            assert_eq!(result.metadata_end, 56);
-            assert_eq!(result.file_size, 56);
-            assert_eq!(result.data_offset, 56);
+            assert_eq!(result.metadata_end, 64);
+            assert_eq!(result.file_size, 68);
+            assert_eq!(result.data_offset, 64);
             assert_eq!(result.endianness, endianness);
             assert_eq!(result.target_platform, 13);
-            assert_eq!(result.serialized_type_count, 3);
+            assert_eq!(result.unity_version, "2022.3.1f1");
+            assert!(result.enable_type_tree);
         }
     }
 
