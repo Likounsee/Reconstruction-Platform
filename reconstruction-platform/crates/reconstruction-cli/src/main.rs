@@ -1347,8 +1347,8 @@ fn build_unity_prefab_instance_export(
     let added_component_nodes = prefab.added_components.iter().filter_map(|reference| {
         components.iter().find(|component| {
             component.path_id == reference.path_id
-                && component.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
-                    &reference.file_path.replace('\\\\', "/")
+                && component.file_path.replace(char::from(92), "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace(char::from(92), "/")
                 )
         })
     }).map(|component| serde_json::to_value(component).unwrap_or(serde_json::Value::Null))
@@ -1356,16 +1356,16 @@ fn build_unity_prefab_instance_export(
     let added_game_object_nodes = prefab.added_game_objects.iter().filter_map(|reference| {
         game_objects.iter().find(|game_object| {
             game_object.path_id == reference.path_id
-                && game_object.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
-                    &reference.file_path.replace('\\\\', "/")
+                && game_object.file_path.replace(char::from(92), "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace(char::from(92), "/")
                 )
         })
     }).map(|game_object| {
         let mut value = serde_json::to_value(game_object).unwrap_or(serde_json::Value::Null);
         let owned_components = components.iter().filter(|component| {
             component.owner.path_id == game_object.path_id
-                && component.owner.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
-                    &game_object.file_path.replace('\\\\', "/")
+                && component.owner.file_path.replace(char::from(92), "/").eq_ignore_ascii_case(
+                    &game_object.file_path.replace(char::from(92), "/")
                 )
         }).map(|component| serde_json::to_value(component).unwrap_or(serde_json::Value::Null))
             .collect::<Vec<_>>();
@@ -1376,8 +1376,8 @@ fn build_unity_prefab_instance_export(
         serde_json::json!({
             "target": reference,
             "resolved": components.iter().any(|component| component.path_id == reference.path_id
-                && component.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
-                    &reference.file_path.replace('\\\\', "/")
+                && component.file_path.replace(char::from(92), "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace(char::from(92), "/")
                 ))
         })
     }).collect::<Vec<_>>();
@@ -1385,8 +1385,8 @@ fn build_unity_prefab_instance_export(
         serde_json::json!({
             "target": reference,
             "resolved": game_objects.iter().any(|game_object| game_object.path_id == reference.path_id
-                && game_object.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
-                    &reference.file_path.replace('\\\\', "/")
+                && game_object.file_path.replace(char::from(92), "/").eq_ignore_ascii_case(
+                    &reference.file_path.replace(char::from(92), "/")
                 ))
         })
     }).collect::<Vec<_>>();
