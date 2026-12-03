@@ -330,16 +330,15 @@ fn unity_resource_kind(class_id: i32) -> Option<UnityResourceKind> {
         49 => UnityResourceKind::TextAsset,
         83 => UnityResourceKind::AudioClip,
         90 => UnityResourceKind::Avatar,
-         FontClass if FontClass == 128 => UnityResourceKind::Font,
+        128 => UnityResourceKind::Font,
         74 => UnityResourceKind::AnimationClip,
         213 => UnityResourceKind::Sprite,
         329 => UnityResourceKind::VideoClip,
-         compute_shader_class if compute_shader_class == _compute_shader_class_id() => UnityResourceKind::ComputeShader,
+        720 => UnityResourceKind::ComputeShader,
         _ => return None,
     })
 }
 
-fn _compute_shader_class_id() -> i32 { 48_000_000 }
 
 /// A serialized PrefabInstance and the references needed to reconnect it to its source.
 /// This captures serialized override data; applying it to instantiate a prefab hierarchy
