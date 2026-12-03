@@ -4,7 +4,7 @@
 use reconstruction_formats::{inspect_container, FormatInspection};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,7 +33,7 @@ pub struct EngineMatch {
     /// Heuristic confidence, not a compatibility guarantee.
     pub confidence: u8,
     pub evidence: Vec<EngineEvidence>,
-    /// Exact version only when a validated container header establishes it.
+    /// Exact version only when validated engine metadata establishes it.
     pub version: Option<String>,
 }
 
@@ -221,19 +221,36 @@ pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
 }
 
 
+
+fn parse_unreal_build_version(path: &Path) -> Option<String> {
+    let source = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&source).ok()?;
+    let major = value.get("MajorVersion")?.as_u64()?;
+    let minor = value.get("MinorVersion")?.as_u64()?;
+    let patch = value.get("PatchVersion")?.as_u64()?;
+    Some(format!("{major}.{minor}.{patch}"))
+}
+
 /// Analyze an installation and enrich engine candidates with versions read from
-/// validated UnityFS/Godot PCK headers. Conflicting versions are left unresolved.
+/// validated Unreal Build.version, UnityFS, or Godot PCK metadata. Conflicts stay unresolved.
 pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
     let mut report = analyze_inventory(inventory);
     let mut versions: BTreeMap<EngineFamily, BTreeMap<String, String>> = BTreeMap::new();
 
     for entry in &inventory.entries {
+        let path = inventory.root.join(&entry.relative_path);
+        if lower(&entry.relative_path).ends_with("engine/build/build.version") {
+            if let Some(version) = parse_unreal_build_version(&path) {
+                versions.entry(EngineFamily::Unreal).or_default()
+                    .entry(version).or_insert_with(|| entry.relative_path.clone());
+            }
+        }
+
         let family = match entry.signature {
             FileSignature::UnityFs => EngineFamily::Unity,
             FileSignature::GodotPck => EngineFamily::Godot,
             _ => continue,
         };
-        let path = inventory.root.join(&entry.relative_path);
         let Ok(inspection) = inspect_container(&path) else { continue };
         let version = match inspection {
             FormatInspection::UnityFs(header) => {
@@ -273,7 +290,7 @@ pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
         limitation != "Engine version is not inferred unless validated version metadata is added."
     });
     report.limitations.push(
-        "Exact engine versions are populated only from validated UnityFS/Godot PCK headers; other engine families may remain version-unknown.".into()
+        "Exact engine versions are populated from Unreal Build.version, UnityFS, and Godot PCK metadata; other engine families may remain version-unknown.".into()
     );
     report
 }
@@ -318,6 +335,25 @@ mod tests {
         let report = analyze_inventory(&inventory(vec![entry("game.pck", FileKind::Archive)]));
         assert_eq!(report.engines[0].family, EngineFamily::Godot);
         assert!(report.engines[0].confidence < 50);
+    }
+
+    #[test]
+    fn extracts_unreal_engine_version_from_build_metadata() {
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("reconstruction-analysis-unreal-{nonce}"));
+        let metadata_dir = root.join("Engine/Build");
+        fs::create_dir_all(&metadata_dir).unwrap();
+        fs::write(metadata_dir.join("Build.version"), r#"{"MajorVersion":5,"MinorVersion":4,"PatchVersion":3,"Changelist":0}"#).unwrap();
+
+        let mut report_input = inventory(vec![entry("Engine/Build/Build.version", FileKind::Configuration)]);
+        report_input.root = root.clone();
+        let report = analyze_installation(&report_input);
+        assert_eq!(report.engines[0].family, EngineFamily::Unreal);
+        assert_eq!(report.engines[0].version.as_deref(), Some("5.4.3"));
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

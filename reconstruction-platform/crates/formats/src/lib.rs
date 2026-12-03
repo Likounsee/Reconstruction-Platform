@@ -546,8 +546,8 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
             }
 
             if entry_path.starts_with('/') || entry_path.starts_with('\\')
-                || entry_path.contains("../") || entry_path.contains("..\\")
-                || entry_path.contains(":/") || entry_path.contains(":\\") {
+                || entry_path.contains(":/") || entry_path.contains(":\\")
+                || entry_path.split(|character| character == '/' || character == '\\').any(|part| part == "..") {
                 warnings.push(format!("entry {index} contains a path that requires traversal checks before extraction"));
             }
             if encrypted {
@@ -751,7 +751,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn parses_godot_pck_v3_directory_entries_and_offsets() {
         let mut bytes = vec![0_u8; 256];
         bytes[0..4].copy_from_slice(b"GDPC");
@@ -806,6 +805,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[test]
     fn reports_encrypted_godot_directory_without_decrypting() {
         let mut bytes = b"GDPC".to_vec();
         for value in [2_u32, 4, 2, 0, 1] {
