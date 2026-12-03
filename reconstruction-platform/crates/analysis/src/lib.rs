@@ -215,7 +215,7 @@ pub struct UnityAssetObjectNode {
     pub class_id: Option<i32>,
     pub type_index: i32,
     pub type_name: Option<String>,
-    pub script_type_index: Option<i32>,
+    pub script_type_index: Option<i16>,
     pub script_id: Option<String>,
     pub type_tree_format_version: Option<u32>,
     pub payload_offset: u64,
