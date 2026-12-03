@@ -27,7 +27,7 @@
 - [x] Décodage des propriétés scalaires GameObject (nom, layer, tag, active) quand le TypeTree est disponible.
 - [x] Décodage des propriétés scalaires des composants et des Transform/RectTransform (position, rotation, échelle locales) avec limites mémoire.
 - [x] Association des GameObjects aux fichiers de scène `levelN` qui les contiennent.
-- [ ] Décodage des racines de scène et des liens de scène répartis entre fichiers.
+- [ ] Décodage des racines de scène et des liens de scène répartis entre fichiers.\n- [x] Index typé des composants attachés aux GameObjects (Transform, MeshRenderer, Camera, Light, AudioSource, Rigidbody, colliders, Animator, etc.), avec propriétés décodées et références d'assets résolues ou signalées.
 - [ ] Couverture complète des formes de payload (map, SerializeReference registry Unity 6.7, types inconnus) et interprétation des blobs de sous-arbres partagés externalisés.
 - [ ] Gestionnaire d'outils avec allowlist, hash/signature et sandbox.
 - [ ] Interface GhostEngine 2D et mesure du poids inférieur à 50 Mo.
