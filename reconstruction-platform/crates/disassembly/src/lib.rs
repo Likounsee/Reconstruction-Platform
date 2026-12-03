@@ -389,6 +389,7 @@ fn decode_x86_recursive(
     )
 }
 
+#[cfg(test)]
 fn decode_x86(
     bitness: u32,
     code: &[u8],
