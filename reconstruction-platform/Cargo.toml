@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/footprints", "crates/save-crypto", "crates/reconstruction-cli"]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = "0.8"
+blake3 = "1.5"
+bincode = { version = "2.0", features = ["serde"] }
+zstd = "0.13"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+zeroize = "1.8"
+subtle = "2.6"
+clap = { version = "4.5", features = ["derive"] }
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+[profile.dev]
+debug = 1
+[workspace.lints.rust]
+unsafe_code = "forbid"
+[workspace.lints.clippy]
+all = "warn"
