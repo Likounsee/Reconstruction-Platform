@@ -1300,6 +1300,11 @@ fn build_unity_prefab_instance_export(
                             "value": value
                         }));
                     }
+                    if property_path == "m_Enabled" {
+                        if let reconstruction_formats::UnityScalarValue::Bool(enabled) = value {
+                            overlay["component"]["enabled"] = serde_json::json!(enabled);
+                        }
+                    }
                     overlay["applied_properties"].as_array_mut().unwrap().push(
                         serde_json::json!({"property_path": property_path, "value": value})
                     );
@@ -2832,6 +2837,7 @@ mod tests {
         assert_eq!(exported["component_overlays"][0]["source_target"]["path_id"], 501);
         assert_eq!(exported["component_overlays"][0]["source_to_instance_mapping"]["instance_object"]["path_id"], 502);
         assert_eq!(exported["component_overlays"][0]["component"]["properties"][0]["value"], serde_json::json!({"Bool":false}));
+        assert_eq!(exported["component_overlays"][0]["component"]["enabled"], false);
         assert_eq!(exported["component_overlays"][0]["applied_properties"].as_array().unwrap().len(), 2);
         assert_eq!(exported["component_overlays"][0]["reference_overrides"][0]["resolved"], true);
         assert_eq!(exported["component_overlays"][0]["reference_overrides"][0]["applied"], true);
