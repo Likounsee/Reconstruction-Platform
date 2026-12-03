@@ -1,0 +1,52 @@
+schema_version = 1
+id = "bethesda.skyrim"
+display_name = "The Elder Scrolls V: Skyrim"
+game_version = "1.9.32.0.8"
+[engine]
+family = "Creation Engine"
+version = "1.x"
+scripting = ["Papyrus", "Havok"]
+[[executables]]
+path = "Skyrim.exe"
+role = "game"
+[[executables]]
+path = "SkyrimLauncher.exe"
+role = "launcher"
+[[archives]]
+extension = ".bsa"
+purpose = "Bethesda archive containing meshes, textures, interface and audio resources"
+compression = ["LZ4 (archive/version dependent)", "zlib (archive/version dependent)"]
+notes = ["Inspect archive headers and version before decoding"]
+[coordinate_system]
+unit_name = "game_unit"
+meters_per_unit = 0.01428
+handedness = "right"
+up_axis = "Z"
+[[physics]]
+subsystem = "Havok"
+condition = "Simulation step coupled to rendered frame timing in affected configurations"
+observed_behavior = "High or unstable frame rates can alter physics behavior and object motion"
+mitigation = "Use fixed-step simulation with source-compatible parameters and validate against legal captures"
+[[interfaces]]
+format = "Scaleform"
+extensions = [".swf", ".gfx"]
+notes = ["Preserve layout and localization keys", "Do not bundle proprietary runtime without a license"]
+[[audio]]
+middleware = "Wwise"
+bank_extensions = [".wem", ".bnk"]
+metadata = ["Event names", "Switches and states", "Music transitions", "Lip-sync markers when available"]
+[localization]
+text_formats = ["Strings tables", "Dialogue records", "Quest text records"]
+font_formats = ["Game font archives", "TrueType/OpenType where present"]
+language_policy = "Keep original text keys and fonts for the selected language; do not redistribute extracted tables"
+[[save_formats]]
+extension = ".ess"
+purpose = "Original Skyrim save container"
+fields = ["Player and world state", "Quest and alias state", "Inventory references", "Plugin/form identifiers"]
+migration_notes = ["Read from user-owned installation", "Preserve source backup until migration is accepted", "Require fixture-based compatibility validation"]
+[eligibility]
+drm_required = false
+kernel_anticheat = false
+competitive_multiplayer = false
+allowed_modes = ["single_player"]
+notes = ["Eligibility is evaluated per edition and distribution"]
