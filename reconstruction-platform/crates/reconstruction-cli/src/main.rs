@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, ExtractionOptions, FormatInspection};
+use reconstruction_formats::{extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, path::PathBuf, process::ExitCode};
 
@@ -30,6 +30,11 @@ enum Command {
     },
     /// Parse Unity SerializedFile type records and object payload index (format versions 19–26).
     InspectUnityObjects {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Scan Unity object payloads for PPtr references using inline TypeTrees.
+    InspectUnityReferences {
         #[arg(long)]
         path: PathBuf,
     },
@@ -126,6 +131,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectUnityObjects { path } => {
             let objects = read_unity_serialized_objects(path)?;
             print_json(&objects)?;
+        }
+        Command::InspectUnityReferences { path } => {
+            let references = scan_unity_object_references(path)?;
+            print_json(&references)?;
         }
         Command::ExtractUnityObject { path, path_id, output } => {
             let payload = read_unity_serialized_object_payload(path, path_id)?;
