@@ -763,7 +763,7 @@ pub fn encode_unity_mesh_gltf(mesh: &UnityDecodedMesh) -> Result<UnityGltfAsset,
         "asset":{"version":"2.0","generator":"Reconstruction Platform"},
         "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
         "meshes":[{"primitives":primitives}],
-        "extras":{"unityBindPoses":mesh.bind_poses},
+        "extras":{"unityBindPoses":&mesh.bind_poses},
         "buffers":[{"uri":"mesh.bin","byteLength":binary.len()}],
         "bufferViews":views,"accessors":accessors
     });
@@ -819,6 +819,15 @@ mod tests {
         let matrices=decode_unity_bind_poses(&properties).unwrap();
         assert_eq!(matrices.len(),1);
         assert_eq!(matrices[0],[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]);
+        let (vertices,indices,channels,streams,submeshes)=fixture();
+        let mut decoded=decode_unity_mesh(UnityMeshDecodeInput {
+            vertex_data:&vertices,index_buffer:&indices,vertex_count:3,index_format:0,
+            channels:&channels,streams:&streams,submeshes:&submeshes,
+        }).unwrap();
+        decoded.bind_poses=matrices;
+        let asset=encode_unity_mesh_gltf(&decoded).unwrap();
+        let document:Value=serde_json::from_str(&asset.json).unwrap();
+        assert_eq!(document["extras"]["unityBindPoses"][0][0],1.0);
         properties.pop();
         assert!(matches!(decode_unity_bind_poses(&properties),Err(UnityMeshError::InvalidLayout(message)) if message.contains("missing component")));
     }
