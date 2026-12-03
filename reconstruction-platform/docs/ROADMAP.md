@@ -14,7 +14,9 @@
 - [ ] Snapshot différentiel et détection fiable des changements entre analyses.
 - [ ] Éligibilité DRM/anti-cheat explicite et documentée, sans contournement.
 - [ ] Extracteurs BSA, BA2, Unreal PAK et VPK.
-- [ ] Analyse Unity SerializedFile : inspection bornée des en-têtes classiques v9-v21 et modernes v22+ ; décodage versionné des TypeTrees, objets et références à faire.
+- [x] Inspection bornée des headers Unity SerializedFile classiques v9-v21 et modernes v22+, avec lecture du préfixe metadata.
+- [x] Index des types et des objets SerializedFile Unity v19-v26 ; offsets et tailles des payloads validés, blobs TypeTree ignorés avec limites strictes ; commandes CLI dédiées.
+- [ ] Décodage complet des nœuds TypeTree, MonoScript, références externes, SerializeReference, sous-arbres partagés et payloads d'objets.
 - [ ] Gestionnaire d'outils avec allowlist, hash/signature et sandbox.
 - [ ] Interface GhostEngine 2D et mesure du poids inférieur à 50 Mo.
 
