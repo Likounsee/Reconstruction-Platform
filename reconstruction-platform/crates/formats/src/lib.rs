@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn inspects_unityfs_header_and_alignment() {
-        let bytes = unityfs_fixture(7, 0, 12);
+        let bytes = unityfs_fixture(7, 1, 12);
         let path = temp_file("unityfs", &bytes);
         let result = inspect_container(&path).unwrap();
         fs::remove_file(path).unwrap();
@@ -645,6 +645,49 @@ mod tests {
         assert_eq!(header.engine_version, "2022.3.1f1");
         assert_eq!(header.actual_size, header.declared_size);
         assert_eq!(header.block_info_offset % 16, 0);
+        assert!(!header.metadata_decoded);
+    }
+
+    #[test]
+    fn decodes_lz4_unityfs_block_table_and_node_index() {
+        let mut info = Vec::new();
+        info.extend_from_slice(&[0xAA; 16]);
+        info.extend_from_slice(&1_u32.to_be_bytes());
+        info.extend_from_slice(&4_u32.to_be_bytes());
+        info.extend_from_slice(&4_u32.to_be_bytes());
+        info.extend_from_slice(&0_u16.to_be_bytes());
+        info.extend_from_slice(&1_u32.to_be_bytes());
+        info.extend_from_slice(&0_u64.to_be_bytes());
+        info.extend_from_slice(&4_u64.to_be_bytes());
+        info.extend_from_slice(&0_u32.to_be_bytes());
+        info.extend_from_slice(b"CAB-asset\0");
+
+        let compressed = lz4_flex::block::compress(&info);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"UnityFS\0");
+        bytes.extend_from_slice(&6_u32.to_be_bytes());
+        bytes.extend_from_slice(b"2022.3\0");
+        bytes.extend_from_slice(b"2022.3.1f1\0");
+        bytes.extend_from_slice(&0_u64.to_be_bytes());
+        bytes.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&(info.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&2_u32.to_be_bytes());
+        bytes.extend_from_slice(&compressed);
+        bytes.extend_from_slice(b"DATA");
+        let size = bytes.len() as u64;
+        let size_offset = 8 + 4 + 7 + 11;
+        bytes[size_offset..size_offset + 8].copy_from_slice(&size.to_be_bytes());
+
+        let path = temp_file("unityfs-lz4", &bytes);
+        let result = inspect_container(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let FormatInspection::UnityFs(header) = result else { panic!("expected UnityFS") };
+        assert!(header.metadata_decoded);
+        assert_eq!(header.data_hash, Some("aa".repeat(16)));
+        assert_eq!(header.blocks.len(), 1);
+        assert_eq!(header.nodes.len(), 1);
+        assert_eq!(header.nodes[0].path, "CAB-asset");
+        assert_eq!(header.nodes[0].size, 4);
     }
 
     #[test]
