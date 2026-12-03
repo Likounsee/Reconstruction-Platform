@@ -1253,16 +1253,25 @@ fn build_unity_prefab_instance_export(
                     &target.file_path.replace('\\', "/")
                 )
         });
+        let source_is_external = !target.file_path.replace('\\', "/").eq_ignore_ascii_case(
+            &prefab.file_path.replace('\\', "/")
+        );
+        if source_is_external && mapping.is_none() {
+            unapplied.push(serde_json::json!({
+                "target": target,
+                "property_path": property_path,
+                "value": modification.value,
+                "object_reference": modification.object_reference,
+                "reason": "source prefab object has no resolved source-to-instance mapping; shared source data was not modified"
+            }));
+            continue;
+        }
         let instance_target = mapping.map(|mapping| &mapping.instance_object).unwrap_or(target);
         let target_key = instance_target.file_path.replace('\\', "/").to_ascii_lowercase();
-        let source_target_key = target.file_path.replace('\\', "/").to_ascii_lowercase();
         let component = components.iter().find(|component| {
             component.path_id == instance_target.path_id
                 && component.file_path.replace('\\', "/").eq_ignore_ascii_case(&target_key)
-        }).or_else(|| components.iter().find(|component| {
-            component.path_id == target.path_id
-                && component.file_path.replace('\\', "/").eq_ignore_ascii_case(&source_target_key)
-        }));
+        });
         if let Some(component) = component {
             let key = (
                 instance_target.file_path.replace('\\', "/").to_ascii_lowercase(),
@@ -1297,14 +1306,43 @@ fn build_unity_prefab_instance_export(
                 }
             }
             if let Some(reference) = &modification.object_reference {
+                let resolved_object = resolve_reference(reference);
+                let mut applied = false;
+                if let Some(references) = overlay["component"]["references"].as_array_mut() {
+                    if let Some(edge) = references.iter_mut().find(|edge| {
+                        edge["property_path"].as_str() == Some(property_path.as_str())
+                    }) {
+                        if resolved_object.is_some() {
+                            edge["target_file_path"] = serde_json::Value::String(reference.file_path.clone());
+                            edge["target_path_id"] = serde_json::json!(reference.path_id);
+                            edge["target_resolved"] = serde_json::Value::Bool(true);
+                            applied = true;
+                        } else {
+                            edge["target_resolved"] = serde_json::Value::Bool(false);
+                        }
+                    }
+                }
                 overlay["reference_overrides"].as_array_mut().unwrap().push(
                     serde_json::json!({
                         "property_path": property_path,
                         "target": reference,
-                        "resolved": resolve_reference(reference).is_some(),
-                        "target_object": resolve_reference(reference).map(|object| serde_json::to_value(object).unwrap_or(serde_json::Value::Null))
+                        "resolved": resolved_object.is_some(),
+                        "applied": applied,
+                        "target_object": resolved_object.map(|object| serde_json::to_value(object).unwrap_or(serde_json::Value::Null))
                     })
                 );
+                if applied {
+                    overlay["applied_properties"].as_array_mut().unwrap().push(
+                        serde_json::json!({"property_path": property_path, "object_reference": reference})
+                    );
+                } else {
+                    unapplied.push(serde_json::json!({
+                        "target": target,
+                        "property_path": property_path,
+                        "object_reference": reference,
+                        "reason": "object reference target or matching component PPtr edge is unresolved"
+                    }));
+                }
             }
             continue;
         }
