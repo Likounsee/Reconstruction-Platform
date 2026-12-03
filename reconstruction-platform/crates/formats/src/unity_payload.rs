@@ -863,4 +863,46 @@ mod tests {
         };
         assert!(decode_object_references(&payload, &serialized_type, MetadataEndianness::Little).unwrap().0.is_empty());
     }
+
+    #[test]
+    fn preserves_typeless_data_binary_properties(){
+        let nodes = vec![
+            node(0, "Mesh", "Base", -1, 0),
+            node(1, "TypelessData", "m_VertexData", -1, 0),
+            node(1, "TypelessData", "m_IndexBuffer", -1, 0),
+        ];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&4_i32.to_le_bytes());
+        payload.extend_from_slice(&[1, 2, 3, 4]);
+        payload.extend_from_slice(&3_i32.to_le_bytes());
+        payload.extend_from_slice(&[5, 6, 7]);
+        let serialized_type = UnitySerializedType {
+            class_id: 43,
+            is_stripped: false,
+            script_type_index: -1,
+            script_id: None,
+            old_type_hash: String::new(),
+            type_tree_content_hash: None,
+            type_tree_format_version: None,
+            inline_type_tree: true,
+            type_tree_nodes: nodes,
+            type_tree_strings: Vec::new(),
+            type_dependencies: Vec::new(),
+            class_name: None,
+            namespace: None,
+            assembly_name: None,
+        };
+        let mut binaries = Vec::new();
+        let (_, properties, binaries) = decode_object_references_with_binary(
+            &payload, &serialized_type, MetadataEndianness::Little, &mut binaries
+        ).unwrap();
+        assert!(properties.is_empty());
+        assert_eq!(binaries.len(), 2);
+        assert_eq!(binaries[0].property_path, "m_VertexData");
+        assert_eq!(binaries[0].bytes, vec![1, 2, 3, 4]);
+        assert_eq!(binaries[1].property_path, "m_IndexBuffer");
+        assert_eq!(binaries[1].bytes, vec![5, 6, 7]);
+    }
+
+
 }
