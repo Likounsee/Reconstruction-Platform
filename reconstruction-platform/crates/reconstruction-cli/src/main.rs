@@ -1541,12 +1541,18 @@ fn build_unity_prefab_instance_export(
                         &mapping.instance_object.file_path.replace('\\', "/")
                     )
             });
+            let transform_owner = game_objects.iter().find(|value| {
+                value.transform.as_ref().is_some_and(|transform| {
+                    same_reference(transform, &mapping.instance_object)
+                })
+            });
             serde_json::json!({
                 "instance_object": mapping.instance_object,
                 "source_object": mapping.source_object,
                 "class_id": mapping.class_id,
                 "indexed_object": resolve_reference(&mapping.instance_object).map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
                 "game_object": game_object.map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
+                "transform_owner": transform_owner.map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
                 "component": component.map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null)),
                 "component_overlay": component_overlay,
                 "object_overlay": object_overlay
