@@ -2930,6 +2930,32 @@ mod tests {
     }
 
     #[test]
+    fn resolves_shared_mesh_renderers_against_independent_rigs() {
+        let objects = vec![
+            serde_json::json!({"name":"RigA","transform":{
+                "file_path":"scene-a","path_id":10,"parent":null,
+                "local_position":[0.0,0.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+            }}),
+            serde_json::json!({"name":"RigB","transform":{
+                "file_path":"scene-b","path_id":20,"parent":null,
+                "local_position":[0.0,2.0,0.0],"local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]
+            }})
+        ];
+        let renderer_a = serde_json::json!({"kind":"SkinnedMeshRenderer","path_id":100,"references":[
+            {"property_path":"m_Bones.Array.data[0]","target_file_path":"scene-a","target_path_id":10,"target_resolved":true}
+        ]});
+        let renderer_b = serde_json::json!({"kind":"SkinnedMeshRenderer","path_id":200,"references":[
+            {"property_path":"m_Bones.Array.data[0]","target_file_path":"scene-b","target_path_id":20,"target_resolved":true}
+        ]});
+        let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]];
+        let skin_a = build_unity_gltf_skin_for_renderer(&renderer_a, &objects, &bind_poses).unwrap();
+        let skin_b = build_unity_gltf_skin_for_renderer(&renderer_b, &objects, &bind_poses).unwrap();
+        assert_eq!(skin_a.joints[0].name, "RigA");
+        assert_eq!(skin_b.joints[0].name, "RigB");
+        assert_ne!(skin_a.joints[0].translation, skin_b.joints[0].translation);
+    }
+
+    #[test]
     fn refuses_unresolved_bones_and_parents_missing_from_the_skin() {
         let component = serde_json::json!({
             "kind":"SkinnedMeshRenderer",
