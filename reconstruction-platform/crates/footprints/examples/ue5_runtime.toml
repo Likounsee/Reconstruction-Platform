@@ -1,0 +1,31 @@
+schema_version = 1
+id = "unreal-engine.5.runtime.win64"
+display_name = "Unreal Engine 5 Runtime (Win64)"
+geometry = ["glTF 2.0 (.glb)", "USD where supported by pinned runtime", "Nanite-ready cooked assets (requires compatible UE toolchain)"]
+textures = ["KTX2 as interchange", "BC7 platform texture output (runtime-specific)"]
+physics_backends = ["Chaos"]
+
+[runtime]
+vendor = "Epic Games"
+version = "5.x (pin exact release before production)"
+distribution = "Project-owned prebuilt runtime archive on GitHub Releases"
+official_release_url = "https://github.com/Likounsee/Reconstruction-Platform/releases"
+runtime_archive = "ue5-runtime-win64.tar.zst"
+
+[lighting]
+model = "PBR"
+features = ["Lumen", "Virtual Shadow Maps", "Optional hardware ray tracing"]
+classic_profile = "Disable modern lighting and use separately validated legacy material profile"
+
+[hardware]
+minimum_ram_gib = 16
+recommended_ram_gib = 32
+minimum_vram_gib = 8
+recommended_vram_gib = 12
+cpu_class = "Modern 6-core desktop CPU"
+gpu_class = "DirectX 12 capable GPU; requirements depend on enabled features"
+
+[artifact]
+kind = "Windows executable + project runtime"
+target_triple = "x86_64-pc-windows-msvc"
+entrypoint = "bin/ReconstructedGame.exe"
