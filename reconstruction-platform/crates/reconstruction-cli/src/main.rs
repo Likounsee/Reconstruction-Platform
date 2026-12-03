@@ -1388,12 +1388,33 @@ fn build_unity_prefab_instance_export(
             })
         });
         if let Some(reference) = &modification.object_reference {
+            let resolved_object = resolve_reference(reference);
+            let applied = resolved_object.is_some()
+                && apply_unity_object_reference_override(
+                    &mut overlay["instance_state"],
+                    is_transform,
+                    property_path,
+                    reference,
+                );
             overlay["reference_overrides"].as_array_mut().unwrap().push(serde_json::json!({
                 "property_path": property_path,
                 "target": reference,
-                "resolved": resolve_reference(reference).is_some(),
-                "target_object": resolve_reference(reference).map(|object| serde_json::to_value(object).unwrap_or(serde_json::Value::Null))
+                "resolved": resolved_object.is_some(),
+                "applied": applied,
+                "target_object": resolved_object.map(|object| serde_json::to_value(object).unwrap_or(serde_json::Value::Null))
             }));
+            if applied {
+                overlay["applied_properties"].as_array_mut().unwrap().push(
+                    serde_json::json!({"property_path": property_path, "object_reference": reference})
+                );
+            } else {
+                unapplied.push(serde_json::json!({
+                    "target": target,
+                    "property_path": property_path,
+                    "object_reference": reference,
+                    "reason": "object reference target is unresolved or the GameObject/Transform PPtr path is unsupported"
+                }));
+            }
         }
         let Some(value) = &modification.value else {
             if modification.object_reference.is_none() {
@@ -1584,6 +1605,42 @@ fn build_unity_prefab_instance_export(
         object.insert("unapplied_overrides".into(), serde_json::Value::Array(unapplied));
     }
     exported
+}
+
+fn apply_unity_object_reference_override(
+    state: &mut serde_json::Value,
+    is_transform: bool,
+    property_path: &str,
+    reference: &reconstruction_analysis::UnityAssetObjectReference,
+) -> bool {
+    let (field, index) = if is_transform {
+        if property_path == "m_Father" {
+            state["parent"] = serde_json::to_value(reference).unwrap_or(serde_json::Value::Null);
+            return true;
+        }
+        let Some(index) = property_path
+            .strip_prefix("m_Children.Array.data[")
+            .and_then(|value| value.strip_suffix(']'))
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        ("children", index)
+    } else {
+        let Some(index) = property_path
+            .strip_prefix("m_Component.Array.data[")
+            .and_then(|value| value.split_once(']'))
+            .filter(|(_, suffix)| *suffix == ".component")
+            .and_then(|(value, _)| value.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        ("components", index)
+    };
+    let Some(values) = state[field].as_array_mut() else { return false };
+    let Some(slot) = values.get_mut(index) else { return false };
+    *slot = serde_json::to_value(reference).unwrap_or(serde_json::Value::Null);
+    true
 }
 
 fn apply_unity_game_object_override(
