@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_analysis::{analyze_installation, AnalysisReport};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::inspect_container;
+use reconstruction_formats::{extract_godot_pck, inspect_container, ExtractionOptions};
 use reconstruction_scanner::{discover_installations, scan_installation, InventoryReport, ScanOptions};
 use std::{fs, path::PathBuf, process::ExitCode};
 
@@ -20,6 +20,8 @@ enum Command {
     ValidatePlaybook { path: PathBuf },
     /// Inspect a supported game container header without extracting or decrypting it.
     InspectFormat { path: PathBuf },
+    /// Extract a non-encrypted Godot PCK into a new staging directory.
+    ExtractFormat { path: PathBuf, output: PathBuf },
     /// Discover locally installed games from supported platform manifests.
     Discover,
     /// Analyze a game directory, inventory its files and rank likely engine families.
@@ -84,6 +86,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
             print_json(&inspection)?;
+        }
+        Command::ExtractFormat { path, output } => {
+            let report = extract_godot_pck(path, output, &ExtractionOptions::default())?;
+            print_json(&report)?;
         }
         Command::Discover => {
             let candidates = discover_installations();
