@@ -332,4 +332,52 @@ mod tests {
         assert_eq!(options.max_files, DEFAULT_MAX_FILES);
         assert_eq!(options.max_depth, DEFAULT_MAX_DEPTH);
     }
+    #[test]
+    fn inventory_hashes_files_and_respects_limits() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!(
+            "reconstruction-scanner-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(root.join("Data/readme.txt"), b"abc").unwrap();
+
+        let report = scan_installation(&root, &ScanOptions::default()).unwrap();
+        assert_eq!(report.files_scanned, 1);
+        assert_eq!(report.total_bytes, 3);
+        assert_eq!(report.entries[0].relative_path, "Data/readme.txt");
+        assert_eq!(
+            report.entries[0].sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let limited = ScanOptions { max_files: 0, max_depth: DEFAULT_MAX_DEPTH };
+        assert!(matches!(scan_installation(&root, &limited), Err(ScannerError::FileLimit(0))));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_does_not_follow_symbolic_links() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "reconstruction-scanner-symlink-test-{}",
+            std::process::id()
+        ));
+        let outside = root.with_extension("outside");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&outside);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, root.join("linked-file")).unwrap();
+
+        let report = scan_installation(&root, &ScanOptions::default()).unwrap();
+        assert_eq!(report.files_scanned, 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_file(outside).unwrap();
+    }
+
 }
