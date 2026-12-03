@@ -406,11 +406,12 @@ fn parse_node(
     ))
 }
 
-fn decode_object_references(
+fn decode_object_references_with_binary(
     payload: &[u8],
     serialized_type: &UnitySerializedType,
     endianness: MetadataEndianness,
-) -> Result<(Vec<UnityObjectReference>, Vec<UnityObjectProperty>), String> {
+    binary_properties: &mut Vec<UnityObjectBinaryProperty>,
+) -> Result<(Vec<UnityObjectReference>, Vec<UnityObjectProperty>, Vec<UnityObjectBinaryProperty>), String> {
     if payload.len() > MAX_OBJECT_PAYLOAD_BYTES {
         return Err("object payload exceeds the 256 MiB decoding limit".into());
     }
@@ -448,6 +449,19 @@ fn decode_object_references(
 /// Extracts PPtr references from each object using its inline TypeTree.
 /// Unsupported or stripped object types are reported per object and do not
 /// prevent other objects in the same file from being scanned.
+
+/// Backwards-compatible scalar/reference decoder. Opaque binary fields are skipped.
+fn decode_object_references(
+    payload: &[u8],
+    serialized_type: &UnitySerializedType,
+    endianness: MetadataEndianness,
+) -> Result<(Vec<UnityObjectReference>, Vec<UnityObjectProperty>), String> {
+    let mut binary_properties = Vec::new();
+    let (references, properties, _) =
+        decode_object_references_with_binary(payload, serialized_type, endianness, &mut binary_properties)?;
+    Ok((references, properties))
+}
+
 /// Decode scalar properties and raw TypelessData fields for one selected object.
 /// This is intended for bounded format conversion (for example Mesh vertex/index buffers),
 /// not for executing or interpreting arbitrary game code.
@@ -458,24 +472,24 @@ pub fn read_unity_object_decoded_data(
     let path = path.as_ref();
     let metadata = read_unity_serialized_objects(path)?;
     let object = metadata.objects.iter().find(|object| object.path_id == path_id)
-        .ok_or_else(|| UnitySerializedFileError::InvalidData(format!("object PathID {path_id} was not found")))?;
+        .ok_or_else(|| UnitySerializedFileError::InvalidFile(format!("object PathID {path_id} was not found")))?;
     let serialized_type = usize::try_from(object.type_index).ok()
         .and_then(|index| metadata.types.get(index))
-        .ok_or_else(|| UnitySerializedFileError::InvalidData(format!("PathID {path_id} has an invalid TypeTree index")))?;
+        .ok_or_else(|| UnitySerializedFileError::InvalidFile(format!("PathID {path_id} has an invalid TypeTree index")))?;
     if serialized_type.type_tree_nodes.is_empty() {
-        return Err(UnitySerializedFileError::InvalidData(format!("PathID {path_id} has no inline TypeTree")).into());
+        return Err(UnitySerializedFileError::InvalidFile(format!("PathID {path_id} has no inline TypeTree")).into());
     }
     let size = usize::try_from(object.size)
-        .map_err(|_| UnitySerializedFileError::InvalidData("object payload size does not fit this platform".into()))?;
+        .map_err(|_| UnitySerializedFileError::InvalidFile("object payload size does not fit this platform".into()))?;
     if size > MAX_OBJECT_PAYLOAD_BYTES {
-        return Err(UnitySerializedFileError::InvalidData("object payload exceeds the 256 MiB decoding limit".into()).into());
+        return Err(UnitySerializedFileError::InvalidFile("object payload exceeds the 256 MiB decoding limit".into()).into());
     }
     let end = object.data_offset.checked_add(u64::from(object.size))
-        .ok_or_else(|| UnitySerializedFileError::InvalidData("object payload range overflow".into()))?;
+        .ok_or_else(|| UnitySerializedFileError::InvalidFile("object payload range overflow".into()))?;
     let mut file = File::open(path).map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?;
     let actual_size = file.metadata().map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?.len();
     if end > actual_size {
-        return Err(UnitySerializedFileError::InvalidData("object payload range exceeds the current file size".into()).into());
+        return Err(UnitySerializedFileError::InvalidFile("object payload range exceeds the current file size".into()).into());
     }
     file.seek(SeekFrom::Start(object.data_offset))
         .map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?;
@@ -484,8 +498,8 @@ pub fn read_unity_object_decoded_data(
         .map_err(|source| UnityPayloadError::Io { path: path.to_path_buf(), source })?;
     let mut binary_properties = Vec::new();
     let (_references, properties, binary_properties) =
-        decode_object_references(&payload, serialized_type, metadata.endianness, &mut binary_properties)
-            .map_err(|error| UnitySerializedFileError::InvalidData(error))?;
+        decode_object_references_with_binary(&payload, serialized_type, metadata.endianness, &mut binary_properties)
+            .map_err(UnitySerializedFileError::InvalidFile)?;
     Ok(UnityObjectDecodedData { properties, binary_properties, endianness: metadata.endianness })
 }
 
@@ -582,7 +596,7 @@ pub fn scan_unity_object_references(
         })?;
 
         let mut binary_properties = Vec::new();
-        match decode_object_references(&payload, serialized_type, endianness, &mut binary_properties) {
+        match decode_object_references_with_binary(&payload, serialized_type, endianness, &mut binary_properties) {
             Ok((mut references, mut properties, _binary_properties)) => {
                 let remaining_references = MAX_REFERENCES_PER_FILE.saturating_sub(total_references);
                 let references_truncated = references.len() > remaining_references;
