@@ -459,9 +459,10 @@ mod tests {
             node(1, "vector", "m_Components", -1, 0),
             node(2, "Array", "Array", -1, 0),
             node(3, "int", "size", 4, 0),
-            node(3, "PPtr<Component>", "data", -1, 0),
-            node(4, "int", "m_FileID", 4, 0),
-            node(4, "SInt64", "m_PathID", 8, 0),
+            node(3, "ComponentPair", "data", -1, 0),
+            node(4, "PPtr<Component>", "component", -1, 0),
+            node(5, "int", "m_FileID", 4, 0),
+            node(5, "SInt64", "m_PathID", 8, 0),
             node(1, "int", "m_Layer", 4, 0),
         ];
         let mut payload = Vec::new();
@@ -492,10 +493,10 @@ mod tests {
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0].file_id, 0);
         assert_eq!(refs[0].path_id, 123);
-        assert_eq!(refs[0].property_path, "m_Components[0]");
+        assert_eq!(refs[0].property_path, "m_Components[0].component");
         assert_eq!(refs[1].file_id, 1);
         assert_eq!(refs[1].path_id, 456);
-        assert_eq!(refs[1].property_path, "m_Components[1]");
+        assert_eq!(refs[1].property_path, "m_Components[1].component");
     }
 
     #[test]
