@@ -27,17 +27,27 @@ Depuis ce dossier :
 - `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu"` : inventaire JSON avec empreinte SHA-256 de chaque fichier.
 - `cargo run -p reconstruction-cli -- analyze --path "/chemin/vers/le/jeu"` : inventaire, détection des moteurs et extraction des versions depuis les métadonnées Unreal Build.version et les en-têtes UnityFS/Godot PCK validés, avec preuves classées.
 - `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu" --max-files 500000 --max-depth 48` : limites de parcours personnalisées.
+- `cargo run -p reconstruction-cli -- inspect-unity-serialized --path "/chemin/vers/globalgamemanagers.assets"` : inspection bornée de l'en-tête et du préfixe metadata.
+- `cargo run -p reconstruction-cli -- inspect-unity-objects --path "/chemin/vers/sharedassets0.assets"` : index JSON des types, TypeTrees, objets, références MonoScript/externes et métadonnées SerializeReference (formats 19–26).
+- `cargo run -p reconstruction-cli -- extract-unity-object --path "/chemin/vers/sharedassets0.assets" --path-id 123 --output "/chemin/vers/object-123.bin"` : extraction des octets bruts d'un objet (256 Mio maximum ; la sortie ne doit pas déjà exister).
+- `cargo run -p reconstruction-cli -- index-unity --path "/chemin/vers/le/jeu"` : index JSON des SerializedFiles Unity détectés et de leurs dépendances de fichiers.
 - `cargo test --workspace` : tests du workspace.
 
 La découverte automatique n'est pas exhaustive. Les installations autonomes et les emplacements personnalisés peuvent être ajoutés en sélectionnant leur dossier. Le scanner ne suit pas les liens symboliques, lit les fichiers par blocs et signale les entrées illisibles. Il identifie aussi des signatures de conteneurs et de ressources depuis les premiers octets (UnityFS, Godot PCK, VPK, BSA/BA2, ZIP, 7z, WAD, DDS, PNG, etc.) sans se fier à l'extension. Le crate `reconstruction-formats` inspecte les en-têtes UnityFS et Godot PCK, et `reconstruction-analysis` réutilise ces métadonnées pour renseigner les versions exactes Unreal/Unity/Godot quand elles concordent. Il décompresse les tables UnityFS non chiffrées en LZ4/LZ4HC et lit leurs blocs et nœuds ; LZMA et LZHAM sont identifiés mais pas encore décodés. Pour les PCK v2 à v4 non chiffrés, il lit l’index puis peut extraire les fichiers en staging avec vérification MD5 et validation stricte des chemins. UnityFS peut aussi extraire les nœuds depuis des blocs bruts, LZMA, LZ4/LZ4HC, avec contrôle des tailles, des plages et des chemins ; LZHAM reste à prendre en charge. Les données chiffrées ne sont jamais déchiffrées. Les archives Unreal PAK nécessitent une analyse de leur footer et ne sont pas reconnues par cette seule détection d'en-tête.
 
 
-### Unity SerializedFile (initial inspection)
+### Unity SerializedFile (partial metadata and object extraction)
 
-The CLI provides `inspect-unity-serialized --path <file>` for Unity SerializedFile
-header versions 9–50. It validates the classic 20-byte header (versions 9–21)
-and the modern 48-byte large-file header (versions 22+), including 64-bit sizes
-and offsets, metadata byte order, target platform, and serialized type count under
-bounded metadata limits. Version-dependent TypeTree, object-table, and external
-reference decoding are not supported yet. This is a first parsing stage, not a
-claim of full Unity asset compatibility.
+The CLI inspects headers v9–v50 and parses metadata for v19–v26. It decodes
+regular type entries, inline TypeTree node records and local strings, type
+dependencies, object indexes, MonoScript references, external file references,
+SerializeReference type entries, and Unity 6.7 shared-subtree records. External
+TypeTree offsets are preserved as metadata; the full common-string table and
+external TypeTree archive resolution are not implemented yet.
+
+Individual object payloads can be extracted by PathID as raw bytes, with a
+256 MiB limit and no execution. `index-unity` creates a deterministic file-level
+dependency graph and resolves external paths only when the local match is
+unambiguous. Object payload interpretation, PPtr object-to-object edges,
+complete scene reconstruction, and playable game reconstruction remain future
+work. This is a partial parser, not full Unity asset compatibility.
