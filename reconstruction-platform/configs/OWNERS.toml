@@ -1,0 +1,5 @@
+[owners]
+maintainers = ["Likounsee"]
+[policy]
+max_contribution_bytes = 5242879
+allowed_top_level = ["games"]
