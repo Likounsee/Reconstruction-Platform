@@ -32,6 +32,7 @@
 - [x] Catalogue typé des ressources Unity (Mesh, Texture2D, Material, Shader, AudioClip, Sprite, AnimationClip, Avatar, Font, TextAsset, VideoClip, ComputeShader) avec payloads et références.
 - [x] Export borné des payloads d'objets ressources Unity en fichiers bruts, avec manifeste JSON des dépendances et erreurs.
 - [x] Extraction bornée des plages externes Texture2D (`m_StreamData`) et AudioClip (`m_Resource.m_Source/m_Offset/m_Size`, repli `m_StreamData`), avec confinement au dossier du jeu, validation offset/taille et manifeste JSON.
+- [x] Export d'un manifeste de scènes Unity `levelN` avec SceneRoots, GameObjects, transformations, composants, références MeshFilter/MeshRenderer, slots de matériaux et PrefabInstances.
 - [ ] Décodage des liens de scène répartis entre fichiers et identification fiable des scènes multi-fichiers.
 - [ ] Interprétation complète des overrides de Prefab (valeurs, ajouts/suppressions de composants et GameObjects) et reconstruction des variantes.
 - [x] Index typé des composants attachés aux GameObjects (Transform, MeshRenderer, Camera, Light, AudioSource, Rigidbody, colliders, Animator, etc.), avec propriétés décodées et références d'assets résolues ou signalées.
