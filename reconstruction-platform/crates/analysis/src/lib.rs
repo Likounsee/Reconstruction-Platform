@@ -1,7 +1,7 @@
 //! Evidence-based, best-effort engine identification from a local file inventory.
 //! This crate never executes game files or assumes a format from an extension alone.
 
-use reconstruction_formats::{inspect_container, FormatInspection};
+use reconstruction_formats::{inspect_container, FormatInspection, UnityObjectProperty, UnityScalarValue};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
@@ -216,6 +216,7 @@ pub struct UnityAssetObjectNode {
     pub type_index: i32,
     pub payload_offset: u64,
     pub payload_size: u32,
+    pub properties: Vec<UnityObjectProperty>,
 }
 
 /// A dependency declared by a SerializedFile external-reference table.
@@ -249,6 +250,16 @@ pub struct UnityGameObjectHierarchyNode {
     pub components: Vec<UnityAssetObjectReference>,
     pub parent: Option<UnityAssetObjectReference>,
     pub children: Vec<UnityAssetObjectReference>,
+    /// Name and built-in GameObject state when exposed by an inline TypeTree.
+    pub name: Option<String>,
+    pub layer: Option<i64>,
+    pub tag: Option<String>,
+    pub active: Option<bool>,
+    /// Set only for objects stored in a Unity levelN SerializedFile.
+    pub scene_file: Option<String>,
+    pub local_position: Option<[f64; 3]>,
+    pub local_rotation: Option<[f64; 4]>,
+    pub local_scale: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -321,6 +332,66 @@ fn resolve_unity_external_path(
         })
 }
 
+fn unity_property<'a>(
+    properties: &'a [UnityObjectProperty],
+    path: &str,
+) -> Option<&'a UnityScalarValue> {
+    properties.iter()
+        .find(|property| property.property_path == path)
+        .map(|property| &property.value)
+}
+
+fn unity_property_string(properties: &[UnityObjectProperty], path: &str) -> Option<String> {
+    match unity_property(properties, path)? {
+        UnityScalarValue::String(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn unity_property_integer(properties: &[UnityObjectProperty], path: &str) -> Option<i64> {
+    match unity_property(properties, path)? {
+        UnityScalarValue::Signed(value) => Some(*value),
+        UnityScalarValue::Unsigned(value) => i64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn unity_property_bool(properties: &[UnityObjectProperty], path: &str) -> Option<bool> {
+    match unity_property(properties, path)? {
+        UnityScalarValue::Bool(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn unity_property_number(properties: &[UnityObjectProperty], path: &str) -> Option<f64> {
+    match unity_property(properties, path)? {
+        UnityScalarValue::Float(value) => Some(*value),
+        UnityScalarValue::Signed(value) => Some(*value as f64),
+        UnityScalarValue::Unsigned(value) => Some(*value as f64),
+        _ => None,
+    }
+}
+
+fn unity_property_vector<const N: usize>(
+    properties: &[UnityObjectProperty],
+    field: &str,
+    axes: [&str; N],
+) -> Option<[f64; N]> {
+    let mut values = [0.0; N];
+    for (index, axis) in axes.into_iter().enumerate() {
+        let path = format!("{field}.{axis}");
+        values[index] = unity_property_number(properties, &path)?;
+    }
+    Some(values)
+}
+
+fn unity_scene_file(path: &str) -> Option<String> {
+    let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let suffix = basename.strip_prefix("level")?;
+    (!suffix.is_empty() && suffix.chars().all(|character| character.is_ascii_digit()))
+        .then(|| path.to_owned())
+}
+
 fn build_unity_game_object_hierarchy(
     objects: &[UnityAssetObjectNode],
     dependencies: &[UnityAssetObjectDependency],
@@ -343,6 +414,14 @@ fn build_unity_game_object_hierarchy(
             components: Vec::new(),
             parent: None,
             children: Vec::new(),
+            name: unity_property_string(&object.properties, "m_Name"),
+            layer: unity_property_integer(&object.properties, "m_Layer"),
+            tag: unity_property_string(&object.properties, "m_TagString"),
+            active: unity_property_bool(&object.properties, "m_IsActive"),
+            scene_file: unity_scene_file(&object.file_path),
+            local_position: None,
+            local_rotation: None,
+            local_scale: None,
         });
     }
 
@@ -387,8 +466,19 @@ fn build_unity_game_object_hierarchy(
         if !game_object.components.contains(&reference) {
             game_object.components.push(reference.clone());
         }
-        if object_index.get(&target_key).is_some_and(|target| matches!(target.class_id, Some(4 | 224))) {
+        if let Some(transform) = object_index.get(&target_key)
+            .filter(|target| matches!(target.class_id, Some(4 | 224)))
+        {
             game_object.transform = Some(reference);
+            game_object.local_position = unity_property_vector(
+                &transform.properties, "m_LocalPosition", ["x", "y", "z"]
+            );
+            game_object.local_rotation = unity_property_vector(
+                &transform.properties, "m_LocalRotation", ["x", "y", "z", "w"]
+            );
+            game_object.local_scale = unity_property_vector(
+                &transform.properties, "m_LocalScale", ["x", "y", "z"]
+            );
         }
     }
 
@@ -494,6 +584,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     let mut objects = Vec::new();
     let mut dependencies = Vec::new();
     let mut object_dependencies = Vec::new();
+    let mut property_index = BTreeMap::<(String, i64), Vec<UnityObjectProperty>>::new();
     let mut warnings = Vec::new();
     let mut candidates = inventory.entries.iter()
         .filter(|entry| is_unity_serialized_candidate(&entry.relative_path))
@@ -568,6 +659,12 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
                     ));
                 }
                 for object_scan in scan.objects {
+                    if !object_scan.properties.is_empty() {
+                        property_index.insert(
+                            (normalize_asset_path(&entry.relative_path), object_scan.source_path_id),
+                            object_scan.properties,
+                        );
+                    }
                     for reference in object_scan.references {
                         if object_dependencies.len() >= MAX_UNITY_GRAPH_REFERENCES {
                             warnings.push(format!(
@@ -614,6 +711,8 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
                 type_index: object.type_index,
                 payload_offset: object.data_offset,
                 payload_size: object.size,
+                properties: property_index.remove(&(normalize_asset_path(&entry.relative_path), object.path_id))
+                    .unwrap_or_default(),
             });
         }
 
