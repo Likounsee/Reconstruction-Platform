@@ -159,7 +159,7 @@ pub fn decode_unity_texture_rgba8(
                 target.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
             }
         }
-        10 | 12 => {
+        10 | 11 | 12 => {
             let blocks_x = width.div_ceil(4) as usize;
             let blocks_y = height.div_ceil(4) as usize;
             let block_size = if texture_format == 10 { 8 } else { 16 };
