@@ -15,7 +15,6 @@ pub const MAX_CODE_SECTION_SIZE: usize = 128 * 1024 * 1024;
 pub const MAX_FUNCTIONS: usize = 4096;
 pub const MAX_FUNCTION_BYTES: usize = 1024 * 1024;
 pub const MAX_INSTRUCTIONS: usize = 1_000_000;
-const DEFAULT_MAX_INSTRUCTIONS: usize = 100_000;
 
 #[derive(Debug, Error)]
 pub enum DisassemblyError {
