@@ -1210,6 +1210,91 @@ fn unity_external_stream_metadata(
 
 /// Convert the indexed Unity object graph into a deterministic, scene-scoped
 /// interchange manifest. Unknown component payloads and unresolved PPtrs are retained.
+/// Build a per-instance copy of the affected component properties. Source graph
+/// nodes are never mutated: each PrefabInstance receives its own overlay payload.
+fn build_unity_prefab_instance_export(
+    prefab: &reconstruction_analysis::UnityPrefabInstanceNode,
+    components: &[reconstruction_analysis::UnityComponentNode],
+) -> serde_json::Value {
+    use std::collections::BTreeMap;
+
+    let mut exported = serde_json::to_value(prefab).unwrap_or(serde_json::Value::Null);
+    let mut overlays = BTreeMap::<(String, i64), serde_json::Value>::new();
+    let mut unapplied = Vec::new();
+
+    for modification in &prefab.modifications {
+        let (Some(target), Some(property_path)) = (&modification.target, &modification.property_path) else {
+            unapplied.push(serde_json::json!({
+                "target": modification.target,
+                "property_path": modification.property_path,
+                "reason": "override is missing its target or property path"
+            }));
+            continue;
+        };
+        let target_key = target.file_path.replace('\\', "/").to_ascii_lowercase();
+        let component = components.iter().find(|component| {
+            component.path_id == target.path_id
+                && component.file_path.replace('\\', "/").eq_ignore_ascii_case(&target_key)
+        });
+        let Some(component) = component else {
+            unapplied.push(serde_json::json!({
+                "target": target,
+                "property_path": property_path,
+                "value": modification.value,
+                "object_reference": modification.object_reference,
+                "reason": "target is not an indexed component; GameObject, Transform, and unavailable prefab targets are not materialized yet"
+            }));
+            continue;
+        };
+
+        let key = (component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id);
+        let overlay = overlays.entry(key).or_insert_with(|| {
+            serde_json::json!({
+                "target": target,
+                "component": serde_json::to_value(component).unwrap_or(serde_json::Value::Null),
+                "applied_properties": [],
+                "reference_overrides": []
+            })
+        });
+        if let Some(value) = &modification.value {
+            let properties = overlay["component"]["properties"].as_array_mut();
+            if let Some(properties) = properties {
+                if let Some(existing) = properties.iter_mut().find(|property| {
+                    property["property_path"].as_str() == Some(property_path.as_str())
+                }) {
+                    existing["value"] = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+                } else {
+                    properties.push(serde_json::json!({
+                        "property_path": property_path,
+                        "value": value
+                    }));
+                }
+                overlay["applied_properties"].as_array_mut().unwrap().push(
+                    serde_json::json!({"property_path": property_path, "value": value})
+                );
+            }
+        }
+        if let Some(reference) = &modification.object_reference {
+            overlay["reference_overrides"].as_array_mut().unwrap().push(
+                serde_json::json!({
+                    "property_path": property_path,
+                    "target": reference,
+                    "resolved": true
+                })
+            );
+        }
+    }
+
+    if let Some(object) = exported.as_object_mut() {
+        object.insert(
+            "component_overlays".into(),
+            serde_json::Value::Array(overlays.into_values().collect()),
+        );
+        object.insert("unapplied_overrides".into(), serde_json::Value::Array(unapplied));
+    }
+    exported
+}
+
 fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
     let mut scene_files = BTreeSet::new();
@@ -1311,7 +1396,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     owners.len() == 1 && owners.contains(scene_file)
                 })
             })
-            .map(|prefab| serde_json::to_value(prefab).unwrap_or(serde_json::Value::Null))
+            .map(|prefab| build_unity_prefab_instance_export(prefab, &graph.components))
             .collect::<Vec<_>>();
         serde_json::json!({
             "file_path": scene_file,
@@ -1844,6 +1929,69 @@ mod tests {
         assert_eq!(exported["scenes"].as_array().unwrap().len(), 2);
         assert!(exported["scenes"].as_array().unwrap().iter()
             .all(|scene| scene["prefab_instances"].as_array().unwrap().is_empty()));
+    }
+
+    #[test]
+    fn applies_prefab_scalar_overrides_to_instance_local_component_copy() {
+        let owner = reconstruction_analysis::UnityAssetObjectReference {
+            file_path: "level0".into(), path_id: 10,
+        };
+        let target = reconstruction_analysis::UnityAssetObjectReference {
+            file_path: "sharedassets0.assets".into(), path_id: 501,
+        };
+        let component = reconstruction_analysis::UnityComponentNode {
+            file_path: target.file_path.clone(), path_id: target.path_id,
+            owner: owner.clone(), class_id: Some(23), type_name: Some("MeshRenderer".into()),
+            kind: "MeshRenderer".into(), enabled: Some(true),
+            properties: vec![reconstruction_formats::UnityObjectProperty {
+                property_path: "m_Enabled".into(),
+                value: reconstruction_formats::UnityScalarValue::Bool(true),
+            }],
+            references: Vec::new(),
+        };
+        let prefab = reconstruction_analysis::UnityPrefabInstanceNode {
+            file_path: "level0".into(), path_id: 900,
+            source_prefab: None, transform_parent: None,
+            modifications: vec![reconstruction_analysis::UnityPrefabModification {
+                target: Some(target),
+                property_path: Some("m_Enabled".into()),
+                value: Some(reconstruction_formats::UnityScalarValue::Bool(false)),
+                object_reference: None,
+            }],
+            added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
+            unresolved_references: Vec::new(),
+        };
+        let exported = build_unity_prefab_instance_export(&prefab, &[component.clone()]);
+        assert_eq!(exported["component_overlays"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["component_overlays"][0]["component"]["properties"][0]["value"], serde_json::json!({"Bool":false}));
+        assert_eq!(exported["component_overlays"][0]["applied_properties"].as_array().unwrap().len(), 1);
+        assert!(exported["unapplied_overrides"].as_array().unwrap().is_empty());
+        // The shared source component remains unchanged.
+        assert_eq!(component.properties[0].value, reconstruction_formats::UnityScalarValue::Bool(true));
+    }
+
+    #[test]
+    fn keeps_unmaterialized_prefab_override_explicitly_unapplied() {
+        let prefab = reconstruction_analysis::UnityPrefabInstanceNode {
+            file_path: "level0".into(), path_id: 901,
+            source_prefab: None, transform_parent: None,
+            modifications: vec![reconstruction_analysis::UnityPrefabModification {
+                target: Some(reconstruction_analysis::UnityAssetObjectReference {
+                    file_path: "external.prefab".into(), path_id: 42,
+                }),
+                property_path: Some("m_LocalPosition.x".into()),
+                value: Some(reconstruction_formats::UnityScalarValue::Float(3.0)),
+                object_reference: None,
+            }],
+            added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
+            unresolved_references: Vec::new(),
+        };
+        let exported = build_unity_prefab_instance_export(&prefab, &[]);
+        assert!(exported["component_overlays"].as_array().unwrap().is_empty());
+        assert_eq!(exported["unapplied_overrides"].as_array().unwrap().len(), 1);
+        assert!(exported["unapplied_overrides"][0]["reason"].as_str().unwrap().contains("not an indexed component"));
     }
 
     #[test]
