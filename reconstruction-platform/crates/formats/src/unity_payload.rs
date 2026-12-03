@@ -294,6 +294,7 @@ pub fn scan_unity_object_references(
         path: path.to_path_buf(),
         source,
     })?;
+    let endianness = crate::inspect_unity_serialized_file(path)?.endianness;
     let mut objects = Vec::with_capacity(metadata.objects.len());
     let mut warnings = Vec::new();
 
@@ -333,7 +334,7 @@ pub fn scan_unity_object_references(
             source,
         })?;
 
-        match decode_object_references(&payload, serialized_type, metadata_endianness(path)?) {
+        match decode_object_references(&payload, serialized_type, endianness) {
             Ok(references) => objects.push(UnityObjectReferenceScan {
                 source_path_id: object.path_id,
                 references,
@@ -356,10 +357,6 @@ pub fn scan_unity_object_references(
         objects,
         warnings,
     })
-}
-
-fn metadata_endianness(path: &Path) -> Result<MetadataEndianness, UnityPayloadError> {
-    Ok(crate::inspect_unity_serialized_file(path)?.endianness)
 }
 
 #[cfg(test)]
