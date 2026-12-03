@@ -43,7 +43,8 @@
 - [x] Décodage Texture2D externe RGB24/RGBA32/BGRA32/DXT1/DXT3/DXT5/BC4/BC5 en RGBA8 et export TGA avec manifeste, limites mémoire et validation des plages.
 - [ ] Formats Texture2D restants (BC6H/BC7, ETC/EAC, ASTC, formats HDR) et payloads inline ; conversion PNG/KTX2.
 - [ ] Décodage des flux Mesh (vertex streams, index buffers, submeshes, normales, UV, compression) et conversion glTF 2.0.
-- [ ] Décodage des flux AudioClip et conversion vers des formats audio portables.
+- [x] Conversion des flux externes AudioClip PCM non compressés (8/16/24/32 bits) en WAV, avec validation des métadonnées, plages, alignement des frames et limites RIFF.
+- [ ] Décodage des codecs AudioClip compressés (Vorbis, ADPCM, MP3, AAC, etc.) et des payloads inline.
 - [ ] Conversion des Materials/Shaders et reconstruction des liaisons textures.
 - [ ] Conservation des textes, polices, marqueurs audio et animations.
 - [ ] Analyse comportementale reproductible.
