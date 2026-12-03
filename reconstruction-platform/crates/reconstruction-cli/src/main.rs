@@ -2337,7 +2337,14 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         let transform_hierarchy = reconcile_unity_scene_transform_hierarchy(&mut game_objects);
 
         // Rebuild resource links from the final component copies, after Prefab overrides.
-        for game_object in &mut game_objects {
+        // Resolve bone owners in a read-only pass before mutating each scene object.
+        let skinning_by_game_object = game_objects.iter().map(|game_object| {
+            game_object["components"].as_array().into_iter().flatten()
+                .filter(|component| component["kind"] == "SkinnedMeshRenderer")
+                .map(|component| build_unity_skinned_mesh_bindings(component, &game_objects))
+                .collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        for (game_object, skinning) in game_objects.iter_mut().zip(skinning_by_game_object) {
             let components = game_object["components"].as_array().cloned().unwrap_or_default();
             game_object["mesh_links"] = serde_json::Value::Array(components.iter().flat_map(|component| {
                 component["references"].as_array().into_iter().flatten()
@@ -2363,10 +2370,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                         "resolved": edge["target_resolved"]
                     }))
             }).collect());
-            game_object["skinning"] = serde_json::Value::Array(components.iter()
-                .filter(|component| component["kind"] == "SkinnedMeshRenderer")
-                .map(|component| build_unity_skinned_mesh_bindings(component, &game_objects))
-                .collect());
+            game_object["skinning"] = serde_json::Value::Array(skinning);
         }
 
         let mut roots = graph.scene_roots.iter()
