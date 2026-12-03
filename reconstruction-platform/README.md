@@ -23,8 +23,8 @@ Depuis ce dossier :
 
 - `cargo run -p reconstruction-cli -- discover` : découverte locale best-effort des installations Steam, Epic et de certains emplacements GOG.
 - `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu"` : inventaire JSON avec empreinte SHA-256 de chaque fichier.
-- `cargo run -p reconstruction-cli -- analyze --path "/chemin/vers/le/jeu"` : inventaire et détection heuristique des moteurs avec preuves classées.
+- `cargo run -p reconstruction-cli -- analyze --path "/chemin/vers/le/jeu"` : inventaire, signatures binaires et détection heuristique des moteurs avec preuves classées.
 - `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu" --max-files 500000 --max-depth 48` : limites de parcours personnalisées.
 - `cargo test --workspace` : tests du workspace.
 
-La découverte automatique n'est pas exhaustive. Les installations autonomes et les emplacements personnalisés peuvent être ajoutés en sélectionnant leur dossier. Le scanner ne suit pas les liens symboliques, lit les fichiers par blocs et signale les entrées illisibles.
+La découverte automatique n'est pas exhaustive. Les installations autonomes et les emplacements personnalisés peuvent être ajoutés en sélectionnant leur dossier. Le scanner ne suit pas les liens symboliques, lit les fichiers par blocs et signale les entrées illisibles. Il identifie aussi des signatures de conteneurs et de ressources depuis les premiers octets (UnityFS, Godot PCK, VPK, BSA/BA2, ZIP, 7z, WAD, DDS, PNG, etc.) sans se fier à l'extension. Une signature identifiée ne signifie pas que le format est déjà décodé ou extractible. Les archives Unreal PAK nécessitent une analyse de leur footer et ne sont pas reconnues par cette seule détection d'en-tête.
