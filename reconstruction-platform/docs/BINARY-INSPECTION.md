@@ -24,6 +24,18 @@ La commande produit un rapport JSON contenant :
 - les premières signatures de moteurs, runtimes, APIs graphiques, audio et physique ;
 - les offsets des marqueurs trouvés et les limites de l'analyse.
 
+## Désassemblage x86/x86-64
+
+La crate `reconstruction-disassembly` et la commande CLI dédiée décodent les sections de code PE/ELF/Mach-O en instructions x86/x86-64, avec formatage Intel. Les débuts de fonctions proviennent des symboles de code ; pour un binaire dépouillé, le point d'entrée constitue uniquement un point de départ de secours. Les instructions incluent adresse virtuelle, octets, mnémonique, opérandes, type de flot et cible directe lorsqu'elle est encodée.
+
+Commande :
+
+```sh
+cargo run -p reconstruction-cli -- disassemble-binary --path path/to/game.exe --max-instructions 100000
+```
+
+Limites appliquées : 512 Mio par fichier, 128 Mio par section de code, 4 096 fonctions, 1 Mio par fonction et 1 million d'instructions maximum. Les plages de symboles sont bornées par le symbole suivant afin d'éviter les décodages qui se chevauchent.
+
 ## Sécurité et limites
 
 - Taille maximale d'entrée : 512 Mio.
@@ -32,6 +44,8 @@ La commande produit un rapport JSON contenant :
 - Une signature textuelle ou une bibliothèque importée est une preuve heuristique, pas une preuve d'utilisation effective.
 - Les imports et exports sont limités à 8 192 entrées chacun.
 - Les dépendances chargées dynamiquement, binaires dépouillés de symboles et chaînes obfusquées peuvent ne pas être détectés.
-- Cette étape ne réalise pas encore le désassemblage, l'analyse de flot de contrôle ni l'identification exacte des versions de moteurs.
+- Le désassembleur actuel ne prend en charge que x86/x86-64 little-endian. ARM/ARM64, MIPS et les autres architectures restent à implémenter.
+- Les fonctions sont récupérées à partir des symboles lorsqu'ils existent ; les exécutables dépouillés ne donnent qu'un point d'entrée de secours. Le graphe de flot de contrôle et les références croisées restent à faire.
+- Le désassemblage linéaire peut interpréter des données intégrées dans une section de code comme des instructions.
 
-La crate utilise le parseur Rust `object`, qui fournit une API unifiée de lecture des formats PE/COFF, ELF et Mach-O. Les décodeurs spécialisés et la détection multi-fichiers viendront ensuite.
+L'inspection utilise le parseur Rust `object`, qui fournit une API unifiée de lecture des formats PE/COFF, ELF et Mach-O. Le décodage x86/x86-64 utilise `iced-x86` ; les autres architectures nécessitent des décodeurs spécialisés.
