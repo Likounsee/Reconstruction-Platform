@@ -470,7 +470,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             fn texture_semantic(name: &str) -> &'static str {
                 let lower = name.to_ascii_lowercase();
                 if lower.contains("bump") || lower.contains("normal") { "normal" }
-                else if lower.contains("metal") { "metallic_roughness" }
+                else if lower.contains("metallicgloss") || lower.contains("metallic_roughness") || lower.contains("metallicroughness") { "metallic_roughness" }
+                else if lower.contains("metal") { "metallic_source" }
                 else if lower.contains("emission") { "emissive" }
                 else if lower.contains("occlusion") { "occlusion" }
                 else if lower.contains("detail") { "detail" }
@@ -493,7 +494,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|resource| resource.kind == reconstruction_analysis::UnityResourceKind::Texture2D)
                 .map(|resource| ((normalized(&resource.file_path), resource.path_id), resource))
                 .collect::<std::collections::BTreeMap<_, _>>();
-            let mut exported_texture_indices = std::collections::BTreeMap::<(String, i64), usize>::new();
+            let mut exported_texture_indices = std::collections::BTreeMap::<(String, i64, String), usize>::new();
             let mut gltf_images = Vec::<serde_json::Value>::new();
             let mut gltf_textures = Vec::<serde_json::Value>::new();
             let mut texture_stream_bytes = 0_u64;
@@ -522,18 +523,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or_else(|| format!("texture@{}", edge.target_path_id));
                     let target_file = edge.target_file_path.clone()
                         .unwrap_or_else(|| material.file_path.clone());
+                    let semantic = texture_semantic(&property).to_owned();
                     let texture_key = (normalized(&target_file), edge.target_path_id);
-                    let mut gltf_texture = exported_texture_indices.get(&texture_key).copied();
+                    let export_key = (texture_key.0.clone(), texture_key.1, semantic.clone());
+                    let mut gltf_texture = exported_texture_indices.get(&export_key).copied();
                     if gltf_texture.is_none() && edge.target_resolved {
                         if let Some(texture_resource) = texture_resources.get(&texture_key) {
-                            match export_unity_texture_png(texture_resource, &root, &output) {
+                            match export_unity_texture_png(texture_resource, &root, &output, &semantic) {
                                 Ok((uri, source_bytes)) if texture_stream_bytes
                                     .checked_add(source_bytes).is_some_and(|sum| sum <= 2 * 1024 * 1024 * 1024) => {
                                     texture_stream_bytes += source_bytes;
                                     let texture_index = gltf_textures.len();
                                     gltf_images.push(serde_json::json!({ "uri": uri }));
                                     gltf_textures.push(serde_json::json!({ "source": texture_index }));
-                                    exported_texture_indices.insert(texture_key.clone(), texture_index);
+                                    exported_texture_indices.insert(export_key, texture_index);
                                     gltf_texture = Some(texture_index);
                                 }
                                 Ok((_uri, _)) => warnings.push(format!(
@@ -553,7 +556,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     texture_bindings.push(TextureBinding {
-                        semantic: texture_semantic(&property).into(),
+                        semantic,
                         property,
                         file_path: Some(target_file),
                         path_id: edge.target_path_id,
@@ -1172,12 +1175,44 @@ fn unity_external_stream_metadata(
 }
 
 
+fn remap_unity_texture_channels(rgba: &mut [u8], semantic: &str, texture_format: i64) {
+    match semantic {
+        // Unity Standard metallic-gloss maps store metallic in R and smoothness in A;
+        // glTF expects metallic in B and roughness in G.
+        "metallic_roughness" => {
+            for pixel in rgba.chunks_exact_mut(4) {
+                let metallic = pixel[0];
+                let smoothness = pixel[3];
+                pixel[0] = 255;
+                pixel[1] = 255 - smoothness;
+                pixel[2] = metallic;
+                pixel[3] = 255;
+            }
+        }
+        // Unity BC5 normal maps store tangent-space X/Y only. Reconstruct positive Z
+        // before exposing the image as a glTF RGB normal texture.
+        "normal" if texture_format == 27 => {
+            for pixel in rgba.chunks_exact_mut(4) {
+                let x = f32::from(pixel[0]) / 127.5 - 1.0;
+                let y = f32::from(pixel[1]) / 127.5 - 1.0;
+                let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+                pixel[0] = ((x * 0.5 + 0.5) * 255.0).round() as u8;
+                pixel[1] = ((y * 0.5 + 0.5) * 255.0).round() as u8;
+                pixel[2] = ((z * 0.5 + 0.5) * 255.0).round() as u8;
+                pixel[3] = 255;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Decode one referenced Unity Texture2D external stream and write a standards-compliant
 /// PNG suitable for embedding as a glTF image URI. Inline texture data remains unsupported.
 fn export_unity_texture_png(
     resource: &UnityResourceNode,
     root: &Path,
     output: &Path,
+    semantic: &str,
 ) -> Result<(String, u64), Box<dyn std::error::Error>> {
     if resource.kind != reconstruction_analysis::UnityResourceKind::Texture2D {
         return Err("resource is not a Texture2D".into());
@@ -1229,13 +1264,14 @@ fn export_unity_texture_png(
     if encoded.len() as u64 != size {
         return Err("texture stream ended before its declared size".into());
     }
-    let rgba = reconstruction_formats::decode_unity_texture_rgba8(&encoded, width, height, format)?;
+    let mut rgba = reconstruction_formats::decode_unity_texture_rgba8(&encoded, width, height, format)?;
+    remap_unity_texture_channels(&mut rgba, semantic, format);
     let texture_dir = output.join("textures");
     fs::create_dir_all(&texture_dir)?;
     let safe_stem = resource.file_path.chars()
         .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') { ch } else { '_' })
         .collect::<String>();
-    let filename = format!("{safe_stem}-{}-{width}x{height}.png", resource.path_id);
+    let filename = format!("{safe_stem}-{}-{semantic}-{width}x{height}.png", resource.path_id);
     write_png(&texture_dir.join(&filename), width, height, &rgba)?;
     Ok((format!("textures/{filename}"), size))
 }
@@ -1518,6 +1554,23 @@ mod tests {
         assert_eq!(&idat[..2], &[0x78, 0x01]);
         assert_eq!(&idat[2..12], &[1, 5, 0, 250, 255, 0, 1, 2, 3, 4]);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn remaps_unity_metallic_gloss_channels_for_gltf() {
+        let mut pixel = [64, 32, 16, 200];
+        remap_unity_texture_channels(&mut pixel, "metallic_roughness", 12);
+        assert_eq!(pixel, [255, 55, 64, 255]);
+    }
+
+    #[test]
+    fn reconstructs_z_for_unity_bc5_normal_maps() {
+        let mut pixel = [128, 128, 0, 255];
+        remap_unity_texture_channels(&mut pixel, "normal", 27);
+        assert_eq!(pixel[0], 128);
+        assert_eq!(pixel[1], 128);
+        assert_eq!(pixel[2], 255);
+        assert_eq!(pixel[3], 255);
     }
 
     #[test]
