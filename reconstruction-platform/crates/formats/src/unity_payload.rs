@@ -233,10 +233,22 @@ fn parse_node(
         return Ok(end);
     }
 
-    if type_name == "string" || type_name == "TypelessData" {
+    if type_name == "string" {
         let length = reader.read_i32()?;
         if length < 0 || length as usize > MAX_STRING_OR_BLOB_BYTES {
-            return Err(format!("{type_name} length {length} is outside the supported range"));
+            return Err(format!("string length {length} is outside the supported range"));
+        }
+        reader.skip(length as usize)?;
+        // Unity strings use aligned-string serialization independently of
+        // whether a particular TypeTree revision sets the alignment flag.
+        reader.align_to_4()?;
+        return Ok(end);
+    }
+
+    if type_name == "TypelessData" {
+        let length = reader.read_i32()?;
+        if length < 0 || length as usize > MAX_STRING_OR_BLOB_BYTES {
+            return Err(format!("TypelessData length {length} is outside the supported range"));
         }
         reader.skip(length as usize)?;
         apply_node_alignment(node, reader)?;
