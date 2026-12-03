@@ -279,6 +279,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 output_directory: Option<String>,
                 vertex_count: Option<usize>,
                 primitive_count: Option<usize>,
+                has_skinning_attributes: Option<bool>,
+                skinned_vertex_count: Option<usize>,
                 error: Option<String>,
             }
             let mut manifest = Vec::new();
@@ -292,6 +294,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     output_directory: None,
                     vertex_count: None,
                     primitive_count: None,
+                    has_skinning_attributes: None,
+                    skinned_vertex_count: None,
                     error: None,
                 };
                 let source = root.join(&resource.file_path);
@@ -366,6 +370,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         record.output_directory = Some(directory_name);
                         record.vertex_count = Some(decoded.positions.len());
                         record.primitive_count = Some(decoded.primitives.len());
+                        record.has_skinning_attributes = Some(decoded.joints0.is_some() && decoded.weights0.is_some());
+                        record.skinned_vertex_count = Some(decoded.joints0.as_ref().map_or(0, Vec::len));
                     }
                     Err(error) => record.error = Some(error.to_string()),
                 }
