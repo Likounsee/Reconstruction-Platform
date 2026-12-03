@@ -237,7 +237,12 @@ pub fn scan_installation(root: impl AsRef<Path>, options: &ScanOptions) -> Resul
                 continue;
             }
             if !metadata.is_file() { continue; }
-            if report.files_scanned >= options.max_files { return Err(ScannerError::FileLimit(options.max_files)); }
+            // Count encountered regular files before opening them: unreadable files
+            // must not let a hostile or damaged tree bypass the configured limit.
+            files_seen = files_seen.saturating_add(1);
+            if files_seen > options.max_files {
+                return Err(ScannerError::FileLimit(options.max_files));
+            }
             match hash_file(&path) {
                 Ok((size_bytes, sha256, signature)) => {
                     report.files_scanned += 1;
