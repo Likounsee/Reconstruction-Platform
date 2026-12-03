@@ -50,6 +50,8 @@ pub enum UnitySerializedFileError {
     },
     #[error("unsupported Unity SerializedFile version {0}; this parser currently supports versions 9 through 50")]
     UnsupportedVersion(u32),
+    #[error("Unity SerializedFile version {0} is not supported for metadata object-table parsing (supported: 19 through 26)")]
+    UnsupportedMetadataVersion(u32),
     #[error("invalid Unity SerializedFile: {0}")]
     InvalidFile(String),
 }
@@ -464,4 +466,257 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+}
+
+
+const MAX_SERIALIZED_TYPES: usize = 100_000;
+const MAX_SERIALIZED_OBJECTS: usize = 1_000_000;
+const MAX_TYPE_TREE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitySerializedType {
+    pub class_id: i32,
+    pub is_stripped: bool,
+    pub script_type_index: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitySerializedObject {
+    pub path_id: i64,
+    /// Absolute byte offset of this object's payload in the SerializedFile.
+    pub data_offset: u64,
+    pub size: u32,
+    pub type_index: i32,
+    /// Resolved Unity persistent class ID when the type index is valid.
+    pub class_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitySerializedFileObjects {
+    pub unity_version: String,
+    pub target_platform: i32,
+    pub enable_type_tree: bool,
+    pub types: Vec<UnitySerializedType>,
+    pub objects: Vec<UnitySerializedObject>,
+}
+
+struct MetadataReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+    endianness: MetadataEndianness,
+}
+
+impl<'a> MetadataReader<'a> {
+    fn new(bytes: &'a [u8], endianness: MetadataEndianness) -> Self {
+        Self { bytes, position: 0, endianness }
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], UnitySerializedFileError> {
+        let end = self.position.checked_add(length)
+            .ok_or_else(|| invalid("metadata cursor overflow"))?;
+        let slice = self.bytes.get(self.position..end)
+            .ok_or_else(|| invalid("metadata is truncated while reading a field"))?;
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn skip(&mut self, length: usize) -> Result<(), UnitySerializedFileError> {
+        self.take(length).map(|_| ())
+    }
+
+    fn read_u8(&mut self) -> Result<u8, UnitySerializedFileError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_i16(&mut self) -> Result<i16, UnitySerializedFileError> {
+        let bytes: [u8; 2] = self.take(2)?.try_into().expect("two-byte slice");
+        Ok(match self.endianness {
+            MetadataEndianness::Little => i16::from_le_bytes(bytes),
+            MetadataEndianness::Big => i16::from_be_bytes(bytes),
+        })
+    }
+
+    fn read_i32(&mut self) -> Result<i32, UnitySerializedFileError> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().expect("four-byte slice");
+        Ok(match self.endianness {
+            MetadataEndianness::Little => i32::from_le_bytes(bytes),
+            MetadataEndianness::Big => i32::from_be_bytes(bytes),
+        })
+    }
+
+    fn read_u32(&mut self) -> Result<u32, UnitySerializedFileError> {
+        Ok(self.read_i32()? as u32)
+    }
+
+    fn read_u64(&mut self) -> Result<u64, UnitySerializedFileError> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().expect("eight-byte slice");
+        Ok(match self.endianness {
+            MetadataEndianness::Little => u64::from_le_bytes(bytes),
+            MetadataEndianness::Big => u64::from_be_bytes(bytes),
+        })
+    }
+
+    fn read_i64(&mut self) -> Result<i64, UnitySerializedFileError> {
+        Ok(self.read_u64()? as i64)
+    }
+
+    fn read_cstring(&mut self, max_bytes: usize) -> Result<String, UnitySerializedFileError> {
+        let mut value = Vec::new();
+        loop {
+            if value.len() >= max_bytes {
+                return Err(invalid("metadata string exceeds its safety limit"));
+            }
+            let byte = self.read_u8()?;
+            if byte == 0 {
+                break;
+            }
+            value.push(byte);
+        }
+        if value.is_empty() {
+            return Err(invalid("metadata contains an empty required string"));
+        }
+        String::from_utf8(value).map_err(|_| invalid("metadata string is not valid UTF-8"))
+    }
+
+    fn align_to_4(&mut self) -> Result<(), UnitySerializedFileError> {
+        let padding = (4 - (self.position & 3)) & 3;
+        self.skip(padding)
+    }
+}
+
+/// Parses Unity's version 19–26 metadata type table and object index.
+/// TypeTree blobs are bounded and skipped rather than interpreted; object
+/// payloads remain untouched and are addressed by their absolute file offsets.
+pub fn read_unity_serialized_objects(
+    path: impl AsRef<Path>,
+) -> Result<UnitySerializedFileObjects, UnitySerializedFileError> {
+    let path = path.as_ref();
+    let header = inspect_unity_serialized_file(path)?;
+    if !(19..=26).contains(&header.version) {
+        return Err(UnitySerializedFileError::UnsupportedMetadataVersion(header.version));
+    }
+
+    let metadata_len = usize::try_from(header.metadata_size)
+        .map_err(|_| invalid("metadata size does not fit this platform"))?;
+    let mut metadata = vec![0_u8; metadata_len];
+    let mut file = File::open(path).map_err(|source| UnitySerializedFileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    file.seek(SeekFrom::Start(header.metadata_offset)).map_err(|source| {
+        UnitySerializedFileError::Io { path: path.to_path_buf(), source }
+    })?;
+    file.read_exact(&mut metadata).map_err(|source| {
+        UnitySerializedFileError::Io { path: path.to_path_buf(), source }
+    })?;
+
+    let mut reader = MetadataReader::new(&metadata, header.endianness);
+    let unity_version = reader.read_cstring(MAX_UNITY_VERSION_BYTES)?;
+    let target_platform = reader.read_i32()?;
+    let enable_type_tree = match reader.read_u8()? {
+        0 => false,
+        1 => true,
+        value => return Err(invalid(format!("invalid EnableTypeTree flag {value}"))),
+    };
+
+    let type_count = reader.read_i32()?;
+    if type_count < 0 || type_count as usize > MAX_SERIALIZED_TYPES {
+        return Err(invalid(format!("invalid serialized type count {type_count}")));
+    }
+    let mut types = Vec::with_capacity(type_count as usize);
+
+    for _ in 0..type_count {
+        let class_id = reader.read_i32()?;
+        let is_stripped = reader.read_u8()? != 0;
+        let script_type_index = reader.read_i16()?;
+
+        // Script identity is present for MonoBehaviours, unknown classes,
+        // and entries that refer to a MonoScript.
+        if class_id == -1 || class_id == 114 || script_type_index >= 0 {
+            reader.skip(16)?;
+        }
+        reader.skip(16)?; // oldTypeHash
+
+        if enable_type_tree {
+            if header.version >= 23 {
+                reader.skip(16)?; // typeTreeContentHash
+                let blob_size = reader.read_u32()? as usize;
+                if blob_size > MAX_TYPE_TREE_BYTES {
+                    return Err(invalid("inline TypeTree blob exceeds the 16 MiB safety limit"));
+                }
+                reader.skip(blob_size)?;
+            } else {
+                let node_count = reader.read_u32()? as usize;
+                let string_bytes = reader.read_u32()? as usize;
+                let node_bytes = node_count.checked_mul(32)
+                    .ok_or_else(|| invalid("TypeTree node byte count overflow"))?;
+                let blob_size = node_bytes.checked_add(string_bytes)
+                    .ok_or_else(|| invalid("TypeTree blob size overflow"))?;
+                if blob_size > MAX_TYPE_TREE_BYTES {
+                    return Err(invalid("TypeTree blob exceeds the 16 MiB safety limit"));
+                }
+                reader.skip(blob_size)?;
+            }
+        }
+
+        if header.version >= 21 {
+            let dependency_count = reader.read_i32()?;
+            if dependency_count < 0 || dependency_count as usize > MAX_SERIALIZED_TYPES {
+                return Err(invalid(format!("invalid type dependency count {dependency_count}")));
+            }
+            let dependency_bytes = (dependency_count as usize).checked_mul(4)
+                .ok_or_else(|| invalid("type dependency byte count overflow"))?;
+            reader.skip(dependency_bytes)?;
+        }
+
+        types.push(UnitySerializedType { class_id, is_stripped, script_type_index });
+    }
+
+    let object_count = reader.read_i32()?;
+    if object_count < 0 || object_count as usize > MAX_SERIALIZED_OBJECTS {
+        return Err(invalid(format!("invalid serialized object count {object_count}")));
+    }
+    let mut objects = Vec::with_capacity(object_count as usize);
+
+    for _ in 0..object_count {
+        reader.align_to_4()?;
+        let path_id = reader.read_i64()?;
+        let relative_offset = if header.version >= 22 {
+            reader.read_u64()?
+        } else {
+            u64::from(reader.read_u32()?)
+        };
+        let size = reader.read_u32()?;
+        let type_index = reader.read_i32()?;
+
+        let absolute_offset = header.data_offset.checked_add(relative_offset)
+            .ok_or_else(|| invalid("object data offset overflow"))?;
+        let object_end = absolute_offset.checked_add(u64::from(size))
+            .ok_or_else(|| invalid("object data range overflow"))?;
+        if absolute_offset < header.data_offset || object_end > header.file_size {
+            return Err(invalid(format!(
+                "object {path_id} payload range is outside the data section"
+            )));
+        }
+
+        let class_id = usize::try_from(type_index).ok()
+            .and_then(|index| types.get(index))
+            .map(|entry| entry.class_id);
+
+        objects.push(UnitySerializedObject {
+            path_id,
+            data_offset: absolute_offset,
+            size,
+            type_index,
+            class_id,
+        });
+    }
+
+    Ok(UnitySerializedFileObjects {
+        unity_version,
+        target_platform,
+        enable_type_tree,
+        types,
+        objects,
+    })
 }
