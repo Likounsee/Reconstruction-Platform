@@ -2196,8 +2196,23 @@ mod tests {
                 payload_offset: 0, payload_size: 0, properties: Vec::new(),
             },
         ];
-        let exported = build_unity_prefab_instance_export(&prefab, &[component.clone()], &[], &indexed_objects, &[]);
+        let mappings = vec![reconstruction_analysis::UnityPrefabObjectMapping {
+            instance_object: reconstruction_analysis::UnityAssetObjectReference {
+                file_path: "level0".into(), path_id: 502,
+            },
+            source_object: target.clone(),
+            prefab_instance: reconstruction_analysis::UnityAssetObjectReference {
+                file_path: "level0".into(), path_id: 900,
+            },
+            class_id: Some(23),
+        }];
+        let exported = build_unity_prefab_instance_export(
+            &prefab, &[component.clone()], &[], &indexed_objects, &mappings
+        );
         assert_eq!(exported["component_overlays"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["component_overlays"][0]["target"]["path_id"], 502);
+        assert_eq!(exported["component_overlays"][0]["source_target"]["path_id"], 501);
+        assert_eq!(exported["component_overlays"][0]["source_to_instance_mapping"]["instance_object"]["path_id"], 502);
         assert_eq!(exported["component_overlays"][0]["component"]["properties"][0]["value"], serde_json::json!({"Bool":false}));
         assert_eq!(exported["component_overlays"][0]["applied_properties"].as_array().unwrap().len(), 1);
         assert_eq!(exported["component_overlays"][0]["reference_overrides"][0]["resolved"], true);
