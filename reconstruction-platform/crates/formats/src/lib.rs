@@ -278,6 +278,7 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
             format: "Godot PCK", reason: "unable to reserve bounded directory storage".into(),
         })?;
         let mut directory_bytes = 4_u64;
+        let payload_limit = if pack_format_version >= 3 { directory_position } else { actual_size };
 
         for index in 0..file_count {
             let path_len = read_u32_le(&mut file, path)?;
@@ -334,7 +335,7 @@ fn inspect_godot_pck(path: &Path, mut file: File, actual_size: u64) -> Result<Fo
                     format: "Godot PCK",
                     reason: format!("entry {index} file range overflow"),
                 })?;
-                if end > if pack_format_version >= 3 { directory_position } else { actual_size } {
+                if end > payload_limit {
                     return Err(FormatError::InvalidHeader {
                         format: "Godot PCK",
                         reason: format!("entry {index} file range extends beyond the pack"),
