@@ -3310,6 +3310,23 @@ mod tests {
     }
 
     #[test]
+    fn decompresses_bounded_zstandard_dwarf_section_payload() {
+        let source = b"DWARF zstandard fixture";
+        let compressed_bytes = zstd::stream::encode_all(source.as_slice(), 1)
+            .expect("encode zstandard fixture");
+        let compressed = object::read::CompressedData {
+            format: object::read::CompressionFormat::Zstandard,
+            data: &compressed_bytes,
+            uncompressed_size: source.len() as u64,
+        };
+        let decoded = decompress_dwarf_section(compressed, 64)
+            .expect("valid zstandard section");
+        assert_eq!(decoded.as_slice(), source);
+
+        assert!(decompress_dwarf_section(compressed, 8).is_err());
+    }
+
+    #[test]
     fn canonicalizes_elf_gnu_and_macho_dwarf_section_names() {
         assert_eq!(canonical_dwarf_section_name(".debug_info"), Some(".debug_info".to_owned()));
         assert_eq!(canonical_dwarf_section_name(".zdebug_line"), Some(".debug_line".to_owned()));
