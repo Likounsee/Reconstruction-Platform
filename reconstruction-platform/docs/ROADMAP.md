@@ -129,7 +129,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [ ] Resolve general ARM register-indirect branches, non-PC-relative ARM/Thumb jump tables and all remaining interworking paths.
 - [x] Extract named `DW_TAG_subprogram` / `DW_TAG_inlined_subroutine` DIEs and their address ranges from bounded DWARF `.debug_info` parsing.
 - [x] Extract bounded source-line mappings (address, file, line, column, discriminator and statement flag) from DWARF `.debug_line`.
-- [x] Verify DWARF line-table extraction against a synthetic ELF executable containing real DWARF v4 sections, including source-path and line/address assertions.
+- [x] Verify DWARF line-table extraction against synthetic ELF executables containing real DWARF v4 sections, including GNU `.zdebug_line` Zlib compression, source-path and line/address assertions.
 - [ ] Support compressed/split DWARF and cross-unit name references.
 - [x] Parse Mach-O compact-unwind regular and compressed second-level pages to recover bounded function-entry candidates.
 - [x] Parse Mach-O FAT/FAT64 architecture tables, validate slice ranges/alignment/overlap, and disassemble each supported slice independently.
