@@ -790,11 +790,22 @@ fn collect_pe_runtime_functions(
     if image_base == 0 {
         return;
     }
+    let remaining = MAX_FUNCTION_SYMBOLS.saturating_sub(output.len());
+    if remaining == 0 {
+        limitations.push(format!(
+            "PE .pdata function candidates skipped because the {MAX_FUNCTION_SYMBOLS}-entry function-symbol budget is exhausted"
+        ));
+        return;
+    }
     let Some(section) = file.section_by_name(".pdata") else {
         return;
     };
     match section.data() {
-        Ok(data) => output.extend(parse_pe_runtime_function_table(data, image_base)),
+        Ok(data) => output.extend(
+            parse_pe_runtime_function_table(data, image_base)
+                .into_iter()
+                .take(remaining),
+        ),
         Err(error) => limitations.push(format!("could not read PE .pdata function table: {error}")),
     }
 }
