@@ -4410,6 +4410,76 @@ mod tests {
         (parent, companion)
     }
 
+    fn build_split_dwarf_package_fixture(dwo_id: u64) -> (Vec<u8>, Vec<u8>) {
+        let (parent, dwo) = build_split_dwarf_fixture(dwo_id);
+        let dwo_file = object::File::parse(dwo.as_slice()).expect("synthetic DWO object");
+        let info = dwo_file.section_by_name(".debug_info.dwo").expect("DWO info").data().unwrap().to_vec();
+        let abbrev = dwo_file.section_by_name(".debug_abbrev.dwo").expect("DWO abbrev").data().unwrap().to_vec();
+        let strings = dwo_file.section_by_name(".debug_str.dwo").expect("DWO strings").data().unwrap().to_vec();
+
+        // DWARF 4/GNU package index v2: one CU, two contributions (INFO and ABBREV).
+        // The open-addressed hash table stores the DWO ID in its initial slot.
+        let slot_count = 2u32;
+        let slot = (dwo_id as u32) & (slot_count - 1);
+        let mut cu_index = Vec::new();
+        cu_index.extend_from_slice(&2u32.to_le_bytes()); // version
+        cu_index.extend_from_slice(&2u32.to_le_bytes()); // section_count
+        cu_index.extend_from_slice(&1u32.to_le_bytes()); // unit_count
+        cu_index.extend_from_slice(&slot_count.to_le_bytes());
+        for index in 0..slot_count {
+            cu_index.extend_from_slice(&(if index == slot { dwo_id } else { 0 }).to_le_bytes());
+        }
+        for index in 0..slot_count {
+            cu_index.extend_from_slice(&(if index == slot { 1u32 } else { 0 }).to_le_bytes());
+        }
+        cu_index.extend_from_slice(&1u32.to_le_bytes()); // DW_SECT_INFO
+        cu_index.extend_from_slice(&3u32.to_le_bytes()); // DW_SECT_ABBREV
+        cu_index.extend_from_slice(&0u32.to_le_bytes()); // INFO contribution offset
+        cu_index.extend_from_slice(&0u32.to_le_bytes()); // ABBREV contribution offset
+        cu_index.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        cu_index.extend_from_slice(&(abbrev.len() as u32).to_le_bytes());
+
+        let package = build_elf64_with_sections(
+            vec![
+                (".debug_cu_index", 1, 0, 0, cu_index, 1),
+                (".debug_info.dwo", 1, 0, 0, info, 1),
+                (".debug_abbrev.dwo", 1, 0, 0, abbrev, 1),
+                (".debug_str.dwo", 1, 0, 0, strings, 1),
+            ],
+            0,
+        );
+        (parent, package)
+    }
+
+    #[test]
+    fn matching_dwp_package_recovers_split_function_name_and_range() {
+        let (parent, package) = build_split_dwarf_package_fixture(0x1122_3344_5566_7788);
+        let package_file = object::File::parse(package.as_slice()).expect("synthetic DWP package");
+        assert!(package_file.section_by_name(".debug_cu_index").is_some());
+        let file = object::File::parse(parent.as_slice()).expect("synthetic skeleton ELF");
+        let mut functions = Vec::new();
+        let mut source_lines = Vec::new();
+        let mut limitations = Vec::new();
+
+        collect_dwarf_function_candidates(
+            &file,
+            &mut functions,
+            &mut source_lines,
+            &mut limitations,
+            Some(&package),
+        );
+
+        assert!(
+            functions.iter().any(|candidate| {
+                candidate.name == "split_function"
+                    && candidate.address == 0x401004
+                    && candidate.declared_size == Some(4)
+                    && candidate.recovered_from == "split_dwarf_subprogram"
+            }),
+            "DWP split function not recovered; candidates: {functions:?}; limitations: {limitations:?}"
+        );
+    }
+
     #[test]
     fn matching_dwo_companion_recovers_split_function_name_and_range() {
         let (parent, companion) = build_split_dwarf_fixture(0x1122_3344_5566_7788);
