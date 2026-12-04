@@ -5507,7 +5507,7 @@ mod tests {
     fn does_not_resolve_arm_register_target_when_predecessors_disagree() {
         let instructions = std::collections::BTreeMap::from([
             (0x1000, DisassembledInstruction {
-                address: 0x1000, size: 4, bytes: vec![], mnemonic: "mov".into(),
+                address: 0x1000, size: 4, bytes: String::new(), mnemonic: "mov".into(),
                 operands: "r0, #0x2001".into(), flow: "Next".into(),
                 branch_target: None, memory_reference_address: None,
                 memory_base_register: None, memory_index_register: None,
@@ -5515,7 +5515,7 @@ mod tests {
                 written_register: None, valid: true,
             }),
             (0x1004, DisassembledInstruction {
-                address: 0x1004, size: 4, bytes: vec![], mnemonic: "b".into(),
+                address: 0x1004, size: 4, bytes: String::new(), mnemonic: "b".into(),
                 operands: "0x1010".into(), flow: "UnconditionalBranch".into(),
                 branch_target: Some(0x1010), memory_reference_address: None,
                 memory_base_register: None, memory_index_register: None,
@@ -5523,7 +5523,7 @@ mod tests {
                 written_register: None, valid: true,
             }),
             (0x1008, DisassembledInstruction {
-                address: 0x1008, size: 4, bytes: vec![], mnemonic: "mov".into(),
+                address: 0x1008, size: 4, bytes: String::new(), mnemonic: "mov".into(),
                 operands: "r0, #0x3001".into(), flow: "Next".into(),
                 branch_target: None, memory_reference_address: None,
                 memory_base_register: None, memory_index_register: None,
@@ -5531,7 +5531,7 @@ mod tests {
                 written_register: None, valid: true,
             }),
             (0x100c, DisassembledInstruction {
-                address: 0x100c, size: 4, bytes: vec![], mnemonic: "b".into(),
+                address: 0x100c, size: 4, bytes: String::new(), mnemonic: "b".into(),
                 operands: "0x1010".into(), flow: "UnconditionalBranch".into(),
                 branch_target: Some(0x1010), memory_reference_address: None,
                 memory_base_register: None, memory_index_register: None,
