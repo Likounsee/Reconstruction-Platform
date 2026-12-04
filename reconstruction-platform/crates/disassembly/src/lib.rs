@@ -2409,23 +2409,30 @@ fn dwarf_entry_name<R: gimli::Reader>(
     None
 }
 
+fn canonical_dwarf_section_name(name: &str) -> Option<String> {
+    let suffix = name
+        .strip_prefix(".zdebug_")
+        .or_else(|| name.strip_prefix("__zdebug_"))
+        .or_else(|| name.strip_prefix("__debug_"))
+        .or_else(|| name.strip_prefix(".debug_"))?;
+    (!suffix.is_empty()).then(|| format!(".debug_{suffix}"))
+}
+
 fn collect_dwarf_function_candidates(
     file: &object::File<'_>,
     output: &mut Vec<FunctionCandidate>,
     source_lines: &mut Vec<SourceLineMapping>,
     limitations: &mut Vec<String>,
 ) {
-    use gimli::{ColumnType, Dwarf, EndianSlice, SectionId};
+    use gimli::{ColumnType, DwarfSections, EndianSlice};
 
     if !matches!(file.format(), object::BinaryFormat::Elf | object::BinaryFormat::MachO) {
-        return;
-    }
-    if file.section_by_name(".debug_info").is_none() {
         return;
     }
 
     const MAX_DWARF_SECTION_SIZE: usize = 64 * 1024 * 1024;
     const MAX_DWARF_TOTAL_SIZE: usize = 192 * 1024 * 1024;
+    const MAX_DWARF_SECTIONS: usize = 32;
     const MAX_DWARF_UNITS: usize = 65_536;
     const MAX_DWARF_ENTRIES: usize = 1_000_000;
     const MAX_DWARF_LINE_ROWS: usize = 1_000_000;
@@ -2435,30 +2442,98 @@ fn collect_dwarf_function_candidates(
     } else {
         gimli::RunTimeEndian::Big
     };
+
+    // Own the section buffers before creating gimli readers. This is required
+    // for safely retaining decompressed bytes while the DWARF parser runs.
+    let mut section_data = std::collections::HashMap::<String, Vec<u8>>::new();
+    let mut duplicate_sections = std::collections::HashSet::<String>::new();
     let mut total_size = 0usize;
-    let dwarf = match Dwarf::load(|id: SectionId| {
-        let data = match file.section_by_name(id.name()) {
-            Some(section) => match section.data() {
-                Ok(data) => data,
-                Err(error) => {
-                    limitations.push(format!("could not read DWARF {}: {error}", id.name()));
-                    &[]
-                }
-            },
-            None => &[],
+    let mut section_count = 0usize;
+
+    for section in file.sections() {
+        let Ok(raw_name) = section.name() else {
+            continue;
         };
-        let next_size = total_size.saturating_add(data.len());
-        let data = if data.len() > MAX_DWARF_SECTION_SIZE || next_size > MAX_DWARF_TOTAL_SIZE {
+        let Some(canonical_name) = canonical_dwarf_section_name(raw_name) else {
+            continue;
+        };
+        if duplicate_sections.contains(&canonical_name) {
+            continue;
+        }
+        if section_data.contains_key(&canonical_name) {
+            section_data.remove(&canonical_name);
+            duplicate_sections.insert(canonical_name.clone());
             limitations.push(format!(
-                "skipped DWARF section {} because its size exceeds the bounded parsing budget",
-                id.name()
+                "skipped ambiguous duplicate DWARF section {canonical_name}"
             ));
-            &[]
-        } else {
-            total_size = next_size;
-            data
+            continue;
+        }
+        if section_count >= MAX_DWARF_SECTIONS {
+            limitations.push(format!(
+                "DWARF section count capped at {MAX_DWARF_SECTIONS}"
+            ));
+            break;
+        }
+        section_count += 1;
+
+        let compressed = match section.compressed_data() {
+            Ok(data) => data,
+            Err(error) => {
+                limitations.push(format!(
+                    "could not inspect DWARF section {raw_name}: {error}"
+                ));
+                continue;
+            }
         };
-        Ok::<_, gimli::Error>(EndianSlice::new(data, endian))
+        let declared_size = match usize::try_from(compressed.uncompressed_size) {
+            Ok(size) => size,
+            Err(_) => {
+                limitations.push(format!(
+                    "skipped DWARF section {raw_name}: declared size does not fit memory limits"
+                ));
+                continue;
+            }
+        };
+        let next_total = total_size.saturating_add(declared_size);
+        if declared_size > MAX_DWARF_SECTION_SIZE || next_total > MAX_DWARF_TOTAL_SIZE {
+            limitations.push(format!(
+                "skipped DWARF section {raw_name}: decompressed size exceeds the bounded parsing budget"
+            ));
+            continue;
+        }
+        let bytes = match compressed.decompress() {
+            Ok(data) => data.into_owned(),
+            Err(error) => {
+                limitations.push(format!(
+                    "could not decompress/read DWARF section {raw_name}: {error}"
+                ));
+                continue;
+            }
+        };
+        if bytes.len() != declared_size {
+            limitations.push(format!(
+                "skipped DWARF section {raw_name}: decompressed size does not match its declaration"
+            ));
+            continue;
+        }
+        total_size = next_total;
+        section_data.insert(canonical_name, bytes);
+    }
+
+    if !section_data.contains_key(".debug_info") {
+        if section_data.keys().any(|name| name.ends_with(".debug_info.dwo")) {
+            limitations.push(
+                "split DWARF sections were found, but no matching skeleton .debug_info section is available"
+                    .to_owned(),
+            );
+        }
+        return;
+    }
+
+    let owned_dwarf = match DwarfSections::load(|id| {
+        Ok::<Vec<u8>, gimli::Error>(
+            section_data.get(id.name()).cloned().unwrap_or_default(),
+        )
     }) {
         Ok(dwarf) => dwarf,
         Err(error) => {
@@ -2466,6 +2541,7 @@ fn collect_dwarf_function_candidates(
             return;
         }
     };
+    let dwarf = owned_dwarf.borrow(|section| EndianSlice::new(section, endian));
 
     let mut units = dwarf.units();
     let mut unit_count = 0usize;
@@ -3163,6 +3239,15 @@ mod tests {
         assert_eq!(thumb_pc_relative_table_base(0x5000), Some(0x5004));
         assert_eq!(thumb_pc_relative_table_base(0x5002), Some(0x5006));
         assert_eq!(thumb_pc_relative_table_base(u64::MAX - 2), None);
+    }
+
+    #[test]
+    fn canonicalizes_elf_gnu_and_macho_dwarf_section_names() {
+        assert_eq!(canonical_dwarf_section_name(".debug_info"), Some(".debug_info".to_owned()));
+        assert_eq!(canonical_dwarf_section_name(".zdebug_line"), Some(".debug_line".to_owned()));
+        assert_eq!(canonical_dwarf_section_name("__debug_abbrev"), Some(".debug_abbrev".to_owned()));
+        assert_eq!(canonical_dwarf_section_name("__zdebug_str"), Some(".debug_str".to_owned()));
+        assert_eq!(canonical_dwarf_section_name(".text"), None);
     }
 
     #[test]
