@@ -120,5 +120,6 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Recover ELF and Mach-O function candidates from bounded `.eh_frame` FDE records.
 - [x] Recover stripped Mach-O function entry addresses from `LC_FUNCTION_STARTS` ULEB128 deltas.
 - [ ] Resolve ARM register-indirect branches, jump tables and all ARM/Thumb interworking paths.
-- [ ] Extract named function DIEs and source-line mappings from DWARF `.debug_info` / `.debug_line`.
+- [x] Extract named `DW_TAG_subprogram` / `DW_TAG_inlined_subroutine` DIEs and their address ranges from bounded DWARF `.debug_info` parsing.
+- [ ] Extract source-line mappings from DWARF `.debug_line`; support compressed/split DWARF and cross-unit name references.
 - [ ] Parse Mach-O compact unwind records and enumerate universal/fat Mach-O slices.

@@ -1811,6 +1811,183 @@ fn collect_eh_frame_functions(
     }
 }
 
+
+fn dwarf_entry_name<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
+    unit: &gimli::Unit<R>,
+    entry: &gimli::DebuggingInformationEntry<R>,
+    depth: u8,
+) -> Option<String> {
+    for attribute in [gimli::DW_AT_linkage_name, gimli::DW_AT_name] {
+        let value = entry.attr_value(attribute).ok().flatten()?;
+        if let Ok(name) = dwarf.attr_string(unit, value) {
+            let name = name.to_string_lossy().into_owned();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+
+    if depth >= 4 {
+        return None;
+    }
+    for attribute in [gimli::DW_AT_abstract_origin, gimli::DW_AT_specification] {
+        let Some(gimli::AttributeValue::UnitRef(offset)) =
+            entry.attr_value(attribute).ok().flatten()
+        else {
+            continue;
+        };
+        let Ok(origin) = unit.entry(offset) else {
+            continue;
+        };
+        if let Some(name) = dwarf_entry_name(dwarf, unit, &origin, depth + 1) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn collect_dwarf_function_candidates(
+    file: &object::File<'_>,
+    output: &mut Vec<FunctionCandidate>,
+    limitations: &mut Vec<String>,
+) {
+    use gimli::{Dwarf, EndianSlice, Reader, SectionId};
+
+    if !matches!(file.format(), object::BinaryFormat::Elf | object::BinaryFormat::MachO) {
+        return;
+    }
+    if file.section_by_name(".debug_info").is_none() {
+        return;
+    }
+
+    const MAX_DWARF_SECTION_SIZE: usize = 64 * 1024 * 1024;
+    const MAX_DWARF_TOTAL_SIZE: usize = 192 * 1024 * 1024;
+    const MAX_DWARF_UNITS: usize = 65_536;
+    const MAX_DWARF_ENTRIES: usize = 1_000_000;
+
+    let endian = if file.is_little_endian() {
+        gimli::RunTimeEndian::Little
+    } else {
+        gimli::RunTimeEndian::Big
+    };
+    let mut total_size = 0usize;
+    let dwarf = match Dwarf::load(|id: SectionId| {
+        let data = match file.section_by_name(id.name()) {
+            Some(section) => match section.data() {
+                Ok(data) => data,
+                Err(error) => {
+                    limitations.push(format!("could not read DWARF {}: {error}", id.name()));
+                    &[]
+                }
+            },
+            None => &[],
+        };
+        let next_size = total_size.saturating_add(data.len());
+        let data = if data.len() > MAX_DWARF_SECTION_SIZE || next_size > MAX_DWARF_TOTAL_SIZE {
+            limitations.push(format!(
+                "skipped DWARF section {} because its size exceeds the bounded parsing budget",
+                id.name()
+            ));
+            &[]
+        } else {
+            total_size = next_size;
+            data
+        };
+        Ok::<_, gimli::Error>(EndianSlice::new(data, endian))
+    }) {
+        Ok(dwarf) => dwarf,
+        Err(error) => {
+            limitations.push(format!("could not initialize DWARF sections: {error}"));
+            return;
+        }
+    };
+
+    let mut units = dwarf.units();
+    let mut unit_count = 0usize;
+    let mut entry_count = 0usize;
+    while output.len() < MAX_FUNCTION_SYMBOLS {
+        let header = match units.next() {
+            Ok(Some(header)) => header,
+            Ok(None) => break,
+            Err(error) => {
+                limitations.push(format!("stopped DWARF unit parsing after malformed data: {error}"));
+                break;
+            }
+        };
+        if unit_count >= MAX_DWARF_UNITS {
+            limitations.push(format!("DWARF unit parsing capped at {MAX_DWARF_UNITS} units"));
+            break;
+        }
+        unit_count += 1;
+
+        let unit = match dwarf.unit(header) {
+            Ok(unit) => unit,
+            Err(error) => {
+                limitations.push(format!("skipped malformed DWARF compilation unit: {error}"));
+                continue;
+            }
+        };
+        let mut entries = unit.entries();
+        loop {
+            let entry = match entries.next_dfs() {
+                Ok(Some((_, entry))) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    limitations.push(format!("stopped DWARF DIE parsing after malformed data: {error}"));
+                    break;
+                }
+            };
+            entry_count += 1;
+            if entry_count > MAX_DWARF_ENTRIES {
+                limitations.push(format!("DWARF DIE parsing capped at {MAX_DWARF_ENTRIES} entries"));
+                return;
+            }
+
+            let recovered_from = match entry.tag() {
+                gimli::DW_TAG_subprogram => "dwarf_subprogram",
+                gimli::DW_TAG_inlined_subroutine => "dwarf_inlined_subroutine",
+                _ => continue,
+            };
+            let Some(name) = dwarf_entry_name(&dwarf, &unit, entry, 0) else {
+                continue;
+            };
+            let mut ranges = match dwarf.die_ranges(&unit, entry) {
+                Ok(ranges) => ranges,
+                Err(error) => {
+                    limitations.push(format!("could not read address ranges for DWARF function {name}: {error}"));
+                    continue;
+                }
+            };
+            loop {
+                let range = match ranges.next() {
+                    Ok(Some(range)) => range,
+                    Ok(None) => break,
+                    Err(error) => {
+                        limitations.push(format!("stopped reading DWARF ranges for {name}: {error}"));
+                        break;
+                    }
+                };
+                if range.end <= range.begin {
+                    continue;
+                }
+                output.push(FunctionCandidate {
+                    name: name.clone(),
+                    address: range.begin,
+                    declared_size: Some(range.end - range.begin),
+                    recovered_from: recovered_from.to_owned(),
+                });
+                if output.len() >= MAX_FUNCTION_SYMBOLS {
+                    limitations.push(format!(
+                        "DWARF function candidate parsing capped at {MAX_FUNCTION_SYMBOLS} records"
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+}
+
 pub fn disassemble_binary(
     path: impl AsRef<Path>,
     max_instructions: usize,
@@ -1905,6 +2082,7 @@ pub fn disassemble_binary_bytes(
     }
     collect_pe_runtime_functions(&file, &mut function_symbols, &mut limitations);
     collect_eh_frame_functions(&file, &mut function_symbols, &mut limitations);
+    collect_dwarf_function_candidates(&file, &mut function_symbols, &mut limitations);
     if file.format() == object::BinaryFormat::MachO {
         let remaining = MAX_FUNCTION_SYMBOLS.saturating_sub(function_symbols.len());
         if remaining > 0 {
