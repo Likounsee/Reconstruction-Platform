@@ -1453,10 +1453,11 @@ fn collect_jump_table_candidates(
                 let table_address = instruction.address
                     .checked_add(4)
                     .map(|pc| pc & !3);
+                let register_prefix = format!("{index_register},");
                 let bound = function.instructions.iter()
                     .filter(|previous| previous.address < instruction.address)
                     .filter(|previous| previous.mnemonic.eq_ignore_ascii_case("cmp"))
-                    .filter(|previous| previous.operands.to_ascii_lowercase().starts_with(&format!("{index_register},")))
+                    .filter(|previous| previous.operands.to_ascii_lowercase().starts_with(register_prefix.as_str()))
                     .filter_map(|previous| previous.operands.split('#').nth(1))
                     .filter_map(|value| {
                         let value = value.trim().trim_end_matches(|c: char| !c.is_ascii_hexdigit() && c != 'x');
