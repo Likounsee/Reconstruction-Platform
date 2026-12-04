@@ -1948,7 +1948,7 @@ fn collect_dwarf_function_candidates(
     let mut unit_count = 0usize;
     let mut entry_count = 0usize;
     let mut line_row_budget_exhausted = false;
-    while output.len() < MAX_FUNCTION_SYMBOLS {
+    loop {
         let header = match units.next() {
             Ok(Some(header)) => header,
             Ok(None) => break,
@@ -2022,8 +2022,16 @@ fn collect_dwarf_function_candidates(
             }
         }
 
+        // Source mappings are independent of recovered function-name capacity.
+        if output.len() >= MAX_FUNCTION_SYMBOLS {
+            continue;
+        }
+
         let mut entries = unit.entries();
         loop {
+            if output.len() >= MAX_FUNCTION_SYMBOLS {
+                break;
+            }
             let entry = match entries.next_dfs() {
                 Ok(Some((_, entry))) => entry,
                 Ok(None) => break,
@@ -2075,7 +2083,7 @@ fn collect_dwarf_function_candidates(
                     limitations.push(format!(
                         "DWARF function candidate parsing capped at {MAX_FUNCTION_SYMBOLS} records"
                     ));
-                    return;
+                    break;
                 }
             }
         }
@@ -2649,6 +2657,35 @@ mod tests {
         assert_eq!(source_lines[1].address, 0x401004);
         assert_eq!(source_lines[1].line, 4);
         assert!(source_lines[1].is_statement);
+    }
+
+    #[test]
+    fn extracts_dwarf_line_rows_even_when_function_candidate_budget_is_full() {
+        let bytes = build_elf_with_dwarf_line_table();
+        let file = object::File::parse(bytes.as_slice()).expect("synthetic ELF executable");
+        let mut functions = vec![
+            FunctionCandidate {
+                name: format!("<budget-{index}>"),
+                address: index as u64,
+                declared_size: Some(1),
+                recovered_from: "test".to_owned(),
+            };
+            MAX_FUNCTION_SYMBOLS
+        ];
+        let mut source_lines = Vec::new();
+        let mut limitations = Vec::new();
+
+        collect_dwarf_function_candidates(
+            &file,
+            &mut functions,
+            &mut source_lines,
+            &mut limitations,
+        );
+
+        assert_eq!(functions.len(), MAX_FUNCTION_SYMBOLS);
+        assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
+        assert_eq!(source_lines[0].address, 0x401000);
+        assert_eq!(source_lines[1].address, 0x401004);
     }
 
     #[test]
