@@ -4499,14 +4499,15 @@ mod tests {
         let info = dwo_file.section_by_name(".debug_info.dwo").expect("DWO info").data().unwrap().to_vec();
         let abbrev = dwo_file.section_by_name(".debug_abbrev.dwo").expect("DWO abbrev").data().unwrap().to_vec();
         let strings = dwo_file.section_by_name(".debug_str.dwo").expect("DWO strings").data().unwrap().to_vec();
+        let line = dwo_file.section_by_name(".debug_line.dwo").expect("DWO line table").data().unwrap().to_vec();
 
-        // DWARF 4/GNU package index v2: one CU, two contributions (INFO and ABBREV).
+        // DWARF 4/GNU package index v2: one CU, three contributions (INFO, ABBREV, LINE).
         // The open-addressed hash table stores the DWO ID in its initial slot.
         let slot_count = 2u32;
         let slot = (dwo_id as u32) & (slot_count - 1);
         let mut cu_index = Vec::new();
         cu_index.extend_from_slice(&2u32.to_le_bytes()); // version
-        cu_index.extend_from_slice(&2u32.to_le_bytes()); // section_count
+        cu_index.extend_from_slice(&3u32.to_le_bytes()); // section_count
         cu_index.extend_from_slice(&1u32.to_le_bytes()); // unit_count
         cu_index.extend_from_slice(&slot_count.to_le_bytes());
         for index in 0..slot_count {
@@ -4517,10 +4518,13 @@ mod tests {
         }
         cu_index.extend_from_slice(&1u32.to_le_bytes()); // DW_SECT_INFO
         cu_index.extend_from_slice(&3u32.to_le_bytes()); // DW_SECT_ABBREV
+        cu_index.extend_from_slice(&4u32.to_le_bytes()); // DW_SECT_LINE
         cu_index.extend_from_slice(&0u32.to_le_bytes()); // INFO contribution offset
         cu_index.extend_from_slice(&0u32.to_le_bytes()); // ABBREV contribution offset
+        cu_index.extend_from_slice(&0u32.to_le_bytes()); // LINE contribution offset
         cu_index.extend_from_slice(&(info.len() as u32).to_le_bytes());
         cu_index.extend_from_slice(&(abbrev.len() as u32).to_le_bytes());
+        cu_index.extend_from_slice(&(line.len() as u32).to_le_bytes());
 
         let package = build_elf64_with_sections(
             vec![
@@ -4528,6 +4532,7 @@ mod tests {
                 (".debug_info.dwo", 1, 0, 0, info, 1),
                 (".debug_abbrev.dwo", 1, 0, 0, abbrev, 1),
                 (".debug_str.dwo", 1, 0, 0, strings, 1),
+                (".debug_line.dwo", 1, 0, 0, line, 1),
             ],
             0,
         );
@@ -4561,6 +4566,12 @@ mod tests {
             }),
             "DWP split function not recovered; candidates: {functions:?}; limitations: {limitations:?}"
         );
+        assert_eq!(source_lines.len(), 2, "DWP split line rows missing; limitations: {limitations:?}");
+        assert_eq!(source_lines[0].address, 0x401004);
+        assert_eq!(source_lines[0].file, "split.c");
+        assert_eq!(source_lines[0].line, 1);
+        assert_eq!(source_lines[1].address, 0x401008);
+        assert_eq!(source_lines[1].line, 7);
     }
 
     #[test]
