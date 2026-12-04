@@ -15,7 +15,7 @@
 - [ ] ARM32/Thumb, NEON, SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
 - [x] Inventaire des appels/branchements indirects x86/x64 et AArch64 dans le rapport, avec localisation des slots mémoire RIP-relative sans les confondre avec les destinations finales.
 - [x] Corrélation des slots indirects avec les relocations de sections et relocations dynamiques, avec type et symbole cible lorsque la correspondance est unique ; aucune destination n'est inventée pour un symbole importé non défini.
-- [x] Lecture bornée des tables d'import PE32/PE32+ et association des slots IAT aux DLL et noms/ordinaux importés ; les adresses de destination runtime restent inconnues.
+- [x] Lecture bornée des tables d'import PE32/PE32+ standard et différées (Delay Import Directory), association des slots IAT/Delay-IAT aux DLL et noms/ordinaux ; conversion VA/RVA contrôlée et adresses de destination runtime laissées inconnues.
 - [x] Récupération des plages de fonctions PE x64 depuis la table `.pdata` / `RUNTIME_FUNCTION`, en complément des symboles et appels directs.
 - [x] Première récupération bornée de tables de saut x86/x64 : index et échelle mémoire, base RIP-relative via `LEA`, entrées absolues 64 bits et offsets relatifs 32 bits validés contre les sections exécutables (256 entrées maximum).
 - [x] Injecter les destinations récupérées dans les successeurs CFG (`jump_table`) et relancer le parcours x86/x64 depuis les entrées de table non encore décodées, en respectant le budget global d'instructions.
