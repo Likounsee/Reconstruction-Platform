@@ -687,8 +687,10 @@ fn decode_armv7_recursive(
             if arm_scaled {
                 i64::from(value) * 4
             } else if current_thumb {
-                // Thumb branch immediates are relative to the architectural PC (current + 4).
-                4 + i64::from(value) * 2
+                // Thumb BLX immediate uses Align(PC, 4), unlike B/BL which use PC + 4.
+                // At a halfword address ending in 2, the aligned PC is current + 2.
+                let pc_bias = if current_address & 2 == 0 { 4 } else { 2 };
+                pc_bias + i64::from(value) * 2
             } else {
                 // A32 BLX immediate is already shifted by one in the decoder and uses PC + 8.
                 8 + i64::from(value)
@@ -4000,6 +4002,18 @@ mod tests {
         assert_eq!(instructions[0].flow, "Call");
         assert_eq!(instructions[0].branch_target, Some(0x1308));
         assert_eq!(calls, vec![0x1309]);
+    }
+
+    #[test]
+    fn follows_thumb_blx_immediate_to_aligned_arm_target() {
+        // Thumb BLX immediate at 0x2002 uses Align(PC, 4) = 0x2004.
+        let bytes = [0x00, 0xF0, 0x00, 0xE8];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&bytes, 0x2002, true, 8);
+        assert!(!truncated);
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].flow, "Call");
+        assert_eq!(instructions[0].branch_target, Some(0x2004));
+        assert_eq!(calls, vec![0x2004]);
     }
 
     #[test]
