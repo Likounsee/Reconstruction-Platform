@@ -2409,6 +2409,30 @@ fn dwarf_entry_name<R: gimli::Reader>(
     None
 }
 
+fn decompress_dwarf_section(
+    compressed: object::read::CompressedData<'_>,
+    max_size: usize,
+) -> Result<Vec<u8>, String> {
+    let declared_size = usize::try_from(compressed.uncompressed_size)
+        .map_err(|_| "declared decompressed size does not fit memory limits".to_owned())?;
+    if declared_size > max_size {
+        return Err(format!(
+            "declared decompressed size {declared_size} exceeds the limit {max_size}"
+        ));
+    }
+    let bytes = compressed
+        .decompress()
+        .map_err(|error| error.to_string())?
+        .into_owned();
+    if bytes.len() != declared_size {
+        return Err(format!(
+            "decompressed size mismatch: expected {declared_size} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
 fn canonical_dwarf_section_name(name: &str) -> Option<String> {
     let suffix = name
         .strip_prefix(".zdebug_")
@@ -2501,8 +2525,8 @@ fn collect_dwarf_function_candidates(
             ));
             continue;
         }
-        let bytes = match compressed.decompress() {
-            Ok(data) => data.into_owned(),
+        let bytes = match decompress_dwarf_section(compressed, MAX_DWARF_SECTION_SIZE) {
+            Ok(bytes) => bytes,
             Err(error) => {
                 limitations.push(format!(
                     "could not decompress/read DWARF section {raw_name}: {error}"
@@ -2510,12 +2534,6 @@ fn collect_dwarf_function_candidates(
                 continue;
             }
         };
-        if bytes.len() != declared_size {
-            limitations.push(format!(
-                "skipped DWARF section {raw_name}: decompressed size does not match its declaration"
-            ));
-            continue;
-        }
         total_size = next_total;
         section_data.insert(canonical_name, bytes);
     }
@@ -3260,7 +3278,8 @@ mod tests {
             uncompressed_size: 23,
             ..compressed
         };
-        assert!(wrong_size.decompress().is_err());
+        assert!(decompress_dwarf_section(wrong_size, 64).is_err());
+        assert!(decompress_dwarf_section(compressed, 8).is_err());
     }
 
     #[test]
