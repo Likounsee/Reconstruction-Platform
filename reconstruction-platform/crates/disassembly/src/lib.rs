@@ -525,48 +525,66 @@ fn decode_x86_recursive_with_entries(
     )
 }
 
-/// Bounded ARMv7/Thumb linear decoding. Control-flow recovery is deliberately
-/// left disabled until branch-state (ARM <-> Thumb interworking) is modeled.
-fn decode_armv7_linear(
+/// Bounded ARMv7/Thumb recursive control-flow decoding.
+///
+/// Direct branches are followed in the current or explicitly exchanged ISA state.
+/// Register-indirect branches are recorded as terminal edges; their targets are not guessed.
+fn decode_armv7_recursive(
     code: &[u8],
     address: u64,
     thumb: bool,
     instruction_budget: usize,
 ) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
+    use std::collections::{BTreeMap, BTreeSet};
     use yaxpeax_arch::{Decoder as YaxDecoder, U8Reader};
-    use yaxpeax_arm::armv7::InstDecoder;
+    use yaxpeax_arm::armv7::{InstDecoder, Opcode, Operand};
 
-    let decoder = if thumb {
-        InstDecoder::default_thumb()
-    } else {
-        InstDecoder::default()
-    };
-    let mut decoded = Vec::new();
-    let mut offset = 0usize;
+    let code_end = address.saturating_add(code.len() as u64);
+    let mut pending = BTreeSet::from([(address, thumb)]);
+    let mut decoded = BTreeMap::<u64, DisassembledInstruction>::new();
+    let mut call_targets = BTreeSet::new();
+    let mut budget_exhausted = false;
 
-    while offset < code.len() && decoded.len() < instruction_budget {
-        let current_address = address.saturating_add(offset as u64);
+    while let Some((current_address, current_thumb)) = pending.pop_first() {
+        if decoded.contains_key(&current_address)
+            || current_address < address
+            || current_address >= code_end
+        {
+            continue;
+        }
+        if decoded.len() >= instruction_budget {
+            budget_exhausted = true;
+            break;
+        }
+
+        let offset = (current_address - address) as usize;
         let remaining = &code[offset..];
+        let decoder = if current_thumb {
+            InstDecoder::default_thumb()
+        } else {
+            InstDecoder::default()
+        };
         let mut reader = U8Reader::new(remaining);
         let instruction = match decoder.decode(&mut reader) {
             Ok(instruction) => instruction,
             Err(_) => {
-                let size = if thumb {
+                let size = if current_thumb {
                     let halfword = remaining.get(..2)
                         .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
                     if halfword.is_some_and(|word| word >> 11 >= 0b11101) { 4 } else { 2 }
                 } else {
                     4
                 };
-                let Some(raw) = remaining.get(..size.min(remaining.len())) else { break };
+                let Some(raw) = remaining.get(..size.min(remaining.len())) else { continue };
                 let value = raw.iter().enumerate().fold(0u32, |acc, (index, byte)| {
                     acc | (u32::from(*byte) << (index * 8))
                 });
-                decoded.push(DisassembledInstruction {
+                let next_address = current_address.saturating_add(raw.len() as u64);
+                decoded.insert(current_address, DisassembledInstruction {
                     address: current_address,
                     size: raw.len() as u8,
                     bytes: raw.iter().map(|byte| format!("{byte:02X}")).collect(),
-                    mnemonic: if thumb { ".hword" } else { ".word" }.to_owned(),
+                    mnemonic: if current_thumb { ".hword" } else { ".word" }.to_owned(),
                     operands: format!("0x{value:0width$X}", width = raw.len() * 2),
                     flow: "Next".to_owned(),
                     branch_target: None,
@@ -578,28 +596,68 @@ fn decode_armv7_linear(
                     written_register: None,
                     valid: false,
                 });
-                offset = offset.saturating_add(raw.len());
+                if next_address < code_end {
+                    pending.insert((next_address, current_thumb));
+                }
                 continue;
             }
         };
-        let size = if thumb {
+        let size = if current_thumb {
             if instruction.wide { 4usize } else { 2usize }
         } else {
             4usize
         };
-        let Some(raw) = remaining.get(..size) else { break };
+        let Some(raw) = remaining.get(..size) else { continue };
+        let next_address = current_address.saturating_add(size as u64);
+        let direct_offset = instruction.operands.iter().find_map(|operand| match operand {
+            Operand::BranchOffset(value) | Operand::BranchThumbOffset(value) => Some(*value),
+            _ => None,
+        });
+        let branch_target = direct_offset
+            .and_then(|displacement| current_address.checked_add_signed(i64::from(displacement)))
+            .map(|target| if current_thumb { target & !1 } else { target & !3 });
+
+        let is_direct_blx = instruction.opcode == Opcode::BLX && direct_offset.is_some();
+        let is_register_blx = instruction.opcode == Opcode::BLX && direct_offset.is_none();
+        let is_call = matches!(instruction.opcode, Opcode::BL) || is_direct_blx || is_register_blx;
+        let is_conditional = instruction.opcode == Opcode::CBZ
+            || instruction.opcode == Opcode::CBNZ
+            || (instruction.opcode == Opcode::B
+                && instruction.condition != yaxpeax_arm::armv7::ConditionCode::AL);
+        let is_branch = instruction.opcode == Opcode::B;
+        let is_bx = instruction.opcode == Opcode::BX || instruction.opcode == Opcode::BXJ;
+        let bx_register = instruction.operands.iter().find_map(|operand| {
+            if let Operand::Reg(register) = operand { Some(register.number()) } else { None }
+        });
+        let is_return = is_bx && bx_register == Some(14);
+        let is_indirect_branch = is_bx && !is_return;
+
+        let flow = if is_return {
+            "Return"
+        } else if is_call {
+            "Call"
+        } else if is_indirect_branch {
+            "IndirectBranch"
+        } else if is_conditional {
+            "ConditionalBranch"
+        } else if is_branch {
+            "UnconditionalBranch"
+        } else {
+            "Next"
+        };
+
         let text = instruction.to_string();
         let mut parts = text.splitn(2, char::is_whitespace);
         let mnemonic = parts.next().unwrap_or_default().to_owned();
         let operands = parts.next().unwrap_or_default().trim().to_owned();
-        decoded.push(DisassembledInstruction {
+        decoded.insert(current_address, DisassembledInstruction {
             address: current_address,
             size: size as u8,
             bytes: raw.iter().map(|byte| format!("{byte:02X}")).collect(),
             mnemonic,
             operands,
-            flow: "Next".to_owned(),
-            branch_target: None,
+            flow: flow.to_owned(),
+            branch_target,
             memory_reference_address: None,
             memory_base_register: None,
             memory_index_register: None,
@@ -608,10 +666,32 @@ fn decode_armv7_linear(
             written_register: None,
             valid: true,
         });
-        offset = offset.saturating_add(size);
+
+        if is_call {
+            if let Some(target) = branch_target {
+                let target_thumb = if is_direct_blx { !current_thumb } else { current_thumb };
+                let target = if target_thumb { target | 1 } else { target & !1 };
+                call_targets.insert(target);
+            }
+            if next_address < code_end {
+                pending.insert((next_address, current_thumb));
+            }
+        } else if is_return || is_indirect_branch {
+            // Dynamic targets (including BX/BLX through a register) are deliberately unresolved.
+        } else if is_branch || is_conditional {
+            if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
+                pending.insert((target, current_thumb));
+            }
+            if is_conditional && next_address < code_end {
+                pending.insert((next_address, current_thumb));
+            }
+        } else if next_address < code_end {
+            pending.insert((next_address, current_thumb));
+        }
     }
 
-    (decoded, offset < code.len(), Vec::new())
+    let truncated = budget_exhausted || !pending.is_empty();
+    (decoded.into_values().collect(), truncated, call_targets.into_iter().collect())
 }
 
 fn decode_aarch64_recursive(
@@ -1648,7 +1728,7 @@ pub fn disassemble_binary_bytes(
             let code = &section_data[start_offset..start_offset + function_size];
             let (instructions, decoder_truncated, call_targets) = match architecture.as_str() {
                 "Aarch64" => decode_aarch64_recursive(code, candidate.address, remaining_instructions),
-                "Arm" => decode_armv7_linear(
+                "Arm" => decode_armv7_recursive(
                     code,
                     candidate.address,
                     thumb_mode,
