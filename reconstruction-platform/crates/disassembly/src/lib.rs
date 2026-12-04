@@ -1389,6 +1389,47 @@ fn resolve_jump_table_entries(
     entries
 }
 
+fn resolve_thumb_pc_relative_table(
+    code_sections: &[(String, u64, &[u8])],
+    table_address: u64,
+    entry_size: u32,
+    count: usize,
+) -> Vec<JumpTableEntry> {
+    let mut entries = Vec::new();
+    if !matches!(entry_size, 1 | 2) {
+        return entries;
+    }
+    let Some((_, section_address, section_data)) = code_sections.iter().find(|(_, base, data)| {
+        table_address >= *base && table_address < base.saturating_add(data.len() as u64)
+    }) else {
+        return entries;
+    };
+    let table_offset = (table_address - *section_address) as usize;
+    for index in 0..count.min(256) {
+        let Some(offset) = index.checked_mul(entry_size as usize)
+            .and_then(|delta| table_offset.checked_add(delta)) else { break };
+        let raw = if entry_size == 1 {
+            section_data.get(offset).copied().map(u64::from)
+        } else {
+            section_data.get(offset..offset.saturating_add(2))
+                .map(|bytes| u64::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+        };
+        let Some(raw_value) = raw else { break };
+        let Some(target_address) = table_address.checked_add(raw_value.saturating_mul(2)) else { break };
+        let executable = code_sections.iter().any(|(_, base, data)| {
+            target_address >= *base && target_address < base.saturating_add(data.len() as u64)
+        });
+        if !executable { continue; }
+        entries.push(JumpTableEntry {
+            index,
+            entry_address: table_address + offset as u64,
+            raw_value,
+            target_address,
+        });
+    }
+    entries
+}
+
 fn collect_jump_table_candidates(
     file: &object::File<'_>,
     functions: &[DisassembledFunction],
@@ -1429,36 +1470,11 @@ fn collect_jump_table_candidates(
                     .max()
                     .map(|maximum| maximum + 1);
                 let entry_size = if is_tbb { 1u32 } else { 2u32 };
-                let mut entries = Vec::new();
-                if let (Some(table_address), Some(count)) = (table_address, bound) {
-                    if let Some((_, section_address, section_data)) = code_sections.iter().find(|(_, base, data)| {
-                        table_address >= *base && table_address < base.saturating_add(data.len() as u64)
-                    }) {
-                        let table_offset = (table_address - *section_address) as usize;
-                        for index in 0..count.min(256) {
-                            let Some(offset) = index.checked_mul(entry_size as usize)
-                                .and_then(|delta| table_offset.checked_add(delta)) else { break };
-                            let raw = if is_tbb {
-                                section_data.get(offset).copied().map(u64::from)
-                            } else {
-                                section_data.get(offset..offset.saturating_add(2))
-                                    .map(|bytes| u64::from(u16::from_le_bytes([bytes[0], bytes[1]])))
-                            };
-                            let Some(raw_value) = raw else { break };
-                            let Some(target_address) = table_address.checked_add(raw_value.saturating_mul(2)) else { break };
-                            let executable = code_sections.iter().any(|(_, base, data)| {
-                                target_address >= *base && target_address < base.saturating_add(data.len() as u64)
-                            });
-                            if !executable { continue; }
-                            entries.push(JumpTableEntry {
-                                index,
-                                entry_address: table_address + offset as u64,
-                                raw_value,
-                                target_address,
-                            });
-                        }
-                    }
-                }
+                let entries = match (table_address, bound) {
+                    (Some(table_address), Some(count)) =>
+                        resolve_thumb_pc_relative_table(code_sections, table_address, entry_size, count),
+                    _ => Vec::new(),
+                };
                 let resolution = if entries.len() >= 2 { "resolved_entries" }
                     else if table_address.is_some() && bound.is_some() { "table_address_found_but_entries_unresolved" }
                     else { "missing_pc_base_or_index_bound" };
@@ -4017,6 +4033,22 @@ mod tests {
         assert_eq!(instructions.len(), 2);
         assert_eq!(instructions[0].mnemonic, "ud2");
     }
+    #[test]
+    fn resolves_bounded_thumb_tbb_and_tbh_pc_relative_tables() {
+        let code = [0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let sections = vec![(".text".to_owned(), 0x5000, code.as_slice())];
+        let tbb = resolve_thumb_pc_relative_table(&sections, 0x5000, 1, 2);
+        assert_eq!(tbb.len(), 2);
+        assert_eq!(tbb[0].entry_address, 0x5000);
+        assert_eq!(tbb[0].target_address, 0x5002);
+        assert_eq!(tbb[1].target_address, 0x5004);
+
+        let tbh = resolve_thumb_pc_relative_table(&sections, 0x5000, 2, 1);
+        assert_eq!(tbh.len(), 1);
+        assert_eq!(tbh[0].raw_value, 0x0201);
+        assert_eq!(tbh[0].target_address, 0x5402);
+    }
+
     #[test]
     fn parses_macho_lc_function_starts_delta_stream() {
         fn put_u32(data: &mut [u8], offset: usize, value: u32) {
