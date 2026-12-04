@@ -4043,10 +4043,12 @@ mod tests {
         assert_eq!(tbb[0].target_address, 0x5002);
         assert_eq!(tbb[1].target_address, 0x5004);
 
-        let tbh = resolve_thumb_pc_relative_table(&sections, 0x5000, 2, 1);
+        let halfword_code = [0x01, 0x00, 0x00, 0x00];
+        let halfword_sections = vec![(".text".to_owned(), 0x6000, halfword_code.as_slice())];
+        let tbh = resolve_thumb_pc_relative_table(&halfword_sections, 0x6000, 2, 1);
         assert_eq!(tbh.len(), 1);
-        assert_eq!(tbh[0].raw_value, 0x0201);
-        assert_eq!(tbh[0].target_address, 0x5402);
+        assert_eq!(tbh[0].raw_value, 1);
+        assert_eq!(tbh[0].target_address, 0x6002);
     }
 
     #[test]
