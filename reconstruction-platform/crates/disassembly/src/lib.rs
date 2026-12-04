@@ -3951,7 +3951,8 @@ mod tests {
         put_u64(&mut thin, segment + 24, 0x1_0000_0000);
         put_u64(&mut thin, segment + 32, 0x1000);
         put_u64(&mut thin, segment + 40, 0);
-        put_u64(&mut thin, segment + 48, thin.len() as u64);
+        let thin_size = thin.len() as u64;
+        put_u64(&mut thin, segment + 48, thin_size);
         put_u32(&mut thin, segment + 64, 1); // one section
 
         let section = segment + 72;
