@@ -9,16 +9,16 @@
 - [x] Extraction structurée des bibliothèques importées, exports et métadonnées de build disponibles via les tables PE/ELF/Mach-O.
 - [x] Intégration de l'inspection binaire bornée dans le rapport global d'analyse d'une installation.
 - [ ] Détection multi-fichiers des versions de moteurs et des backends réellement utilisés, avec preuves croisées.
-- [x] Analyse indépendante des tranches d'architectures Mach-O FAT/FAT64, avec budgets globaux de désassemblage.
+- [x] Analyse indépendante des tranches d'architectures Mach-O FAT/FAT64, avec budgets globaux de désassemblage ; parsing des variantes FAT_CIGAM/FAT_CIGAM_64 little-endian couvert par test.
 - [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.
 - [x] Premier décodeur AArch64 little-endian avec parcours récursif des branches directes, appels BL, retours et CFG.
 - [x] Premier décodage linéaire borné ARMv7 A32 et Thumb/Thumb-2, avec sélection du mode Thumb depuis le bit bas des symboles ARM.
-- [x] Parcours récursif des branches ARM/Thumb et appels directs, avec première prise en charge des bascules interworking BLX.
+- [x] Parcours récursif des branches ARM/Thumb et appels directs, avec première prise en charge des bascules interworking BLX ; test A32 BLX immédiat et conservation du bit d'état Thumb dans la cible récupérée.
 - [ ] Récupération des tables de saut ARM et support NEON ARMv7.
 - [ ] SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
 - [x] Inventaire des appels/branchements indirects x86/x64 et AArch64 dans le rapport, avec localisation des slots mémoire RIP-relative sans les confondre avec les destinations finales.
 - [x] Corrélation des slots indirects avec les relocations de sections et relocations dynamiques, avec type et symbole cible lorsque la correspondance est unique ; aucune destination n'est inventée pour un symbole importé non défini.
-- [x] Lecture bornée des tables d'import PE32/PE32+ standard et différées (Delay Import Directory), association des slots IAT/Delay-IAT aux DLL et noms/ordinaux ; conversion VA/RVA contrôlée et adresses de destination runtime laissées inconnues.
+- [x] Lecture bornée des tables d'import PE32/PE32+ standard et différées (Delay Import Directory), association des slots IAT/Delay-IAT aux DLL et noms/ordinaux ; conversion VA/RVA contrôlée et adresses de destination runtime laissées inconnues. Tests synthétiques dédiés PE32 et PE32+.
 - [x] Récupération des plages de fonctions PE x64 depuis la table `.pdata` / `RUNTIME_FUNCTION`, en complément des symboles et appels directs.
 - [x] Première récupération bornée de tables de saut x86/x64 : index et échelle mémoire, base RIP-relative via `LEA`, entrées absolues 64 bits et offsets relatifs 32 bits validés contre les sections exécutables (256 entrées maximum).
 - [x] Injecter les destinations récupérées dans les successeurs CFG (`jump_table`) et relancer le parcours x86/x64 depuis les entrées de table non encore décodées, en respectant le budget global d'instructions.

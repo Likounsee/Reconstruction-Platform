@@ -3598,6 +3598,46 @@ mod tests {
         assert_eq!(evidence[0].source, "pe_import_address_table");
     }
 
+
+    #[test]
+    fn parses_pe32_imports_and_maps_iat_slots_to_symbols() {
+        let mut data = vec![0u8; 0x600];
+        data[0..2].copy_from_slice(b"MZ");
+        data[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        data[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        data[coff + 16..coff + 18].copy_from_slice(&0xE0u16.to_le_bytes());
+        let optional = coff + 20;
+        data[optional..optional + 2].copy_from_slice(&0x10Bu16.to_le_bytes());
+        data[optional + 60..optional + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        data[optional + 92..optional + 96].copy_from_slice(&16u32.to_le_bytes());
+        data[optional + 96 + 8..optional + 96 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[optional + 96 + 12..optional + 96 + 16].copy_from_slice(&40u32.to_le_bytes());
+
+        let section = optional + 0xE0;
+        data[section..section + 8].copy_from_slice(b".idata\0\0");
+        data[section + 8..section + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        data[section + 12..section + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        data[section + 20..section + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        data[0x400..0x404].copy_from_slice(&0x2040u32.to_le_bytes());
+        data[0x40C..0x410].copy_from_slice(&0x2060u32.to_le_bytes());
+        data[0x410..0x414].copy_from_slice(&0x2050u32.to_le_bytes());
+        data[0x440..0x444].copy_from_slice(&0x2070u32.to_le_bytes());
+        data[0x460..0x46D].copy_from_slice(b"KERNEL32.dll\0");
+        data[0x470..0x472].copy_from_slice(&0u16.to_le_bytes());
+        data[0x472..0x47E].copy_from_slice(b"ExitProcess\0");
+
+        let evidence = collect_pe_iat_evidence(&data, 0x4000_0000);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].address, 0x4000_2050);
+        assert_eq!(evidence[0].target_symbol.as_deref(), Some("KERNEL32.dll!ExitProcess"));
+        assert_eq!(evidence[0].target_address, None);
+        assert_eq!(evidence[0].source, "pe_import_address_table");
+    }
+
     #[test]
     fn parses_pe32_plus_delay_imports_and_maps_delay_iat_slots() {
         let mut data = vec![0u8; 0x600];
@@ -3798,6 +3838,18 @@ mod tests {
         assert_eq!(calls, vec![0x1208]);
     }
 
+
+    #[test]
+    fn follows_armv7_blx_immediate_and_marks_thumb_interworking() {
+        // A32 BLX immediate with zero encoded displacement: PC + 8, then Thumb state.
+        let bytes = [0x00, 0x00, 0x00, 0xFA, 0x01, 0x20, 0x70, 0x47];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&bytes, 0x1300, false, 8);
+        assert!(!truncated);
+        assert_eq!(instructions[0].flow, "Call");
+        assert_eq!(instructions[0].branch_target, Some(0x1308));
+        assert_eq!(calls, vec![0x1309]);
+    }
+
     #[test]
     fn recursively_follows_thumb_branch_target() {
         // b +4; unreachable movs r0,#1; target movs r0,#2
@@ -3970,6 +4022,24 @@ mod tests {
         put_be_u32(&mut fat64, 32, 4);
         let slices = parse_macho_fat_slices(&fat64).expect("valid FAT64 header").expect("FAT64 file");
         assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].offset, 0x100);
+        assert_eq!(slices[0].size, 0x40);
+    }
+
+
+    #[test]
+    fn parses_little_endian_fat64_universal_header() {
+        let mut data = vec![0u8; 0x140];
+        data[0..4].copy_from_slice(&[0xbf, 0xba, 0xfe, 0xca]); // FAT_CIGAM_64
+        data[4..8].copy_from_slice(&1u32.to_le_bytes());
+        data[8..12].copy_from_slice(&0x0100_000c_u32.to_le_bytes());
+        data[12..16].copy_from_slice(&0u32.to_le_bytes());
+        data[16..24].copy_from_slice(&0x100u64.to_le_bytes());
+        data[24..32].copy_from_slice(&0x40u64.to_le_bytes());
+        data[32..36].copy_from_slice(&4u32.to_le_bytes());
+        let slices = parse_macho_fat_slices(&data).expect("valid FAT_CIGAM_64").expect("universal file");
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].cpu_type, 0x0100_000c);
         assert_eq!(slices[0].offset, 0x100);
         assert_eq!(slices[0].size, 0x40);
     }
