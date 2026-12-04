@@ -137,6 +137,16 @@ pub struct JumpTableCandidate {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SourceLineMapping {
+    pub address: u64,
+    pub file: String,
+    pub line: u64,
+    pub column: u64,
+    pub discriminator: u64,
+    pub is_statement: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DisassemblyReport {
     pub path: String,
     pub format: String,
@@ -146,6 +156,7 @@ pub struct DisassemblyReport {
     pub functions: Vec<DisassembledFunction>,
     pub indirect_control_flow_sites: Vec<IndirectControlFlowSite>,
     pub jump_tables: Vec<JumpTableCandidate>,
+    pub source_lines: Vec<SourceLineMapping>,
     pub decoded_instructions: usize,
     pub limitations: Vec<String>,
 }
@@ -1812,6 +1823,33 @@ fn collect_eh_frame_functions(
 }
 
 
+fn dwarf_value_string<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
+    unit: &gimli::Unit<R>,
+    value: gimli::AttributeValue<R>,
+) -> Option<String> {
+    let value = dwarf.attr_string(unit, value).ok()?;
+    value.to_string_lossy().ok().map(|name| name.into_owned())
+}
+
+fn join_dwarf_source_path(directory: Option<&str>, file_name: &str) -> String {
+    let is_absolute = file_name.starts_with('/')
+        || file_name.starts_with('\\')
+        || file_name.as_bytes().get(1) == Some(&b':');
+    let Some(directory) = directory.filter(|directory| !directory.is_empty()) else {
+        return file_name.to_owned();
+    };
+    if is_absolute {
+        return file_name.to_owned();
+    }
+    let directory = directory.trim_end_matches(['/', '\\']);
+    if directory.is_empty() {
+        file_name.to_owned()
+    } else {
+        format!("{directory}/{file_name}")
+    }
+}
+
 fn dwarf_entry_name<R: gimli::Reader>(
     dwarf: &gimli::Dwarf<R>,
     unit: &gimli::Unit<R>,
@@ -1822,11 +1860,7 @@ fn dwarf_entry_name<R: gimli::Reader>(
         let Some(value) = entry.attr_value(attribute).ok().flatten() else {
             continue;
         };
-        if let Ok(name) = dwarf.attr_string(unit, value) {
-            let Ok(name) = name.to_string_lossy() else {
-                continue;
-            };
-            let name = name.into_owned();
+        if let Some(name) = dwarf_value_string(dwarf, unit, value) {
             if !name.is_empty() {
                 return Some(name);
             }
@@ -1855,9 +1889,10 @@ fn dwarf_entry_name<R: gimli::Reader>(
 fn collect_dwarf_function_candidates(
     file: &object::File<'_>,
     output: &mut Vec<FunctionCandidate>,
+    source_lines: &mut Vec<SourceLineMapping>,
     limitations: &mut Vec<String>,
 ) {
-    use gimli::{Dwarf, EndianSlice, SectionId};
+    use gimli::{ColumnType, Dwarf, EndianSlice, SectionId};
 
     if !matches!(file.format(), object::BinaryFormat::Elf | object::BinaryFormat::MachO) {
         return;
@@ -1870,6 +1905,7 @@ fn collect_dwarf_function_candidates(
     const MAX_DWARF_TOTAL_SIZE: usize = 192 * 1024 * 1024;
     const MAX_DWARF_UNITS: usize = 65_536;
     const MAX_DWARF_ENTRIES: usize = 1_000_000;
+    const MAX_DWARF_LINE_ROWS: usize = 1_000_000;
 
     let endian = if file.is_little_endian() {
         gimli::RunTimeEndian::Little
@@ -1933,6 +1969,55 @@ fn collect_dwarf_function_candidates(
                 continue;
             }
         };
+        if let Some(program) = unit.line_program.clone() {
+            let mut rows = program.rows();
+            loop {
+                let (header, row) = match rows.next_row() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break,
+                    Err(error) => {
+                        limitations.push(format!("stopped DWARF line-table parsing after malformed data: {error}"));
+                        break;
+                    }
+                };
+                if row.end_sequence() {
+                    continue;
+                }
+                let Some(line) = row.line() else {
+                    continue;
+                };
+                let Some(file_entry) = row.file(header) else {
+                    continue;
+                };
+                let Some(file_name) = dwarf_value_string(&dwarf, &unit, file_entry.path_name()) else {
+                    continue;
+                };
+                let directory_value = file_entry.directory(header)
+                    .or_else(|| unit.comp_dir.clone().map(gimli::AttributeValue::String));
+                let directory = directory_value
+                    .and_then(|value| dwarf_value_string(&dwarf, &unit, value));
+                let file = join_dwarf_source_path(directory.as_deref(), &file_name);
+                let column = match row.column() {
+                    ColumnType::Column(column) => column.get(),
+                    ColumnType::LeftEdge => 0,
+                };
+                source_lines.push(SourceLineMapping {
+                    address: row.address(),
+                    file,
+                    line: line.get(),
+                    column,
+                    discriminator: row.discriminator(),
+                    is_statement: row.is_stmt(),
+                });
+                if source_lines.len() >= MAX_DWARF_LINE_ROWS {
+                    limitations.push(format!(
+                        "DWARF line-row parsing capped at {MAX_DWARF_LINE_ROWS} records"
+                    ));
+                    break;
+                }
+            }
+        }
+
         let mut entries = unit.entries();
         loop {
             let entry = match entries.next_dfs() {
@@ -2087,7 +2172,18 @@ pub fn disassemble_binary_bytes(
     }
     collect_pe_runtime_functions(&file, &mut function_symbols, &mut limitations);
     collect_eh_frame_functions(&file, &mut function_symbols, &mut limitations);
-    collect_dwarf_function_candidates(&file, &mut function_symbols, &mut limitations);
+    let mut source_lines = Vec::new();
+    collect_dwarf_function_candidates(
+        &file,
+        &mut function_symbols,
+        &mut source_lines,
+        &mut limitations,
+    );
+    source_lines.sort_by(|left, right| {
+        (left.address, left.file.as_str(), left.line, left.column, left.discriminator)
+            .cmp(&(right.address, right.file.as_str(), right.line, right.column, right.discriminator))
+    });
+    source_lines.dedup();
     if file.format() == object::BinaryFormat::MachO {
         let remaining = MAX_FUNCTION_SYMBOLS.saturating_sub(function_symbols.len());
         if remaining > 0 {
@@ -2388,6 +2484,7 @@ pub fn disassemble_binary_bytes(
         functions,
         indirect_control_flow_sites,
         jump_tables,
+        source_lines,
         decoded_instructions,
         limitations,
     })
@@ -2396,6 +2493,23 @@ pub fn disassemble_binary_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joins_dwarf_source_paths_without_corrupting_absolute_paths() {
+        assert_eq!(
+            join_dwarf_source_path(Some("/workspace/project"), "src/main.rs"),
+            "/workspace/project/src/main.rs"
+        );
+        assert_eq!(
+            join_dwarf_source_path(Some("C:\\project"), "src\\main.rs"),
+            "C:\\project/src\\main.rs"
+        );
+        assert_eq!(
+            join_dwarf_source_path(Some("/ignored"), "/generated/file.rs"),
+            "/generated/file.rs"
+        );
+        assert_eq!(join_dwarf_source_path(None, "main.rs"), "main.rs");
+    }
 
     #[test]
     fn decodes_x86_64_instructions_and_direct_branch_targets() {

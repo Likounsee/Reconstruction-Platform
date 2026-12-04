@@ -121,5 +121,6 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Recover stripped Mach-O function entry addresses from `LC_FUNCTION_STARTS` ULEB128 deltas.
 - [ ] Resolve ARM register-indirect branches, jump tables and all ARM/Thumb interworking paths.
 - [x] Extract named `DW_TAG_subprogram` / `DW_TAG_inlined_subroutine` DIEs and their address ranges from bounded DWARF `.debug_info` parsing.
-- [ ] Extract source-line mappings from DWARF `.debug_line`; support compressed/split DWARF and cross-unit name references.
+- [x] Extract bounded source-line mappings (address, file, line, column, discriminator and statement flag) from DWARF `.debug_line`.
+- [ ] Support compressed/split DWARF and cross-unit name references.
 - [ ] Parse Mach-O compact unwind records and enumerate universal/fat Mach-O slices.
