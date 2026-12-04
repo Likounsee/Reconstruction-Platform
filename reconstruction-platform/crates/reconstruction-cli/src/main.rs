@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BINARY_SIZE};
-use reconstruction_disassembly::disassemble_binary_with_dwarf_companion;
+use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
@@ -32,6 +32,9 @@ enum Command {
         /// Optional matching DWARF split companion (.dwo or .dwp).
         #[arg(long)]
         dwarf_companion: Option<PathBuf>,
+        /// Optional supplementary DWARF object linked by .debug_sup or .gnu_debugaltlink.
+        #[arg(long)]
+        dwarf_supplementary: Option<PathBuf>,
         /// Maximum number of decoded instructions in the report.
         #[arg(long, default_value_t = 100_000)]
         max_instructions: usize,
@@ -269,10 +272,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let inspection = inspect_binary(path)?;
             print_json(&inspection)?;
         }
-        Command::DisassembleBinary { path, dwarf_companion, max_instructions } => {
-            let report = disassemble_binary_with_dwarf_companion(
+        Command::DisassembleBinary { path, dwarf_companion, dwarf_supplementary, max_instructions } => {
+            let report = disassemble_binary_with_dwarf_files(
                 path,
                 dwarf_companion.as_deref(),
+                dwarf_supplementary.as_deref(),
                 max_instructions,
             )?;
             print_json(&report)?;

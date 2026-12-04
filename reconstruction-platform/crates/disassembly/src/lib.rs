@@ -2280,10 +2280,10 @@ fn read_uleb128(data: &[u8], offset: &mut usize) -> Option<u64> {
         let byte = *data.get(*offset)?;
         *offset = offset.checked_add(1)?;
         let payload = u64::from(byte & 0x7f);
-        if shift == 63 && payload > 1 {
+        if payload > (u64::MAX >> shift) {
             return None;
         }
-        value |= payload.checked_shl(shift)?;
+        value |= payload << shift;
         if byte & 0x80 == 0 {
             return Some(value);
         }
@@ -3011,12 +3011,221 @@ fn canonical_dwarf_section_name(name: &str) -> Option<String> {
     (!suffix.is_empty()).then(|| format!(".debug_{suffix}"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DwarfSupInfo {
+    version: u16,
+    is_supplementary: bool,
+    filename: Vec<u8>,
+    checksum: Vec<u8>,
+}
+
+fn read_dwarf_sup_section(file: &object::File<'_>) -> Result<Option<Vec<u8>>, String> {
+    let mut result = None;
+    for section in file.sections() {
+        let Ok(name) = section.name() else { continue };
+        if canonical_dwarf_section_name(name).as_deref() != Some(".debug_sup") {
+            continue;
+        }
+        if result.is_some() {
+            return Err("ambiguous duplicate .debug_sup sections".to_owned());
+        }
+        let data = section.data()
+            .map_err(|error| format!("could not read .debug_sup: {error}"))?;
+        if data.len() > 64 * 1024 {
+            return Err(".debug_sup exceeds the 64 KiB metadata limit".to_owned());
+        }
+        result = Some(data.into_owned());
+    }
+    Ok(result)
+}
+
+fn read_dwarf_uleb128(data: &[u8], cursor: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let byte = *data.get(*cursor)?;
+        *cursor = cursor.checked_add(1)?;
+        let payload = u64::from(byte & 0x7f);
+        if shift == 63 && payload > 1 {
+            return None;
+        }
+        value |= payload.checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift = shift.checked_add(7)?;
+    }
+    None
+}
+
+fn parse_dwarf_sup(data: &[u8], endian: gimli::RunTimeEndian) -> Result<DwarfSupInfo, String> {
+    if data.len() < 4 {
+        return Err("truncated .debug_sup header".to_owned());
+    }
+    let version = match endian {
+        gimli::RunTimeEndian::Little => u16::from_le_bytes([data[0], data[1]]),
+        gimli::RunTimeEndian::Big => u16::from_be_bytes([data[0], data[1]]),
+    };
+    if version != 5 {
+        return Err(format!("unsupported .debug_sup version {version}"));
+    }
+    let is_supplementary = match data[2] {
+        0 => false,
+        1 => true,
+        value => return Err(format!("invalid .debug_sup is_supplementary value {value}")),
+    };
+    let filename_start = 3usize;
+    let filename_end = data[filename_start..]
+        .iter()
+        .position(|byte| *byte == 0)
+        .and_then(|offset| filename_start.checked_add(offset))
+        .ok_or_else(|| ".debug_sup filename is not NUL-terminated".to_owned())?;
+    let filename = data[filename_start..filename_end].to_vec();
+    let mut cursor = filename_end + 1;
+    let checksum_len = usize::try_from(read_dwarf_uleb128(data, &mut cursor)
+        .ok_or_else(|| "invalid .debug_sup checksum length".to_owned())?)
+        .map_err(|_| ".debug_sup checksum length exceeds addressable memory".to_owned())?;
+    let checksum_end = cursor.checked_add(checksum_len)
+        .ok_or_else(|| ".debug_sup checksum range overflow".to_owned())?;
+    if checksum_end != data.len() {
+        return Err(".debug_sup checksum is truncated or followed by unexpected bytes".to_owned());
+    }
+    Ok(DwarfSupInfo {
+        version,
+        is_supplementary,
+        filename,
+        checksum: data[cursor..checksum_end].to_vec(),
+    })
+}
+
+fn validate_dwarf_supplementary_link(
+    main_file: &object::File<'_>,
+    supplementary_file: &object::File<'_>,
+    endian: gimli::RunTimeEndian,
+) -> Result<(), String> {
+    if main_file.format() != supplementary_file.format() {
+        return Err("supplementary DWARF object has a different object format".to_owned());
+    }
+    if main_file.is_little_endian() != supplementary_file.is_little_endian() {
+        return Err("supplementary DWARF object has a different byte order".to_owned());
+    }
+    if main_file.is_64() != supplementary_file.is_64() {
+        return Err("supplementary DWARF object has a different address size".to_owned());
+    }
+
+    let mut linked = false;
+    if let Some(main_data) = read_dwarf_sup_section(main_file)? {
+        linked = true;
+        let main = parse_dwarf_sup(&main_data, endian)?;
+        if main.is_supplementary || main.filename.is_empty() || main.checksum.is_empty() {
+            return Err("main .debug_sup metadata does not identify a supplementary object and checksum".to_owned());
+        }
+        let supplementary_data = read_dwarf_sup_section(supplementary_file)?
+            .ok_or_else(|| "supplementary object is missing its .debug_sup identity section".to_owned())?;
+        let supplementary = parse_dwarf_sup(&supplementary_data, endian)?;
+        if !supplementary.is_supplementary || !supplementary.filename.is_empty() {
+            return Err("supplementary object's .debug_sup marker or filename is invalid".to_owned());
+        }
+        if main.checksum != supplementary.checksum {
+            return Err("supplementary .debug_sup checksum does not match the main object".to_owned());
+        }
+    }
+
+    if let Some((_, expected_build_id)) = main_file.gnu_debugaltlink()
+        .map_err(|error| format!("could not read .gnu_debugaltlink: {error}"))?
+    {
+        linked = true;
+        if expected_build_id.is_empty() {
+            return Err(".gnu_debugaltlink does not contain a build ID".to_owned());
+        }
+        let actual_build_id = supplementary_file.build_id()
+            .map_err(|error| format!("could not read supplementary build ID: {error}"))?
+            .ok_or_else(|| "supplementary object has no GNU build ID".to_owned())?;
+        if actual_build_id != expected_build_id {
+            return Err(".gnu_debugaltlink build ID does not match the supplied supplementary object".to_owned());
+        }
+    }
+
+    if !linked {
+        return Err("main object has neither .debug_sup nor .gnu_debugaltlink metadata".to_owned());
+    }
+    Ok(())
+}
+
+fn load_supplementary_dwarf_sections(
+    main_file: &object::File<'_>,
+    bytes: &[u8],
+    endian: gimli::RunTimeEndian,
+) -> Result<gimli::DwarfSections<Vec<u8>>, String> {
+    use gimli::DwarfSections;
+    const MAX_SUPPLEMENTARY_SIZE: usize = 512 * 1024 * 1024;
+    const MAX_SECTION_SIZE: usize = 64 * 1024 * 1024;
+    const MAX_TOTAL_SIZE: usize = 192 * 1024 * 1024;
+    const MAX_SECTIONS: usize = 32;
+
+    if bytes.len() > MAX_SUPPLEMENTARY_SIZE {
+        return Err(format!("supplementary object exceeds the {MAX_SUPPLEMENTARY_SIZE}-byte limit"));
+    }
+    let file = object::File::parse(bytes)
+        .map_err(|error| format!("could not parse supplementary DWARF object: {error}"))?;
+    validate_dwarf_supplementary_link(main_file, &file, endian)?;
+
+    let mut sections = std::collections::HashMap::<String, Vec<u8>>::new();
+    let mut total_size = 0usize;
+    let mut section_count = 0usize;
+    for section in file.sections() {
+        let Ok(raw_name) = section.name() else { continue };
+        let Some(name) = canonical_dwarf_section_name(raw_name) else { continue };
+        if name == ".debug_sup" {
+            continue;
+        }
+        if section_count >= MAX_SECTIONS {
+            return Err(format!("supplementary DWARF section count exceeds {MAX_SECTIONS}"));
+        }
+        section_count += 1;
+        if sections.contains_key(&name) {
+            return Err(format!("ambiguous duplicate supplementary DWARF section {name}"));
+        }
+        let compressed = section.compressed_data()
+            .map_err(|error| format!("could not inspect supplementary section {raw_name}: {error}"))?;
+        let declared_size = usize::try_from(compressed.uncompressed_size)
+            .map_err(|_| format!("supplementary section {raw_name} size is not addressable"))?;
+        let next_total = total_size.saturating_add(declared_size);
+        if declared_size > MAX_SECTION_SIZE || next_total > MAX_TOTAL_SIZE {
+            return Err(format!("supplementary section {raw_name} exceeds the DWARF parsing budget"));
+        }
+        let data = decompress_dwarf_section(compressed, MAX_SECTION_SIZE)
+            .map_err(|error| format!("could not decompress supplementary section {raw_name}: {error}"))?;
+        total_size = next_total;
+        sections.insert(name, data);
+    }
+    if !sections.contains_key(".debug_info") || !sections.contains_key(".debug_abbrev") {
+        return Err("supplementary object is missing .debug_info or .debug_abbrev".to_owned());
+    }
+    DwarfSections::load(|id| {
+        Ok::<Vec<u8>, gimli::Error>(sections.get(id.name()).cloned().unwrap_or_default())
+    }).map_err(|error| format!("could not initialize supplementary DWARF sections: {error}"))
+}
+
 fn collect_dwarf_function_candidates(
     file: &object::File<'_>,
     output: &mut Vec<FunctionCandidate>,
     source_lines: &mut Vec<SourceLineMapping>,
     limitations: &mut Vec<String>,
     dwarf_companion: Option<&[u8]>,
+) {
+    collect_dwarf_function_candidates_with_sup(
+        file, output, source_lines, limitations, dwarf_companion, None,
+    );
+}
+
+fn collect_dwarf_function_candidates_with_sup(
+    file: &object::File<'_>,
+    output: &mut Vec<FunctionCandidate>,
+    source_lines: &mut Vec<SourceLineMapping>,
+    limitations: &mut Vec<String>,
+    dwarf_companion: Option<&[u8]>,
+    dwarf_supplementary: Option<&[u8]>,
 ) {
     use gimli::{ColumnType, DwarfSections, EndianSlice};
 
@@ -3129,7 +3338,20 @@ fn collect_dwarf_function_candidates(
             return;
         }
     };
-    let dwarf = owned_dwarf.borrow(|section| EndianSlice::new(section, endian));
+    let mut dwarf = owned_dwarf.borrow(|section| EndianSlice::new(section, endian));
+    let owned_sup_dwarf = dwarf_supplementary.and_then(|bytes| {
+        match load_supplementary_dwarf_sections(file, bytes, endian) {
+            Ok(sections) => Some(sections),
+            Err(error) => {
+                limitations.push(format!("ignored supplementary DWARF object: {error}"));
+                None
+            }
+        }
+    });
+    if let Some(sections) = owned_sup_dwarf.as_ref() {
+        let mut supplementary = sections.borrow(|section| EndianSlice::new(section, endian));
+        dwarf.set_sup(supplementary);
+    }
 
     let mut units = dwarf.units();
     let mut unit_count = 0usize;
@@ -3658,6 +3880,16 @@ pub fn disassemble_binary_with_dwarf_companion(
     dwarf_companion: Option<&Path>,
     max_instructions: usize,
 ) -> Result<DisassemblyReport, DisassemblyError> {
+    disassemble_binary_with_dwarf_files(path, dwarf_companion, None, max_instructions)
+}
+
+/// Disassemble a binary with optional split-DWARF and supplementary-object files.
+pub fn disassemble_binary_with_dwarf_files(
+    path: impl AsRef<Path>,
+    dwarf_companion: Option<&Path>,
+    dwarf_supplementary: Option<&Path>,
+    max_instructions: usize,
+) -> Result<DisassemblyReport, DisassemblyError> {
     let path = path.as_ref();
     let read_bounded = |input: &Path| -> Result<Vec<u8>, DisassemblyError> {
         let metadata = fs::metadata(input)?;
@@ -3680,10 +3912,12 @@ pub fn disassemble_binary_with_dwarf_companion(
     };
     let bytes = read_bounded(path)?;
     let companion_bytes = dwarf_companion.map(read_bounded).transpose()?;
-    disassemble_binary_bytes_with_dwarf_companion(
+    let supplementary_bytes = dwarf_supplementary.map(read_bounded).transpose()?;
+    disassemble_binary_bytes_with_dwarf_files(
         path.display().to_string(),
         &bytes,
         companion_bytes.as_deref(),
+        supplementary_bytes.as_deref(),
         max_instructions,
     )
 }
@@ -3703,6 +3937,19 @@ pub fn disassemble_binary_bytes_with_dwarf_companion(
     display_path: impl Into<String>,
     bytes: &[u8],
     dwarf_companion: Option<&[u8]>,
+    max_instructions: usize,
+) -> Result<DisassemblyReport, DisassemblyError> {
+    disassemble_binary_bytes_with_dwarf_files(
+        display_path, bytes, dwarf_companion, None, max_instructions,
+    )
+}
+
+/// Disassemble a binary with optional split-DWARF and supplementary DWARF data.
+pub fn disassemble_binary_bytes_with_dwarf_files(
+    display_path: impl Into<String>,
+    bytes: &[u8],
+    dwarf_companion: Option<&[u8]>,
+    dwarf_supplementary: Option<&[u8]>,
     max_instructions: usize,
 ) -> Result<DisassemblyReport, DisassemblyError> {
     if bytes.len() as u64 > MAX_BINARY_SIZE {
@@ -3748,6 +3995,7 @@ pub fn disassemble_binary_bytes_with_dwarf_companion(
                 slice_path,
                 slice_bytes,
                 dwarf_companion,
+                dwarf_supplementary,
                 slice_budget,
             ) {
                 Ok(report) => {
@@ -3865,12 +4113,13 @@ pub fn disassemble_binary_bytes_with_dwarf_companion(
     collect_pe_runtime_functions(&file, &mut function_symbols, &mut limitations);
     collect_eh_frame_functions(&file, &mut function_symbols, &mut limitations);
     let mut source_lines = Vec::new();
-    collect_dwarf_function_candidates(
+    collect_dwarf_function_candidates_with_sup(
         &file,
         &mut function_symbols,
         &mut source_lines,
         &mut limitations,
         dwarf_companion,
+        dwarf_supplementary,
     );
     source_lines.sort_by(|left, right| {
         (left.address, left.file.as_str(), left.line, left.column, left.discriminator)
@@ -4550,6 +4799,115 @@ mod tests {
         elf.extend_from_slice(&section_headers);
         put_u64(&mut elf, 40, section_header_offset as u64);
         elf
+    }
+
+    fn build_supplementary_dwarf_fixture(
+        main_checksum: [u8; 4],
+        supplementary_checksum: [u8; 4],
+    ) -> (Vec<u8>, Vec<u8>) {
+        fn dwarf5_unit(body: &[u8]) -> Vec<u8> {
+            let mut info = vec![0; 4];
+            info.extend_from_slice(&5u16.to_le_bytes());
+            info.push(1); // DW_UT_compile
+            info.push(8); // address size
+            info.extend_from_slice(&0u32.to_le_bytes()); // abbrev offset
+            info.extend_from_slice(body);
+            let length = (info.len() - 4) as u32;
+            info[0..4].copy_from_slice(&length.to_le_bytes());
+            info
+        }
+        fn debug_sup(is_supplementary: bool, filename: &[u8], checksum: [u8; 4]) -> Vec<u8> {
+            let mut data = Vec::new();
+            data.extend_from_slice(&5u16.to_le_bytes());
+            data.push(u8::from(is_supplementary));
+            data.extend_from_slice(filename);
+            data.push(0);
+            data.push(checksum.len() as u8); // ULEB128 checksum length
+            data.extend_from_slice(&checksum);
+            data
+        }
+
+        let mut main_body = vec![1, 2];
+        main_body.extend_from_slice(&13u32.to_le_bytes()); // supplementary DIE offset
+        main_body.extend_from_slice(&0x401000u64.to_le_bytes());
+        main_body.extend_from_slice(&16u32.to_le_bytes());
+        main_body.push(0);
+        let main_info = dwarf5_unit(&main_body);
+        let main_abbrev = vec![
+            1, 0x11, 1, 0, 0,
+            2, 0x2e, 0, 0x47, 0x1c, 0x11, 0x01, 0x12, 0x06, 0, 0,
+            0,
+        ];
+
+        let mut supplementary_body = vec![1, 3];
+        supplementary_body.extend_from_slice(b"supplementary_cross_unit_target\0");
+        supplementary_body.push(0);
+        let supplementary_info = dwarf5_unit(&supplementary_body);
+        let supplementary_abbrev = vec![
+            1, 0x11, 1, 0, 0,
+            3, 0x2e, 0, 0x03, 0x08, 0, 0,
+            0,
+        ];
+
+        let main = build_elf64_with_sections(
+            vec![
+                (".text", 1, 6, 0x401000, vec![0x90; 16], 16),
+                (".debug_info", 1, 0, 0, main_info, 1),
+                (".debug_abbrev", 1, 0, 0, main_abbrev, 1),
+                (".debug_sup", 1, 0, 0, debug_sup(false, b"supplementary.o", main_checksum), 1),
+            ],
+            0x401000,
+        );
+        let supplementary = build_elf64_with_sections(
+            vec![
+                (".debug_info", 1, 0, 0, supplementary_info, 1),
+                (".debug_abbrev", 1, 0, 0, supplementary_abbrev, 1),
+                (".debug_sup", 1, 0, 0, debug_sup(true, b"", supplementary_checksum), 1),
+            ],
+            0,
+        );
+        (main, supplementary)
+    }
+
+    #[test]
+    fn resolves_dwarf5_supplementary_reference_with_matching_debug_sup_identity() {
+        let checksum = *b"SUP1";
+        let (main, supplementary) = build_supplementary_dwarf_fixture(checksum, checksum);
+        let report = disassemble_binary_bytes_with_dwarf_files(
+            "supplementary.elf",
+            &main,
+            None,
+            Some(&supplementary),
+            64,
+        ).expect("supplementary DWARF fixture");
+        assert!(
+            report.functions.iter().any(|function| {
+                function.name == "supplementary_cross_unit_target"
+                    && function.address == 0x401000
+                    && function.declared_size == Some(16)
+            }),
+            "supplementary function name was not resolved: {:?}; limitations: {:?}",
+            report.functions,
+            report.limitations,
+        );
+    }
+
+    #[test]
+    fn rejects_supplementary_dwarf_with_mismatched_debug_sup_checksum() {
+        let (main, supplementary) = build_supplementary_dwarf_fixture(*b"MAIN", *b"DIFF");
+        let report = disassemble_binary_bytes_with_dwarf_files(
+            "supplementary-mismatch.elf",
+            &main,
+            None,
+            Some(&supplementary),
+            64,
+        ).expect("main executable remains analyzable");
+        assert!(report.limitations.iter().any(|message| {
+            message.contains("supplementary .debug_sup checksum does not match")
+        }));
+        assert!(!report.functions.iter().any(|function| {
+            function.name == "supplementary_cross_unit_target"
+        }));
     }
 
     #[test]

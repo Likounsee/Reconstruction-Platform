@@ -138,7 +138,8 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Add a valid `.dwp` package end-to-end fixture that verifies DWO-ID matching and function/range recovery.
 - [x] Merge source-line mappings from matching split `.dwo`/`.dwp` units under a bounded row budget.
 - [x] Resolve DWARF `DW_FORM_ref_addr` cross-compilation-unit references used by `DW_AT_abstract_origin` and `DW_AT_specification`, with bounded unit iteration and offset validation.
-- [ ] Load supplementary DWARF objects through `.debug_sup` / `.gnu_debugaltlink`, validate their identity/checksum, resolve supplementary references and validate split-DWARF recovery against broader real-world `.dwp` packages.
+- [x] Load explicitly supplied supplementary DWARF objects through `.debug_sup` / `.gnu_debugaltlink`, validate the reciprocal marker/checksum or GNU build ID plus object format, byte order and address size, and resolve `DW_FORM_ref_sup4` / `DW_FORM_ref_sup8` references.
+- [ ] Validate split-DWARF recovery against broader real-world `.dwp` packages and extend supplementary coverage to additional reference forms and malformed metadata cases.
 - [x] Parse Mach-O compact-unwind regular and compressed second-level pages to recover bounded function-entry candidates.
 - [x] Parse Mach-O FAT/FAT64 architecture tables, validate slice ranges/alignment/overlap, and disassemble each supported slice independently.
 - [ ] Decode compact-unwind register encodings, personalities and LSDA semantics; support additional Mach-O endian/architecture variants and real-world universal-binary corpus validation.
