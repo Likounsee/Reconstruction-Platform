@@ -2182,7 +2182,7 @@ mod tests {
         let mut data = vec![0u8; 0x600];
         data[0..2].copy_from_slice(b"MZ");
         data[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        data[0x80..0x84].copy_from_slice(b"PE\\0\\0");
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
         let coff = 0x84;
         data[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
         data[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
@@ -2199,7 +2199,7 @@ mod tests {
             .copy_from_slice(&64u32.to_le_bytes());
 
         let section = optional + 0xF0;
-        data[section..section + 8].copy_from_slice(b".idata\\0\\0");
+        data[section..section + 8].copy_from_slice(b".idata\0\0");
         data[section + 8..section + 12].copy_from_slice(&0x200u32.to_le_bytes());
         data[section + 12..section + 16].copy_from_slice(&0x2000u32.to_le_bytes());
         data[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
@@ -2210,10 +2210,10 @@ mod tests {
         data[0x484..0x488].copy_from_slice(&0x20A0u32.to_le_bytes());
         data[0x48C..0x490].copy_from_slice(&0x20B0u32.to_le_bytes());
         data[0x490..0x494].copy_from_slice(&0x20C0u32.to_le_bytes());
-        data[0x4A0..0x4AD].copy_from_slice(b"DELAY.dll\\0");
+        data[0x4A0..0x4AA].copy_from_slice(b"DELAY.dll\0");
         data[0x4C0..0x4C8].copy_from_slice(&0x20D0u64.to_le_bytes());
         data[0x4D0..0x4D2].copy_from_slice(&0u16.to_le_bytes());
-        data[0x4D2..0x4D9].copy_from_slice(b"Delayed\\0");
+        data[0x4D2..0x4DA].copy_from_slice(b"Delayed\0");
 
         let evidence = collect_pe_iat_evidence(&data, 0x1400_0000);
         let delay = evidence.iter().find(|entry| entry.source == "pe_delay_import_address_table")
