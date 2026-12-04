@@ -1938,7 +1938,7 @@ mod tests {
 
     #[test]
     fn indexed_indirect_branch_metadata_is_preserved_by_x86_decoder() {
-        // jmp qword ptr [rip + 0x10 + rax*8]
+        // jmp qword ptr [rax*8 + 0x10] (SIB without a base register)
         let code = [0xFF, 0x24, 0xC5, 0x10, 0x00, 0x00, 0x00];
         let (instructions, truncated, _) = decode_x86_recursive(64, &code, 0x1000, 10);
         assert!(!truncated);
@@ -1946,8 +1946,9 @@ mod tests {
         assert_eq!(instructions[0].flow, "IndirectBranch");
         assert_eq!(instructions[0].memory_index_register.as_deref(), Some("RAX"));
         assert_eq!(instructions[0].memory_index_scale, Some(8));
-        assert_eq!(instructions[0].memory_base_register.as_deref(), Some("RIP"));
-        assert_eq!(instructions[0].memory_reference_address, Some(0x1017));
+        assert_eq!(instructions[0].memory_base_register, None);
+        assert_eq!(instructions[0].memory_reference_address, None);
+        assert_eq!(instructions[0].memory_displacement, Some(0x10));
     }
 
     #[test]
