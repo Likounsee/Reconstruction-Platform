@@ -980,6 +980,105 @@ fn collect_pe_iat_evidence(data: &[u8], image_base: u64) -> Vec<RelocationEviden
         }
     }
 
+    // Delay-load descriptors use a distinct directory and may encode fields
+    // either as RVAs (attribute bit 0) or as legacy VAs.
+    if directory_count > 13 {
+        if let (Some(delay_rva), Some(delay_size)) = (
+            read_pe_u32(data, optional_offset.saturating_add(directory_offset + 13 * 8)),
+            read_pe_u32(data, optional_offset.saturating_add(directory_offset + 13 * 8 + 4)),
+        ) {
+            if delay_rva != 0 && delay_size >= 32 {
+                if let Some(delay_offset) =
+                    pe_rva_to_file_offset(delay_rva, headers_size, &sections)
+                {
+                    let delay_count = (usize::try_from(delay_size).unwrap_or(usize::MAX) / 32)
+                        .min(MAX_IMPORT_DESCRIPTORS);
+                    for descriptor_index in 0..delay_count {
+                        if import_count >= MAX_IMPORTS {
+                            break;
+                        }
+                        let descriptor = delay_offset.saturating_add(descriptor_index.saturating_mul(32));
+                        let (Some(attributes), Some(name_field), Some(iat_field), Some(int_field)) = (
+                            read_pe_u32(data, descriptor),
+                            read_pe_u32(data, descriptor.saturating_add(4)),
+                            read_pe_u32(data, descriptor.saturating_add(12)),
+                            read_pe_u32(data, descriptor.saturating_add(16)),
+                        ) else {
+                            break;
+                        };
+                        if attributes == 0 && name_field == 0 && iat_field == 0 && int_field == 0 {
+                            break;
+                        }
+                        let rva_based = attributes & 1 != 0;
+                        let field_to_rva = |value: u32| -> Option<u32> {
+                            if value == 0 {
+                                return Some(0);
+                            }
+                            if rva_based {
+                                Some(value)
+                            } else {
+                                u32::try_from(u64::from(value).checked_sub(image_base)?).ok()
+                            }
+                        };
+                        let (Some(name_rva), Some(iat_rva), Some(int_rva)) = (
+                            field_to_rva(name_field),
+                            field_to_rva(iat_field),
+                            field_to_rva(int_field),
+                        ) else {
+                            continue;
+                        };
+                        if name_rva == 0 || iat_rva == 0 {
+                            continue;
+                        }
+                        let Some(name_offset) = pe_rva_to_file_offset(name_rva, headers_size, &sections) else {
+                            continue;
+                        };
+                        let Some(library) = read_pe_c_string(data, name_offset, 512) else {
+                            continue;
+                        };
+                        let lookup_rva = if int_rva != 0 { int_rva } else { iat_rva };
+                        for index in 0..MAX_IMPORTS.saturating_sub(import_count) {
+                            let Some(index_bytes) = index.checked_mul(thunk_size) else { break };
+                            let Some(lookup_entry_rva) = lookup_rva.checked_add(index_bytes as u32) else { break };
+                            let Some(lookup_offset) = pe_rva_to_file_offset(lookup_entry_rva, headers_size, &sections) else { break };
+                            let thunk = if is_pe64 {
+                                let Some(value) = read_pe_u64(data, lookup_offset) else { break };
+                                value
+                            } else {
+                                let Some(value) = read_pe_u32(data, lookup_offset) else { break };
+                                u64::from(value)
+                            };
+                            if thunk == 0 {
+                                break;
+                            }
+                            let symbol = if thunk & ordinal_flag != 0 {
+                                format!("#{ordinal}", ordinal = thunk & ordinal_mask)
+                            } else {
+                                let Ok(hint_name_rva) = u32::try_from(thunk & !ordinal_flag) else { break };
+                                let Some(hint_name_offset) = pe_rva_to_file_offset(hint_name_rva, headers_size, &sections) else {
+                                    // Bound delay-IAT entries are VAs, not import-name RVAs.
+                                    break;
+                                };
+                                let Some(symbol_name) = read_pe_c_string(data, hint_name_offset.saturating_add(2), 1024) else { break };
+                                symbol_name
+                            };
+                            let Some(slot_rva) = iat_rva.checked_add(index_bytes as u32) else { break };
+                            let Some(slot_address) = image_base.checked_add(u64::from(slot_rva)) else { break };
+                            evidence.push(RelocationEvidence {
+                                address: slot_address,
+                                kind: "DelayImportAddressTable".to_owned(),
+                                target_symbol: Some(format!("{library}!{symbol}")),
+                                target_address: None,
+                                source: "pe_delay_import_address_table".to_owned(),
+                            });
+                            import_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     evidence
 }
 
