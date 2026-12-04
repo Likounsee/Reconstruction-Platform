@@ -1823,7 +1823,10 @@ fn dwarf_entry_name<R: gimli::Reader>(
             continue;
         };
         if let Ok(name) = dwarf.attr_string(unit, value) {
-            let name = name.to_string_lossy().into_owned();
+            let Ok(name) = name.to_string_lossy() else {
+                continue;
+            };
+            let name = name.into_owned();
             if !name.is_empty() {
                 return Some(name);
             }
@@ -1854,7 +1857,7 @@ fn collect_dwarf_function_candidates(
     output: &mut Vec<FunctionCandidate>,
     limitations: &mut Vec<String>,
 ) {
-    use gimli::{Dwarf, EndianSlice, Reader, SectionId};
+    use gimli::{Dwarf, EndianSlice, SectionId};
 
     if !matches!(file.format(), object::BinaryFormat::Elf | object::BinaryFormat::MachO) {
         return;
