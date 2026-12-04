@@ -3034,7 +3034,7 @@ fn read_dwarf_sup_section(file: &object::File<'_>) -> Result<Option<Vec<u8>>, St
         if data.len() > 64 * 1024 {
             return Err(".debug_sup exceeds the 64 KiB metadata limit".to_owned());
         }
-        result = Some(data.into_owned());
+        result = Some(data.to_owned());
     }
     Ok(result)
 }
@@ -3046,10 +3046,10 @@ fn read_dwarf_uleb128(data: &[u8], cursor: &mut usize) -> Option<u64> {
         let byte = *data.get(*cursor)?;
         *cursor = cursor.checked_add(1)?;
         let payload = u64::from(byte & 0x7f);
-        if shift == 63 && payload > 1 {
+        if payload > (u64::MAX >> shift) {
             return None;
         }
-        value |= payload.checked_shl(shift)?;
+        value |= payload << shift;
         if byte & 0x80 == 0 {
             return Some(value);
         }
@@ -3991,7 +3991,7 @@ pub fn disassemble_binary_bytes_with_dwarf_files(
                 continue;
             }
 
-            match disassemble_binary_bytes_with_dwarf_companion(
+            match disassemble_binary_bytes_with_dwarf_files(
                 slice_path,
                 slice_bytes,
                 dwarf_companion,
