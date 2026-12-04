@@ -4433,6 +4433,7 @@ mod tests {
 
         let mut split_die = vec![1];
         split_die.extend_from_slice(&dwo_id.to_le_bytes());
+        split_die.extend_from_slice(&0u32.to_le_bytes()); // DW_AT_stmt_list in .debug_line.dwo
         split_die.extend_from_slice(&0u32.to_le_bytes()); // CU name in .debug_str.dwo
         split_die.push(2);
         split_die.extend_from_slice(&7u32.to_le_bytes()); // function name
@@ -4441,11 +4442,36 @@ mod tests {
         split_die.push(0); // end of children
         let split_info = info_unit(&split_die);
         let split_abbrev = vec![
-            1, 0x11, 1, 0xb1, 0x42, 0x07, 0x03, 0x0e, 0, 0,
+            1, 0x11, 1, 0xb1, 0x42, 0x07, 0x10, 0x17, 0x03, 0x0e, 0, 0,
             2, 0x2e, 0, 0x03, 0x0e, 0x11, 0x01, 0x12, 0x06, 0, 0,
             0,
         ];
         let split_str = b"unit.c\0split_function\0".to_vec();
+
+        // DWARF 4 line table belonging to the split unit, not its skeleton.
+        let mut split_line = Vec::new();
+        split_line.extend_from_slice(&[0; 4]);
+        split_line.extend_from_slice(&4u16.to_le_bytes());
+        split_line.extend_from_slice(&[0; 4]); // header_length, patched below
+        let header_start = split_line.len();
+        split_line.extend_from_slice(&[
+            1, 1, 1, 0xfb, 14, 13,
+            0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1,
+            0, // empty include_directories list
+        ]);
+        split_line.extend_from_slice(b"split.c\0");
+        split_line.extend_from_slice(&[0, 0, 0]); // directory index, mtime, file size
+        split_line.push(0); // end of file table
+        let header_length = (split_line.len() - header_start) as u32;
+        split_line[6..10].copy_from_slice(&header_length.to_le_bytes());
+        // Emit rows at 0x401004 / line 1 and 0x401008 / line 7.
+        split_line.extend_from_slice(&[0, 9, 2]);
+        split_line.extend_from_slice(&0x401004u64.to_le_bytes());
+        split_line.push(1);
+        split_line.extend_from_slice(&[2, 4, 3, 6, 1]);
+        split_line.extend_from_slice(&[0, 1, 1]);
+        let line_length = (split_line.len() - 4) as u32;
+        split_line[0..4].copy_from_slice(&line_length.to_le_bytes());
 
         let parent = build_elf64_with_sections(
             vec![
@@ -4460,6 +4486,7 @@ mod tests {
                 (".debug_info.dwo", 1, 0, 0, split_info, 1),
                 (".debug_abbrev.dwo", 1, 0, 0, split_abbrev, 1),
                 (".debug_str.dwo", 1, 0, 0, split_str, 1),
+                (".debug_line.dwo", 1, 0, 0, split_line, 1),
             ],
             0,
         );
@@ -4534,6 +4561,31 @@ mod tests {
             }),
             "DWP split function not recovered; candidates: {functions:?}; limitations: {limitations:?}"
         );
+    }
+
+    #[test]
+    fn matching_dwo_companion_merges_split_source_line_mappings() {
+        let (parent, companion) = build_split_dwarf_fixture(0x1122_3344_5566_7788);
+        let file = object::File::parse(parent.as_slice()).expect("synthetic skeleton ELF");
+        let mut functions = Vec::new();
+        let mut source_lines = Vec::new();
+        let mut limitations = Vec::new();
+
+        collect_dwarf_function_candidates(
+            &file,
+            &mut functions,
+            &mut source_lines,
+            &mut limitations,
+            Some(&companion),
+        );
+
+        assert_eq!(source_lines.len(), 2, "split line rows missing; limitations: {limitations:?}");
+        assert_eq!(source_lines[0].address, 0x401004);
+        assert_eq!(source_lines[0].file, "split.c");
+        assert_eq!(source_lines[0].line, 1);
+        assert_eq!(source_lines[1].address, 0x401008);
+        assert_eq!(source_lines[1].file, "split.c");
+        assert_eq!(source_lines[1].line, 7);
     }
 
     #[test]
