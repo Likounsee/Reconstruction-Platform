@@ -1172,7 +1172,7 @@ fn decode_armv7_recursive(
             address,
             thumb,
             0,
-            &mut BTreeSet::new(),
+            &mut std::collections::HashSet::new(),
         ) else {
             continue;
         };
