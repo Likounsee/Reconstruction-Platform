@@ -3373,7 +3373,8 @@ mod tests {
         assert_eq!(thumb_table_index_bound(&unguarded, 2, "r0"), None);
     }
 
-    fn build_elf_with_dwarf_line_table(compressed_gnu: bool) -> Vec<u8> {
+    // 0 = uncompressed, 1 = GNU .zdebug_line, 2 = ELF SHF_COMPRESSED/ZLIB, 3 = ELF SHF_COMPRESSED/ZSTD.
+    fn build_elf_with_dwarf_line_table(compression: u8) -> Vec<u8> {
         fn put_u16(data: &mut [u8], offset: usize, value: u16) {
             data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
         }
@@ -3443,20 +3444,44 @@ mod tests {
 
         let debug_str = b"/workspace\0main.c\0".to_vec();
         let text = vec![0x90; 16];
-        let (debug_line_name, debug_line_data) = if compressed_gnu {
-            use std::io::Write;
-            let mut encoder = flate2::write::ZlibEncoder::new(
-                Vec::new(),
-                flate2::Compression::default(),
-            );
-            encoder.write_all(&debug_line).expect("write zlib fixture");
-            let compressed = encoder.finish().expect("finish zlib fixture");
-            let mut gnu_data = b"ZLIB".to_vec();
-            gnu_data.extend_from_slice(&(debug_line.len() as u64).to_be_bytes());
-            gnu_data.extend_from_slice(&compressed);
-            (".zdebug_line", gnu_data)
-        } else {
-            (".debug_line", debug_line)
+        let (debug_line_name, debug_line_data, debug_line_flags) = match compression {
+            0 => (".debug_line", debug_line, 0),
+            1 => {
+                use std::io::Write;
+                let mut encoder = flate2::write::ZlibEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::default(),
+                );
+                encoder.write_all(&debug_line).expect("write GNU zlib fixture");
+                let compressed = encoder.finish().expect("finish GNU zlib fixture");
+                let mut gnu_data = b"ZLIB".to_vec();
+                gnu_data.extend_from_slice(&(debug_line.len() as u64).to_be_bytes());
+                gnu_data.extend_from_slice(&compressed);
+                (".zdebug_line", gnu_data, 0)
+            }
+            2 | 3 => {
+                use std::io::Write;
+                let compressed = if compression == 2 {
+                    let mut encoder = flate2::write::ZlibEncoder::new(
+                        Vec::new(),
+                        flate2::Compression::default(),
+                    );
+                    encoder.write_all(&debug_line).expect("write ELF zlib fixture");
+                    encoder.finish().expect("finish ELF zlib fixture")
+                } else {
+                    zstd::stream::encode_all(debug_line.as_slice(), 1)
+                        .expect("finish ELF zstandard fixture")
+                };
+                // Elf64_Chdr: ch_type, ch_reserved, ch_size, ch_addralign.
+                let mut elf_data = Vec::with_capacity(24 + compressed.len());
+                elf_data.extend_from_slice(&(if compression == 2 { 1u32 } else { 2u32 }).to_le_bytes());
+                elf_data.extend_from_slice(&0u32.to_le_bytes());
+                elf_data.extend_from_slice(&(debug_line.len() as u64).to_le_bytes());
+                elf_data.extend_from_slice(&1u64.to_le_bytes());
+                elf_data.extend_from_slice(&compressed);
+                (".debug_line", elf_data, 0x800)
+            }
+            _ => panic!("unknown DWARF fixture compression mode"),
         };
         let mut shstrtab = vec![0];
         let names = [".text", ".debug_info", ".debug_abbrev", debug_line_name, ".debug_str", ".shstrtab"];
@@ -3514,7 +3539,7 @@ mod tests {
 
     #[test]
     fn extracts_source_line_mappings_from_gnu_zlib_compressed_elf_dwarf() {
-        let bytes = build_elf_with_dwarf_line_table(true);
+        let bytes = build_elf_with_dwarf_line_table(1);
         let file = object::File::parse(bytes.as_slice()).expect("synthetic compressed ELF executable");
         assert!(file.section_by_name(".zdebug_line").is_some());
 
@@ -3536,8 +3561,56 @@ mod tests {
     }
 
     #[test]
+    fn extracts_source_line_mappings_from_elf_shf_compressed_zlib_dwarf() {
+        let bytes = build_elf_with_dwarf_line_table(2);
+        let file = object::File::parse(bytes.as_slice()).expect("synthetic SHF_COMPRESSED ELF executable");
+        let section = file.section_by_name(".debug_line").expect("compressed debug_line section");
+        assert!(matches!(section.flags(), Ok(object::SectionFlags::Elf { sh_flags: 0x800 })));
+
+        let mut functions = Vec::new();
+        let mut source_lines = Vec::new();
+        let mut limitations = Vec::new();
+        collect_dwarf_function_candidates(
+            &file,
+            &mut functions,
+            &mut source_lines,
+            &mut limitations,
+        );
+
+        assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
+        assert_eq!(source_lines[0].address, 0x401000);
+        assert_eq!(source_lines[0].file, "/workspace/main.c");
+        assert_eq!(source_lines[1].address, 0x401004);
+        assert_eq!(source_lines[1].line, 4);
+    }
+
+    #[test]
+    fn extracts_source_line_mappings_from_elf_shf_compressed_zstandard_dwarf() {
+        let bytes = build_elf_with_dwarf_line_table(3);
+        let file = object::File::parse(bytes.as_slice()).expect("synthetic SHF_COMPRESSED ELF executable");
+        let section = file.section_by_name(".debug_line").expect("compressed debug_line section");
+        assert_eq!(section.flags(), object::SectionFlags::Elf { sh_flags: 0x800 });
+
+        let mut functions = Vec::new();
+        let mut source_lines = Vec::new();
+        let mut limitations = Vec::new();
+        collect_dwarf_function_candidates(
+            &file,
+            &mut functions,
+            &mut source_lines,
+            &mut limitations,
+        );
+
+        assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
+        assert_eq!(source_lines[0].address, 0x401000);
+        assert_eq!(source_lines[0].file, "/workspace/main.c");
+        assert_eq!(source_lines[1].address, 0x401004);
+        assert_eq!(source_lines[1].line, 4);
+    }
+
+    #[test]
     fn extracts_source_line_mappings_from_a_real_elf_dwarf_line_table() {
-        let bytes = build_elf_with_dwarf_line_table(false);
+        let bytes = build_elf_with_dwarf_line_table(0);
         let file = object::File::parse(bytes.as_slice()).expect("synthetic ELF executable");
         assert_eq!(file.format(), object::BinaryFormat::Elf);
         assert!(file.section_by_name(".debug_info").is_some());
