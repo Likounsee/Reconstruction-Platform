@@ -3496,7 +3496,7 @@ mod tests {
             (".text", 1, 6, 0x401000, text, 16),
             (".debug_info", 1, 0, 0, debug_info, 1),
             (".debug_abbrev", 1, 0, 0, debug_abbrev.to_vec(), 1),
-            (debug_line_name, 1, 0, 0, debug_line_data, 1),
+            (debug_line_name, 1, debug_line_flags, 0, debug_line_data, 1),
             (".debug_str", 1, 0, 0, debug_str, 1),
             (".shstrtab", 3, 0, 0, shstrtab, 1),
         ];
@@ -3565,7 +3565,7 @@ mod tests {
         let bytes = build_elf_with_dwarf_line_table(2);
         let file = object::File::parse(bytes.as_slice()).expect("synthetic SHF_COMPRESSED ELF executable");
         let section = file.section_by_name(".debug_line").expect("compressed debug_line section");
-        assert!(matches!(section.flags(), Ok(object::SectionFlags::Elf { sh_flags: 0x800 })));
+        assert!(matches!(section.flags(), object::SectionFlags::Elf { sh_flags: 0x800 }));
 
         let mut functions = Vec::new();
         let mut source_lines = Vec::new();
@@ -3639,7 +3639,7 @@ mod tests {
 
     #[test]
     fn extracts_dwarf_line_rows_even_when_function_candidate_budget_is_full() {
-        let bytes = build_elf_with_dwarf_line_table(false);
+        let bytes = build_elf_with_dwarf_line_table(0);
         let file = object::File::parse(bytes.as_slice()).expect("synthetic ELF executable");
         let mut functions = (0..MAX_FUNCTION_SYMBOLS)
             .map(|index| FunctionCandidate {
