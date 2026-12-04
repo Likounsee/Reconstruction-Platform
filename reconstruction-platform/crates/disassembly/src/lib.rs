@@ -4799,6 +4799,134 @@ mod tests {
     }
 
     #[test]
+    fn collects_non_pc_relative_a32_word_table_from_static_adr_base() {
+        let mut text = vec![0u8; 0x40];
+        text[0x10..0x14].copy_from_slice(&0x1010u32.to_le_bytes());
+        text[0x14..0x18].copy_from_slice(&0x1020u32.to_le_bytes());
+        let rodata = [
+            0x10, 0x10, 0x00, 0x00, // target 0x1010
+            0x20, 0x10, 0x00, 0x00, // target 0x1020
+        ];
+        let bytes = build_elf64_with_sections(
+            vec![
+                (".text", 1, 6, 0x1000, text, 4),
+                (".rodata", 1, 2, 0x2000, rodata.to_vec(), 4),
+            ],
+            0x1000,
+        );
+        let file = object::File::parse(bytes.as_slice()).expect("ELF fixture");
+        let code_sections = file.sections()
+            .filter(|section| section.kind() == SectionKind::Text)
+            .map(|section| (
+                section.name().unwrap_or("<unnamed>").to_owned(),
+                section.address(),
+                section.data().expect("text data"),
+            ))
+            .collect::<Vec<_>>();
+        let mut limitations = Vec::new();
+        let literal_sections =
+            collect_arm_literal_sections(&file, &code_sections, &mut limitations);
+
+        let mut instructions = vec![
+            test_instruction(0x1000, "cmp", "r0, #1", "Next"),
+            test_instruction(0x1004, "bhi", "0x1030", "ConditionalBranch"),
+            test_instruction(0x1008, "adr", "r1, #0x2000", "Next"),
+            test_instruction(0x100c, "ldr", "pc, [r1, r0, lsl #2]", "IndirectBranch"),
+        ];
+        for instruction in &mut instructions {
+            instruction.size = 4;
+        }
+        let function = DisassembledFunction {
+            name: "indexed_switch".to_owned(),
+            section: ".text".to_owned(),
+            address: 0x1000,
+            range_end: 0x1040,
+            declared_size: Some(0x40),
+            recovered_from: "test_fixture".to_owned(),
+            instructions,
+            basic_blocks: Vec::new(),
+            references: Vec::new(),
+            truncated: false,
+        };
+        let candidates = collect_jump_table_candidates(
+            &file,
+            &[function],
+            &code_sections,
+            &literal_sections,
+        );
+        let candidate = candidates.iter()
+            .find(|candidate| candidate.instruction_address == 0x100c)
+            .expect("non-PC-relative A32 table candidate");
+        assert_eq!(candidate.table_address, Some(0x2000));
+        assert_eq!(candidate.index_register, "r0");
+        assert_eq!(candidate.base_register.as_deref(), Some("r1"));
+        assert_eq!(candidate.entries.len(), 2);
+        assert_eq!(candidate.entries[0].target_address, 0x1010);
+        assert_eq!(candidate.entries[1].target_address, 0x1020);
+        assert_eq!(candidate.resolution, "resolved_entries");
+        assert!(limitations.is_empty());
+    }
+
+    #[test]
+    fn collects_a32_pc_relative_branch_table_from_function_instructions() {
+        let mut text = vec![0u8; 0x80];
+        text[0x40..0x44].copy_from_slice(&0xeaff_fff2u32.to_le_bytes()); // B 0x1010
+        text[0x44..0x48].copy_from_slice(&0xeaff_fff5u32.to_le_bytes()); // B 0x1020
+        let bytes = build_elf64_with_sections(
+            vec![(".text", 1, 6, 0x1000, text, 4)],
+            0x1000,
+        );
+        let file = object::File::parse(bytes.as_slice()).expect("ELF fixture");
+        let code_sections = file.sections()
+            .filter(|section| section.kind() == SectionKind::Text)
+            .map(|section| (
+                section.name().unwrap_or("<unnamed>").to_owned(),
+                section.address(),
+                section.data().expect("text data"),
+            ))
+            .collect::<Vec<_>>();
+        let literal_sections = code_sections
+            .iter()
+            .map(|(_, address, data)| (*address, *data))
+            .collect::<Vec<_>>();
+        let mut instructions = vec![
+            test_instruction(0x1030, "cmp", "r0, #1", "Next"),
+            test_instruction(0x1034, "bhi", "0x1070", "ConditionalBranch"),
+            test_instruction(0x1038, "add", "pc, pc, r0, lsl #2", "IndirectBranch"),
+        ];
+        for instruction in &mut instructions {
+            instruction.size = 4;
+        }
+        let function = DisassembledFunction {
+            name: "relative_switch".to_owned(),
+            section: ".text".to_owned(),
+            address: 0x1030,
+            range_end: 0x1050,
+            declared_size: Some(0x20),
+            recovered_from: "test_fixture".to_owned(),
+            instructions,
+            basic_blocks: Vec::new(),
+            references: Vec::new(),
+            truncated: false,
+        };
+        let candidates = collect_jump_table_candidates(
+            &file,
+            &[function],
+            &code_sections,
+            &literal_sections,
+        );
+        let candidate = candidates.iter()
+            .find(|candidate| candidate.instruction_address == 0x1038)
+            .expect("A32 branch-instruction table candidate");
+        assert_eq!(candidate.table_address, Some(0x1040));
+        assert_eq!(candidate.index_register, "r0");
+        assert_eq!(candidate.entries.len(), 2);
+        assert_eq!(candidate.entries[0].target_address, 0x1010);
+        assert_eq!(candidate.entries[1].target_address, 0x1020);
+        assert_eq!(candidate.resolution, "resolved_entries");
+    }
+
+    #[test]
     fn resolves_a32_indexed_word_table_from_an_adr_base_in_readonly_data() {
         let mut instructions = std::collections::BTreeMap::new();
         let mut adr = test_instruction(0x1000, "adr", "r1, #0x2000", "Next");
