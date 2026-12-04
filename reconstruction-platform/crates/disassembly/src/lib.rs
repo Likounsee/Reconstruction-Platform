@@ -2663,15 +2663,14 @@ mod tests {
     fn extracts_dwarf_line_rows_even_when_function_candidate_budget_is_full() {
         let bytes = build_elf_with_dwarf_line_table();
         let file = object::File::parse(bytes.as_slice()).expect("synthetic ELF executable");
-        let mut functions = vec![
-            FunctionCandidate {
+        let mut functions = (0..MAX_FUNCTION_SYMBOLS)
+            .map(|index| FunctionCandidate {
                 name: format!("<budget-{index}>"),
                 address: index as u64,
                 declared_size: Some(1),
                 recovered_from: "test".to_owned(),
-            };
-            MAX_FUNCTION_SYMBOLS
-        ];
+            })
+            .collect::<Vec<_>>();
         let mut source_lines = Vec::new();
         let mut limitations = Vec::new();
 
