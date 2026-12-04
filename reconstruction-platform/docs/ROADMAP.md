@@ -151,3 +151,5 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Reconnaître et résoudre les tables de saut A32 `LDR pc, [pc, Rn, LSL #2]` lorsque le registre d'index est borné par un `CMP` et une branche non signée proche ; valider chaque destination dans une section exécutable et préserver le bit d'interworking ARM/Thumb.
 
 - [x] Reconnaître les tables de branchement A32 `ADD pc, pc, Rm, LSL #2` et décoder uniquement les entrées `B` inconditionnelles bornées par un `CMP` et une garde non signée, avec validation des destinations exécutables.
+
+- [x] Résoudre les tables A32 `LDR pc, [Rn, Rm, LSL #2]` lorsque la base `Rn` est statiquement récupérable et que l'index `Rm` possède une borne explicite ; lire les entrées dans les sections de données bornées et valider les cibles exécutables.

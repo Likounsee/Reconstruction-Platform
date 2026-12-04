@@ -1911,6 +1911,38 @@ fn resolve_thumb_pc_relative_table(
     entries
 }
 
+fn a32_indexed_word_table(
+    instruction: &DisassembledInstruction,
+) -> Option<(String, String)> {
+    if instruction.flow != "IndirectBranch"
+        || !instruction.mnemonic.eq_ignore_ascii_case("ldr")
+    {
+        return None;
+    }
+    let operands = split_arm_operands(&instruction.operands);
+    if parse_arm_register(operands.first()?) != Some(15) {
+        return None;
+    }
+    let memory = operands.get(1)?.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let parts = split_arm_operands(memory);
+    if parts.len() != 3 {
+        return None;
+    }
+    let base_register = parse_arm_register(&parts[0])?;
+    if base_register == 15 {
+        return None;
+    }
+    let index_register = parse_arm_register(&parts[1])?;
+    let mut shift = parts[2].split_whitespace();
+    if !shift.next()?.eq_ignore_ascii_case("lsl")
+        || parse_arm_immediate(shift.next()?)? != 2
+        || shift.next().is_some()
+    {
+        return None;
+    }
+    Some((format!("r{base_register}"), format!("r{index_register}")))
+}
+
 fn a32_pc_relative_word_table(
     instruction: &DisassembledInstruction,
 ) -> Option<(String, u64)> {
@@ -2016,12 +2048,13 @@ fn resolve_a32_pc_relative_branch_table(
     entries
 }
 
-fn resolve_a32_pc_relative_word_table(
+fn resolve_a32_absolute_word_table(
+    literal_sections: &[(u64, &[u8])],
     code_sections: &[(String, u64, &[u8])],
     table_address: u64,
     count: usize,
 ) -> Vec<JumpTableEntry> {
-    let Some((_, section_address, section_data)) = code_sections.iter().find(|(_, base, data)| {
+    let Some((section_address, section_data)) = literal_sections.iter().find(|(base, data)| {
         table_address >= *base && table_address < base.saturating_add(data.len() as u64)
     }) else {
         return Vec::new();
@@ -2100,6 +2133,7 @@ fn collect_jump_table_candidates(
     file: &object::File<'_>,
     functions: &[DisassembledFunction],
     code_sections: &[(String, u64, &[u8])],
+    literal_sections: &[(u64, &[u8])],
 ) -> Vec<JumpTableCandidate> {
     let mut candidates = Vec::new();
     for function in functions {
@@ -2109,6 +2143,53 @@ fn collect_jump_table_candidates(
         for (instruction_index, instruction) in function.instructions.iter().enumerate() {
             let is_tbb = instruction.mnemonic.eq_ignore_ascii_case("tbb");
             let is_tbh = instruction.mnemonic.eq_ignore_ascii_case("tbh");
+            if let Some((base_register, index_register)) = a32_indexed_word_table(instruction) {
+                let bound = arm_table_index_bound(
+                    &function.instructions,
+                    instruction_index,
+                    &index_register,
+                );
+                let instruction_map = function.instructions
+                    .iter()
+                    .cloned()
+                    .map(|instruction| (instruction.address, instruction))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let table_address = resolve_arm_register_value_across_blocks(
+                    &instruction_map,
+                    instruction.address,
+                    &base_register,
+                    literal_sections,
+                    false,
+                    0,
+                    &mut std::collections::HashSet::new(),
+                );
+                let entries = match (table_address, bound) {
+                    (Some(address), Some(count)) => resolve_a32_absolute_word_table(
+                        literal_sections, code_sections, address, count,
+                    ),
+                    _ => Vec::new(),
+                };
+                let resolution = if entries.len() >= 2 {
+                    "resolved_entries"
+                } else if bound.is_none() {
+                    "missing_index_bound"
+                } else if table_address.is_none() {
+                    "runtime_base_register_unresolved"
+                } else {
+                    "table_address_found_but_entries_unresolved"
+                };
+                candidates.push(JumpTableCandidate {
+                    instruction_address: instruction.address,
+                    function: function.name.clone(),
+                    table_address,
+                    index_register,
+                    base_register: Some(base_register),
+                    entry_size: 4,
+                    entries,
+                    resolution: resolution.to_owned(),
+                });
+                continue;
+            }
             if let Some((index_register, table_address)) = a32_pc_relative_branch_table(instruction) {
                 let bound = arm_table_index_bound(
                     &function.instructions,
@@ -2144,7 +2225,7 @@ fn collect_jump_table_candidates(
                     &index_register,
                 );
                 let entries = bound
-                    .map(|count| resolve_a32_pc_relative_word_table(code_sections, table_address, count))
+                    .map(|count| resolve_a32_absolute_word_table(literal_sections, code_sections, table_address, count))
                     .unwrap_or_default();
                 let resolution = if entries.len() >= 2 {
                     "resolved_entries"
@@ -4490,7 +4571,7 @@ pub fn disassemble_binary_bytes_with_dwarf_files(
     let mut indirect_control_flow_sites = collect_indirect_control_flow_sites(&functions);
     let relocation_evidence = collect_relocation_evidence(&file, bytes);
     attach_relocation_evidence(&mut indirect_control_flow_sites, &relocation_evidence);
-    let jump_tables = collect_jump_table_candidates(&file, &functions, &code_sections);
+    let jump_tables = collect_jump_table_candidates(&file, &functions, &code_sections, &arm_literal_sections);
     let mut jump_targets_by_function = std::collections::HashMap::<String, std::collections::HashMap<u64, Vec<u64>>>::new();
     for table in &jump_tables {
         let targets = jump_targets_by_function.entry(table.function.clone()).or_default();
@@ -4696,6 +4777,61 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_a32_indexed_word_table_with_resolved_base_register() {
+        let instruction = test_instruction(
+            0x1004,
+            "ldr",
+            "pc, [r1, r0, lsl #2]",
+            "IndirectBranch",
+        );
+        assert_eq!(
+            a32_indexed_word_table(&instruction),
+            Some(("r1".to_owned(), "r0".to_owned())),
+        );
+
+        let pc_base = test_instruction(
+            0x1004,
+            "ldr",
+            "pc, [pc, r0, lsl #2]",
+            "IndirectBranch",
+        );
+        assert_eq!(a32_indexed_word_table(&pc_base), None);
+    }
+
+    #[test]
+    fn resolves_a32_indexed_word_table_from_an_adr_base_in_readonly_data() {
+        let mut instructions = std::collections::BTreeMap::new();
+        let mut adr = test_instruction(0x1000, "adr", "r1, #0x2000", "Next");
+        adr.size = 4;
+        instructions.insert(adr.address, adr);
+        let table_address = resolve_arm_register_value(
+            &instructions,
+            0x1004,
+            "r1",
+            &[(0x2000, &[0x10, 0x10, 0x00, 0x00, 0x20, 0x10, 0x00, 0x00])],
+            false,
+            0,
+        );
+        assert_eq!(table_address, Some(0x2000));
+
+        let rodata = [
+            0x10, 0x10, 0x00, 0x00, // target 0x1010
+            0x20, 0x10, 0x00, 0x00, // target 0x1020
+        ];
+        let code = [0u8; 0x40];
+        let code_sections = vec![(".text".to_owned(), 0x1000, code.as_slice())];
+        let entries = resolve_a32_absolute_word_table(
+            &[(0x2000, rodata.as_slice())],
+            &code_sections,
+            table_address.unwrap(),
+            2,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].target_address, 0x1010);
+        assert_eq!(entries[1].target_address, 0x1020);
+    }
+
+    #[test]
     fn recognizes_bounded_a32_pc_relative_word_table() {
         let instruction = test_instruction(
             0x1000,
@@ -4731,7 +4867,7 @@ mod tests {
         section[0x08..0x0c].copy_from_slice(&0x1010u32.to_le_bytes());
         section[0x0c..0x10].copy_from_slice(&0x1021u32.to_le_bytes());
         let sections = vec![(".text".to_owned(), 0x1000, section.as_slice())];
-        let entries = resolve_a32_pc_relative_word_table(&sections, 0x1008, 2);
+        let entries = resolve_a32_absolute_word_table(&[(0x1000, section.as_slice())], &sections, 0x1008, 2);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].entry_address, 0x1008);
         assert_eq!(entries[0].raw_value, 0x1010);
@@ -4746,7 +4882,7 @@ mod tests {
         section[0x08..0x0c].copy_from_slice(&0x1010u32.to_le_bytes());
         section[0x0c..0x10].copy_from_slice(&0x9000u32.to_le_bytes());
         let sections = vec![(".text".to_owned(), 0x1000, section.as_slice())];
-        let entries = resolve_a32_pc_relative_word_table(&sections, 0x1008, 2);
+        let entries = resolve_a32_absolute_word_table(&[(0x1000, section.as_slice())], &sections, 0x1008, 2);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].target_address, 0x1010);
     }

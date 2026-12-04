@@ -74,3 +74,6 @@ Le désassembleur reconnaît le motif A32 `LDR pc, [pc, Rn, LSL #2]`. Il ne lit 
 ## A32 PC-relative jump tables
 
 Two bounded A32 forms are recognized: `LDR pc, [pc, Rn, LSL #2]` tables of absolute 32-bit target addresses, and `ADD pc, pc, Rm, LSL #2` tables containing A32 branch instructions. Both require a nearby `CMP` of the same index register paired with a recognized unsigned upper-bound guard (`BHI`, `BHS` or `BCS`). The `ADD` form accepts only unconditional `B` entries; `BL`, conditional branches, malformed words and destinations outside executable sections stop table recovery. The Thumb state bit is retained for absolute pointer entries. Tables without an explicit bound are not scanned.
+
+
+A32 also supports indexed absolute-word tables of the form `LDR pc, [Rn, Rm, LSL #2]` when the base register can be recovered statically from bounded predecessor dataflow. The table base is read from the bounded executable/data/read-only-data views, while every loaded pointer is still validated against executable sections. Runtime-dependent base registers and missing index bounds remain unresolved.
