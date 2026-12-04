@@ -78,6 +78,8 @@ pub struct IndirectControlFlowSite {
     /// For RIP-relative x86/x64 operands, this identifies the memory slot only.
     /// It is not treated as the resolved call/jump destination.
     pub memory_reference_address: Option<u64>,
+    /// Statically resolved register-indirect destination, when uniquely established.
+    pub resolved_target_address: Option<u64>,
     /// Relocation metadata is attached only when exactly one relocation matches the slot.
     pub relocation_kind: Option<String>,
     pub relocation_target_symbol: Option<String>,
@@ -338,7 +340,9 @@ fn build_control_flow_with_jump_targets(
                 add_edge("unconditional", instruction.branch_target);
             }
             "IndirectBranch" => {
-                if let Some(targets) = jump_targets.get(&instruction.address) {
+                if let Some(target) = instruction.branch_target {
+                    add_edge("indirect_resolved", Some(target));
+                } else if let Some(targets) = jump_targets.get(&instruction.address) {
                     for target in targets {
                         add_edge("jump_table", Some(*target));
                     }
@@ -597,6 +601,235 @@ fn classify_armv7_indirect_transfer(mnemonic: &str, operands: &str) -> (bool, bo
     (bx || writes_pc || list_contains_pc || table_branch, is_return)
 }
 
+fn parse_arm_register(operand: &str) -> Option<u8> {
+    let token = operand.trim().trim_end_matches('!').to_ascii_lowercase();
+    match token.as_str() {
+        "sp" => Some(13),
+        "lr" => Some(14),
+        "pc" => Some(15),
+        _ => token.strip_prefix('r')?.parse::<u8>().ok().filter(|register| *register <= 15),
+    }
+}
+
+fn split_arm_operands(operands: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0u32;
+    let mut start = 0usize;
+    for (index, character) in operands.char_indices() {
+        match character {
+            '[' | '{' | '(' => depth = depth.saturating_add(1),
+            ']' | '}' | ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(operands[start..index].trim().to_owned());
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if start <= operands.len() {
+        let last = operands[start..].trim();
+        if !last.is_empty() {
+            parts.push(last.to_owned());
+        }
+    }
+    parts
+}
+
+fn parse_arm_immediate(operand: &str) -> Option<i64> {
+    let token = operand.trim().trim_start_matches('#').replace('_', "");
+    if let Some(hex) = token.strip_prefix("-0x").or_else(|| token.strip_prefix("-0X")) {
+        return i64::from_str_radix(hex, 16).ok()?.checked_neg();
+    }
+    let token = token.strip_prefix('+').unwrap_or(&token);
+    if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        token.parse::<i64>().ok()
+    }
+}
+
+fn read_arm_literal_word(code: &[u8], code_address: u64, address: u64) -> Option<u64> {
+    let offset = usize::try_from(address.checked_sub(code_address)?).ok()?;
+    let bytes = code.get(offset..offset.checked_add(4)?)?;
+    Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+}
+
+fn resolve_arm_memory_word(
+    instruction: &DisassembledInstruction,
+    operand: &str,
+    code: &[u8],
+    code_address: u64,
+    instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
+    thumb: bool,
+    depth: u8,
+) -> Option<u64> {
+    let inner = operand.trim().strip_prefix('[')?.split(']').next()?;
+    let parts = split_arm_operands(inner);
+    let base_register = parse_arm_register(parts.first()?);
+    let base_value = match base_register? {
+        15 => {
+            let pc = instruction.address.checked_add(if thumb { 4 } else { 8 })?;
+            if thumb { pc & !3 } else { pc }
+        }
+        register => resolve_arm_register_value(
+            instructions,
+            instruction.address,
+            &format!("r{register}"),
+            code,
+            code_address,
+            thumb,
+            depth.saturating_add(1),
+        )?,
+    };
+    let displacement = parts.get(1).and_then(|part| parse_arm_immediate(part)).unwrap_or(0);
+    let address = base_value.checked_add_signed(displacement)?;
+    read_arm_literal_word(code, code_address, address)
+}
+
+fn resolve_arm_operand_value(
+    instruction: &DisassembledInstruction,
+    operand: &str,
+    code: &[u8],
+    code_address: u64,
+    instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
+    thumb: bool,
+    depth: u8,
+) -> Option<u64> {
+    if depth > 8 {
+        return None;
+    }
+    if let Some(immediate) = parse_arm_immediate(operand) {
+        return u64::try_from(immediate).ok();
+    }
+    if let Some(register) = parse_arm_register(operand) {
+        return resolve_arm_register_value(
+            instructions,
+            instruction.address,
+            &format!("r{register}"),
+            code,
+            code_address,
+            thumb,
+            depth.saturating_add(1),
+        );
+    }
+    if operand.trim_start().starts_with('[') {
+        return resolve_arm_memory_word(
+            instruction,
+            operand,
+            code,
+            code_address,
+            instructions,
+            thumb,
+            depth.saturating_add(1),
+        );
+    }
+    None
+}
+
+fn resolve_arm_register_value(
+    instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
+    before_address: u64,
+    register: &str,
+    code: &[u8],
+    code_address: u64,
+    thumb: bool,
+    depth: u8,
+) -> Option<u64> {
+    if depth > 8 {
+        return None;
+    }
+    let wanted = parse_arm_register(register)?;
+    let mut expected_address = before_address;
+    for (_, previous) in instructions.range(..before_address).rev().take(16) {
+        if previous.address.checked_add(u64::from(previous.size))? != expected_address
+            || previous.flow != "Next"
+            || !previous.valid
+        {
+            break;
+        }
+        expected_address = previous.address;
+        let operands = split_arm_operands(&previous.operands);
+        let Some(destination) = operands.first().and_then(|part| parse_arm_register(part)) else {
+            continue;
+        };
+        if destination != wanted {
+            continue;
+        }
+        let mnemonic = previous.mnemonic.to_ascii_lowercase();
+        return match mnemonic.as_str() {
+            "mov" | "movs" | "movw" => {
+                let source = operands.get(1)?;
+                if mnemonic == "movw" {
+                    let value = parse_arm_immediate(source)?;
+                    Some((value as u64) & 0xffff)
+                } else {
+                    resolve_arm_operand_value(
+                        previous, source, code, code_address, instructions, thumb, depth + 1,
+                    )
+                }
+            }
+            "movt" => {
+                let upper = u64::try_from(parse_arm_immediate(operands.get(1)?)?).ok()? & 0xffff;
+                let lower = resolve_arm_register_value(
+                    instructions, previous.address, register, code, code_address, thumb, depth + 1,
+                )? & 0xffff;
+                Some((upper << 16) | lower)
+            }
+            "adr" => {
+                let source = operands.get(1)?;
+                parse_arm_immediate(source).and_then(|value| u64::try_from(value).ok())
+            }
+            "add" | "adds" | "sub" | "subs" => {
+                let base = resolve_arm_operand_value(
+                    previous, operands.get(1)?, code, code_address, instructions, thumb, depth + 1,
+                )?;
+                let offset = parse_arm_immediate(operands.get(2)?)?;
+                if mnemonic.starts_with("sub") {
+                    base.checked_sub(u64::try_from(offset).ok()?)
+                } else {
+                    base.checked_add(u64::try_from(offset).ok()?)
+                }
+            }
+            "ldr" | "ldrb" | "ldrh" => resolve_arm_memory_word(
+                previous, operands.get(1)?, code, code_address, instructions, thumb, depth + 1,
+            ),
+            "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" => continue,
+            _ => None,
+        };
+    }
+    None
+}
+
+fn resolve_arm_indirect_target(
+    instruction: &DisassembledInstruction,
+    code: &[u8],
+    code_address: u64,
+    instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
+    thumb: bool,
+) -> Option<u64> {
+    let operands = split_arm_operands(&instruction.operands);
+    let mnemonic = instruction.mnemonic.to_ascii_lowercase();
+    match mnemonic.as_str() {
+        "bx" | "bxj" | "blx" => resolve_arm_operand_value(
+            instruction, operands.first()?, code, code_address, instructions, thumb, 0,
+        ),
+        "mov" | "movs" => resolve_arm_operand_value(
+            instruction, operands.get(1)?, code, code_address, instructions, thumb, 0,
+        ),
+        "add" | "adds" | "sub" | "subs" => {
+            let base = resolve_arm_operand_value(
+                instruction, operands.get(1)?, code, code_address, instructions, thumb, 0,
+            )?;
+            let offset = u64::try_from(parse_arm_immediate(operands.get(2)?)?).ok()?;
+            if mnemonic.starts_with("sub") { base.checked_sub(offset) } else { base.checked_add(offset) }
+        }
+        "ldr" | "ldrb" | "ldrh" => resolve_arm_memory_word(
+            instruction, operands.get(1)?, code, code_address, instructions, thumb, 0,
+        ),
+        _ => None,
+    }
+}
+
 fn decode_armv7_recursive(
     code: &[u8],
     address: u64,
@@ -706,24 +939,54 @@ fn decode_armv7_recursive(
             || is_register_blx
             || mnemonic.eq_ignore_ascii_case("bl")
             || mnemonic.eq_ignore_ascii_case("blx");
-        let target_thumb = if is_direct_blx { !current_thumb } else { current_thumb };
-        let branch_target = direct_displacement
+        let direct_target_thumb = if is_direct_blx { !current_thumb } else { current_thumb };
+        let mut branch_target = direct_displacement
             .and_then(|displacement| current_address.checked_add_signed(displacement))
-            .map(|target| if target_thumb { target & !1 } else { target & !3 });
+            .map(|target| if direct_target_thumb { target & !1 } else { target & !3 });
         let is_conditional = instruction.opcode == Opcode::CBZ
             || instruction.opcode == Opcode::CBNZ
             || (instruction.opcode == Opcode::B
                 && instruction.condition != yaxpeax_arm::armv7::ConditionCode::AL);
         let is_branch = instruction.opcode == Opcode::B && !is_call;
-        let (is_indirect_transfer, text_return) =
+        let (classified_indirect_transfer, text_return) =
             classify_armv7_indirect_transfer(&mnemonic, &operands);
+        let is_indirect_transfer = classified_indirect_transfer || is_register_blx;
         let bx_register = instruction.operands.iter().find_map(|operand| {
             if let Operand::Reg(register) = operand { Some(register.number()) } else { None }
         });
         let is_return = text_return
             || ((instruction.opcode == Opcode::BX || instruction.opcode == Opcode::BXJ)
                 && bx_register == Some(14));
-        let is_indirect_branch = is_indirect_transfer && !is_return;
+        let mut branch_target_thumb = direct_target_thumb;
+        if branch_target.is_none() && is_indirect_transfer && !is_return {
+            let current = DisassembledInstruction {
+                address: current_address,
+                size: size as u8,
+                bytes: raw.iter().map(|byte| format!("{byte:02X}")).collect(),
+                mnemonic: mnemonic.clone(),
+                operands: operands.clone(),
+                flow: "Next".to_owned(),
+                branch_target: None,
+                memory_reference_address: None,
+                memory_base_register: None,
+                memory_index_register: None,
+                memory_index_scale: None,
+                memory_displacement: None,
+                written_register: None,
+                valid: true,
+            };
+            if let Some(raw_target) = resolve_arm_indirect_target(
+                &current, code, address, &decoded, current_thumb,
+            ) {
+                branch_target_thumb = raw_target & 1 != 0;
+                branch_target = Some(if branch_target_thumb {
+                    raw_target & !1
+                } else {
+                    raw_target & !3
+                });
+            }
+        }
+        let is_indirect_branch = is_indirect_transfer && !is_return && !is_call;
 
         let flow = if is_return {
             "Return"
@@ -758,14 +1021,18 @@ fn decode_armv7_recursive(
 
         if is_call {
             if let Some(target) = branch_target {
-                let target = if target_thumb { target | 1 } else { target & !1 };
+                let target = if branch_target_thumb { target | 1 } else { target & !1 };
                 call_targets.insert(target);
             }
             if next_address < code_end {
                 pending.insert((next_address, current_thumb));
             }
-        } else if is_return || is_indirect_branch {
-            // Dynamic targets (including BX/BLX through a register) are deliberately unresolved.
+        } else if is_return {
+            // Returns through LR/stack are terminal unless a concrete value is proven.
+        } else if is_indirect_branch {
+            if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
+                pending.insert((target, branch_target_thumb));
+            }
         } else if is_branch || is_conditional {
             if let Some(target) = branch_target.filter(|target| *target >= address && *target < code_end) {
                 pending.insert((target, current_thumb));
@@ -1011,9 +1278,13 @@ fn collect_indirect_control_flow_sites(
         .iter()
         .flat_map(|function| {
             function.instructions.iter().filter_map(move |instruction| {
+                let first_operand = split_arm_operands(&instruction.operands)
+                    .first().cloned().unwrap_or_default();
+                let register_blx = instruction.mnemonic.eq_ignore_ascii_case("blx")
+                    && parse_arm_register(&first_operand).is_some();
                 let kind = match instruction.flow.as_str() {
                     "IndirectCall" => "indirect_call",
-                    "Call" if instruction.branch_target.is_none() => "indirect_call",
+                    "Call" if instruction.branch_target.is_none() || register_blx => "indirect_call",
                     "IndirectBranch" => "indirect_branch",
                     _ => return None,
                 };
@@ -1024,6 +1295,7 @@ fn collect_indirect_control_flow_sites(
                     mnemonic: instruction.mnemonic.clone(),
                     operands: instruction.operands.clone(),
                     memory_reference_address: instruction.memory_reference_address,
+                    resolved_target_address: instruction.branch_target,
                     relocation_kind: None,
                     relocation_target_symbol: None,
                     relocation_target_address: None,
@@ -4539,6 +4811,7 @@ mod tests {
             mnemonic: "call".to_owned(),
             operands: "qword ptr [rip + 2]".to_owned(),
             memory_reference_address: Some(0x1008),
+            resolved_target_address: None,
             relocation_kind: None,
             relocation_target_symbol: None,
             relocation_target_address: None,
@@ -4551,6 +4824,7 @@ mod tests {
             mnemonic: "jmp".to_owned(),
             operands: "rax".to_owned(),
             memory_reference_address: None,
+            resolved_target_address: None,
             relocation_kind: None,
             relocation_target_symbol: None,
             relocation_target_address: None,
@@ -4581,6 +4855,7 @@ mod tests {
             mnemonic: "call".to_owned(),
             operands: "qword ptr [rip + 2]".to_owned(),
             memory_reference_address: Some(0x1008),
+            resolved_target_address: None,
             relocation_kind: None,
             relocation_target_symbol: None,
             relocation_target_address: None,
@@ -4849,6 +5124,64 @@ mod tests {
         assert_eq!(blocks[0].successors.iter().filter(|edge| edge.kind == "jump_table").count(), 2);
         assert!(blocks[0].successors.iter().any(|edge| edge.target_block == Some(0x6002)));
         assert!(blocks[0].successors.iter().any(|edge| edge.target_block == Some(0x6003)));
+    }
+
+    #[test]
+    fn resolves_a32_bx_literal_target_and_interworks_to_thumb() {
+        // ldr r0, [pc]; bx r0; literal 0x100d; Thumb NOP at 0x100c.
+        let code = [
+            0x00, 0x00, 0x9f, 0xe5,
+            0x10, 0xff, 0x2f, 0xe1,
+            0x0d, 0x10, 0x00, 0x00,
+            0x00, 0xbf, 0x00, 0xbf,
+        ];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&code, 0x1000, false, 32);
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        let bx = instructions.iter().find(|instruction| instruction.address == 0x1004)
+            .expect("BX R0 instruction");
+        assert_eq!(bx.flow, "IndirectBranch");
+        assert_eq!(bx.branch_target, Some(0x100c));
+        assert!(instructions.iter().any(|instruction| instruction.address == 0x100c && instruction.size == 2),
+            "resolved Thumb target was not decoded: {instructions:?}");
+    }
+
+    #[test]
+    fn resolves_thumb_bx_literal_target_using_aligned_pc() {
+        // ldr r0, [pc, #0]; bx r0; literal 0x2009; Thumb NOP at 0x2008.
+        let code = [
+            0x00, 0x48,
+            0x00, 0x47,
+            0x09, 0x20, 0x00, 0x00,
+            0x00, 0xbf, 0x00, 0xbf,
+        ];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&code, 0x2000, true, 32);
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        let bx = instructions.iter().find(|instruction| instruction.address == 0x2002)
+            .expect("Thumb BX R0 instruction");
+        assert_eq!(bx.flow, "IndirectBranch");
+        assert_eq!(bx.branch_target, Some(0x2008));
+        assert!(instructions.iter().any(|instruction| instruction.address == 0x2008 && instruction.size == 2),
+            "resolved Thumb target was not decoded: {instructions:?}");
+    }
+
+    #[test]
+    fn resolves_a32_blx_register_call_target_from_literal() {
+        // ldr r0, [pc]; blx r0; literal 0x100d.
+        let code = [
+            0x00, 0x00, 0x9f, 0xe5,
+            0x30, 0xff, 0x2f, 0xe1,
+            0x0d, 0x10, 0x00, 0x00,
+            0x00, 0xbf, 0x00, 0xbf,
+        ];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&code, 0x1000, false, 32);
+        assert!(!truncated);
+        assert!(calls.contains(&0x100d), "resolved call targets: {calls:?}");
+        let blx = instructions.iter().find(|instruction| instruction.address == 0x1004)
+            .expect("BLX R0 instruction");
+        assert_eq!(blx.flow, "Call");
+        assert_eq!(blx.branch_target, Some(0x100c));
     }
 
     #[test]
