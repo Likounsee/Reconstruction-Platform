@@ -2888,6 +2888,23 @@ fn join_dwarf_source_path(directory: Option<&str>, file_name: &str) -> String {
     }
 }
 
+fn dwarf_entry_name_at_offset<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
+    offset: gimli::DebugInfoOffset<R::Offset>,
+    depth: u8,
+) -> Option<String> {
+    let mut units = dwarf.units();
+    loop {
+        let header = units.next().ok()??;
+        let Some(unit_offset) = offset.to_unit_offset(&header) else {
+            continue;
+        };
+        let unit = dwarf.unit(header).ok()?;
+        let entry = unit.entry(unit_offset).ok()?;
+        return dwarf_entry_name(dwarf, &unit, &entry, depth);
+    }
+}
+
 fn dwarf_entry_name<R: gimli::Reader>(
     dwarf: &gimli::Dwarf<R>,
     unit: &gimli::Unit<R>,
@@ -2909,15 +2926,25 @@ fn dwarf_entry_name<R: gimli::Reader>(
         return None;
     }
     for attribute in [gimli::DW_AT_abstract_origin, gimli::DW_AT_specification] {
-        let Some(gimli::AttributeValue::UnitRef(offset)) =
-            entry.attr_value(attribute).ok().flatten()
-        else {
+        let Some(value) = entry.attr_value(attribute).ok().flatten() else {
             continue;
         };
-        let Ok(origin) = unit.entry(offset) else {
-            continue;
+        let name = match value {
+            gimli::AttributeValue::UnitRef(offset) => {
+                let origin = unit.entry(offset).ok()?;
+                dwarf_entry_name(dwarf, unit, &origin, depth + 1)
+            }
+            gimli::AttributeValue::DebugInfoRef(offset) => {
+                dwarf_entry_name_at_offset(dwarf, offset, depth + 1)
+            }
+            gimli::AttributeValue::DebugInfoRefSup(offset) => dwarf
+                .sup()
+                .and_then(|supplementary| {
+                    dwarf_entry_name_at_offset(supplementary, offset, depth + 1)
+                }),
+            _ => None,
         };
-        if let Some(name) = dwarf_entry_name(dwarf, unit, &origin, depth + 1) {
+        if let Some(name) = name {
             return Some(name);
         }
     }
@@ -4523,6 +4550,70 @@ mod tests {
         elf.extend_from_slice(&section_headers);
         put_u64(&mut elf, 40, section_header_offset as u64);
         elf
+    }
+
+    #[test]
+    fn resolves_dwarf_specification_reference_into_another_compilation_unit() {
+        fn info_unit(body: &[u8]) -> Vec<u8> {
+            let mut info = vec![0; 4];
+            info.extend_from_slice(&4u16.to_le_bytes());
+            info.extend_from_slice(&0u32.to_le_bytes());
+            info.push(8);
+            info.extend_from_slice(body);
+            let length = (info.len() - 4) as u32;
+            info[0..4].copy_from_slice(&length.to_le_bytes());
+            info
+        }
+
+        // The first CU's subprogram has no name and points with DW_FORM_ref_addr
+        // to a named declaration in the second CU.
+        let mut first_body = vec![1, 2];
+        first_body.extend_from_slice(&0u64.to_le_bytes()); // patched cross-CU DIE offset
+        first_body.extend_from_slice(&0x401000u64.to_le_bytes()); // DW_AT_low_pc
+        first_body.extend_from_slice(&16u32.to_le_bytes()); // DW_AT_high_pc (constant size)
+        first_body.push(0); // end of compile-unit children
+        let mut info = info_unit(&first_body);
+        let second_unit_offset = info.len();
+        let second_die_offset = second_unit_offset + 11 + 1;
+        info[13..21].copy_from_slice(&(second_die_offset as u64).to_le_bytes());
+
+        let mut second_body = vec![1, 3];
+        second_body.extend_from_slice(b"cross_unit_target\0");
+        second_body.push(0); // end of compile-unit children
+        info.extend_from_slice(&info_unit(&second_body));
+
+        let abbrev = vec![
+            1, 0x11, 1, 0, 0, // compile_unit with children
+            2, 0x2e, 0, // subprogram without children
+            0x47, 0x10, // DW_AT_specification, DW_FORM_ref_addr
+            0x11, 0x01, // DW_AT_low_pc, DW_FORM_addr
+            0x12, 0x06, // DW_AT_high_pc, DW_FORM_data4
+            0, 0,
+            3, 0x2e, 0, // named subprogram declaration
+            0x03, 0x08, // DW_AT_name, DW_FORM_string
+            0, 0,
+            0,
+        ];
+        let bytes = build_elf64_with_sections(
+            vec![
+                (".text", 1, 6, 0x401000, vec![0x90; 16], 16),
+                (".debug_info", 1, 0, 0, info, 1),
+                (".debug_abbrev", 1, 0, 0, abbrev, 1),
+            ],
+            0x401000,
+        );
+        let report = disassemble_binary_bytes("cross-unit.elf", &bytes, 64)
+            .expect("cross-unit DWARF fixture");
+        assert!(
+            report.functions.iter().any(|function| {
+                function.name == "cross_unit_target"
+                    && function.address == 0x401000
+                    && function.declared_size == Some(16)
+            }),
+            "cross-unit function name was not resolved: {:?}; limitations: {:?}",
+            report.functions,
+            report.limitations,
+        );
     }
 
     #[test]
