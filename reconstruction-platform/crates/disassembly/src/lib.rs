@@ -609,22 +609,31 @@ fn decode_armv7_recursive(
         };
         let Some(raw) = remaining.get(..size) else { continue };
         let next_address = current_address.saturating_add(size as u64);
-        let direct_offset = instruction.operands.iter().find_map(|operand| match operand {
-            Operand::BranchOffset(value) | Operand::BranchThumbOffset(value) => Some(*value),
+        let direct_displacement = instruction.operands.iter().find_map(|operand| match operand {
+            Operand::BranchOffset(value) => Some(i64::from(*value) * 4),
+            Operand::BranchThumbOffset(value) => Some(i64::from(*value) * 2),
             _ => None,
         });
-        let branch_target = direct_offset
-            .and_then(|displacement| current_address.checked_add_signed(i64::from(displacement)))
-            .map(|target| if current_thumb { target & !1 } else { target & !3 });
-
-        let is_direct_blx = instruction.opcode == Opcode::BLX && direct_offset.is_some();
-        let is_register_blx = instruction.opcode == Opcode::BLX && direct_offset.is_none();
-        let is_call = matches!(instruction.opcode, Opcode::BL) || is_direct_blx || is_register_blx;
+        let is_direct_blx = instruction.opcode == Opcode::BLX && direct_displacement.is_some();
+        let is_register_blx = instruction.opcode == Opcode::BLX && direct_displacement.is_none();
+        let text = instruction.to_string();
+        let mut parts = text.splitn(2, char::is_whitespace);
+        let mnemonic = parts.next().unwrap_or_default().to_owned();
+        let operands = parts.next().unwrap_or_default().trim().to_owned();
+        let is_call = instruction.opcode == Opcode::BL
+            || is_direct_blx
+            || is_register_blx
+            || mnemonic.eq_ignore_ascii_case("bl")
+            || mnemonic.eq_ignore_ascii_case("blx");
+        let target_thumb = if is_direct_blx { !current_thumb } else { current_thumb };
+        let branch_target = direct_displacement
+            .and_then(|displacement| current_address.checked_add_signed(displacement))
+            .map(|target| if target_thumb { target & !1 } else { target & !3 });
         let is_conditional = instruction.opcode == Opcode::CBZ
             || instruction.opcode == Opcode::CBNZ
             || (instruction.opcode == Opcode::B
                 && instruction.condition != yaxpeax_arm::armv7::ConditionCode::AL);
-        let is_branch = instruction.opcode == Opcode::B;
+        let is_branch = instruction.opcode == Opcode::B && !is_call;
         let is_bx = instruction.opcode == Opcode::BX || instruction.opcode == Opcode::BXJ;
         let bx_register = instruction.operands.iter().find_map(|operand| {
             if let Operand::Reg(register) = operand { Some(register.number()) } else { None }
@@ -646,10 +655,6 @@ fn decode_armv7_recursive(
             "Next"
         };
 
-        let text = instruction.to_string();
-        let mut parts = text.splitn(2, char::is_whitespace);
-        let mnemonic = parts.next().unwrap_or_default().to_owned();
-        let operands = parts.next().unwrap_or_default().trim().to_owned();
         decoded.insert(current_address, DisassembledInstruction {
             address: current_address,
             size: size as u8,
@@ -669,7 +674,6 @@ fn decode_armv7_recursive(
 
         if is_call {
             if let Some(target) = branch_target {
-                let target_thumb = if is_direct_blx { !current_thumb } else { current_thumb };
                 let target = if target_thumb { target | 1 } else { target & !1 };
                 call_targets.insert(target);
             }
