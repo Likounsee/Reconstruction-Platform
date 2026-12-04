@@ -3298,8 +3298,8 @@ mod tests {
             data: &compressed_bytes,
             uncompressed_size: 24,
         };
-        let decoded = compressed.decompress().expect("valid zlib section");
-        assert_eq!(decoded.as_ref(), b"DWARF compressed fixture");
+        let decoded = decompress_dwarf_section(compressed, 64).expect("valid zlib section");
+        assert_eq!(decoded.as_slice(), b"DWARF compressed fixture");
 
         let wrong_size = object::read::CompressedData {
             uncompressed_size: 23,
