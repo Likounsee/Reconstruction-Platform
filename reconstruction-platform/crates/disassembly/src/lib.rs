@@ -3922,9 +3922,6 @@ mod tests {
 
     #[test]
     fn disassembles_each_macho_universal_slice_independently() {
-        fn put_u16(data: &mut [u8], offset: usize, value: u16) {
-            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-        }
         fn put_u32(data: &mut [u8], offset: usize, value: u32) {
             data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -3935,14 +3932,13 @@ mod tests {
             data[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
         }
 
-        let mut thin = vec![0u8; 185];
+        let mut thin = vec![0u8; 209];
         thin[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
         put_u32(&mut thin, 4, 0x0100_0007); // CPU_TYPE_X86_64
         put_u32(&mut thin, 8, 3);
         put_u32(&mut thin, 12, 2); // MH_EXECUTE
-        put_u32(&mut thin, 16, 1);
-        put_u32(&mut thin, 20, 152);
-        put_u64(&mut thin, 24, 0x1_0000_0100); // entry point
+        put_u32(&mut thin, 16, 2);
+        put_u32(&mut thin, 20, 176);
 
         let segment = 32;
         put_u32(&mut thin, segment, 0x19); // LC_SEGMENT_64
@@ -3955,15 +3951,20 @@ mod tests {
         put_u64(&mut thin, segment + 48, thin_size);
         put_u32(&mut thin, segment + 64, 1); // one section
 
+        let entry_command = segment + 152;
+        put_u32(&mut thin, entry_command, 0x8000_0028); // LC_MAIN
+        put_u32(&mut thin, entry_command + 4, 24);
+        put_u64(&mut thin, entry_command + 8, 208); // entry file offset
+
         let section = segment + 72;
         thin[section..section + 6].copy_from_slice(b"__text");
         thin[section + 16..section + 22].copy_from_slice(b"__TEXT");
-        put_u64(&mut thin, section + 32, 0x1_0000_0100);
+        put_u64(&mut thin, section + 32, 0x1_0000_00d0);
         put_u64(&mut thin, section + 40, 1);
-        put_u32(&mut thin, section + 48, 184);
+        put_u32(&mut thin, section + 48, 208);
         put_u32(&mut thin, section + 52, 4);
         put_u32(&mut thin, section + 64, 0x8000_0400); // S_ATTR_PURE_INSTRUCTIONS | S_REGULAR
-        thin[184] = 0xc3; // ret
+        thin[208] = 0xc3; // ret
 
         let mut fat = vec![0u8; 0x100];
         fat[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
@@ -3984,7 +3985,7 @@ mod tests {
         assert!(slice.error.is_none());
         let child = slice.report.as_ref().expect("slice report");
         assert_eq!(child.functions.len(), 1);
-        assert_eq!(child.functions[0].address, 0x1_0000_0100);
+        assert_eq!(child.functions[0].address, 0x1_0000_00d0);
         assert_eq!(child.functions[0].instructions[0].mnemonic, "ret");
     }
 
