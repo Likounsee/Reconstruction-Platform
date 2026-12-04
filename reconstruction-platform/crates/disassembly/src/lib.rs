@@ -1945,7 +1945,7 @@ fn parse_macho_compact_unwind(
                     read_pe_u16(data, page_offset + 8).map(usize::from),
                     read_pe_u16(data, page_offset + 10).map(usize::from),
                 ) else { break };
-                if entry_page_offset < 12 || encodings_page_offset < 12 {
+                if entry_page_offset < 12 || (encodings_count > 0 && encodings_page_offset < 12) {
                     limitations.push("Mach-O compressed compact-unwind page has invalid data offsets".to_owned());
                     break;
                 }
@@ -3918,6 +3918,73 @@ mod tests {
         assert_eq!(slices.len(), 1);
         assert_eq!(slices[0].offset, 0x100);
         assert_eq!(slices[0].size, 0x40);
+    }
+
+    #[test]
+    fn disassembles_each_macho_universal_slice_independently() {
+        fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u64(data: &mut [u8], offset: usize, value: u64) {
+            data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_be_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+
+        let mut thin = vec![0u8; 185];
+        thin[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        put_u32(&mut thin, 4, 0x0100_0007); // CPU_TYPE_X86_64
+        put_u32(&mut thin, 8, 3);
+        put_u32(&mut thin, 12, 2); // MH_EXECUTE
+        put_u32(&mut thin, 16, 1);
+        put_u32(&mut thin, 20, 152);
+        put_u64(&mut thin, 24, 0x1_0000_0100); // entry point
+
+        let segment = 32;
+        put_u32(&mut thin, segment, 0x19); // LC_SEGMENT_64
+        put_u32(&mut thin, segment + 4, 152);
+        thin[segment + 8..segment + 14].copy_from_slice(b"__TEXT");
+        put_u64(&mut thin, segment + 24, 0x1_0000_0000);
+        put_u64(&mut thin, segment + 32, 0x1000);
+        put_u64(&mut thin, segment + 40, 0);
+        put_u64(&mut thin, segment + 48, thin.len() as u64);
+        put_u32(&mut thin, segment + 64, 1); // one section
+
+        let section = segment + 72;
+        thin[section..section + 6].copy_from_slice(b"__text");
+        thin[section + 16..section + 22].copy_from_slice(b"__TEXT");
+        put_u64(&mut thin, section + 32, 0x1_0000_0100);
+        put_u64(&mut thin, section + 40, 1);
+        put_u32(&mut thin, section + 48, 184);
+        put_u32(&mut thin, section + 52, 4);
+        put_u32(&mut thin, section + 64, 0x8000_0400); // S_ATTR_PURE_INSTRUCTIONS | S_REGULAR
+        thin[184] = 0xc3; // ret
+
+        let mut fat = vec![0u8; 0x100];
+        fat[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        put_be_u32(&mut fat, 4, 1);
+        put_be_u32(&mut fat, 8, 0x0100_0007);
+        put_be_u32(&mut fat, 12, 3);
+        put_be_u32(&mut fat, 16, 0x100);
+        put_be_u32(&mut fat, 20, thin.len() as u32);
+        put_be_u32(&mut fat, 24, 4);
+        fat.extend_from_slice(&thin);
+
+        let report = disassemble_binary_bytes("universal-test", &fat, 32)
+            .expect("universal Mach-O should be analyzed");
+        assert_eq!(report.format, "MachOUniversal");
+        assert_eq!(report.macho_slices.len(), 1);
+        let slice = &report.macho_slices[0];
+        assert_eq!(slice.architecture, "X86_64");
+        assert!(slice.error.is_none());
+        let child = slice.report.as_ref().expect("slice report");
+        assert_eq!(child.functions.len(), 1);
+        assert_eq!(child.functions[0].address, 0x1_0000_0100);
+        assert_eq!(child.functions[0].instructions[0].mnemonic, "ret");
     }
 
     #[test]
