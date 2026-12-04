@@ -4568,14 +4568,14 @@ mod tests {
         // The first CU's subprogram has no name and points with DW_FORM_ref_addr
         // to a named declaration in the second CU.
         let mut first_body = vec![1, 2];
-        first_body.extend_from_slice(&0u64.to_le_bytes()); // patched cross-CU DIE offset
+        first_body.extend_from_slice(&0u32.to_le_bytes()); // patched DWARF32 cross-CU DIE offset
         first_body.extend_from_slice(&0x401000u64.to_le_bytes()); // DW_AT_low_pc
         first_body.extend_from_slice(&16u32.to_le_bytes()); // DW_AT_high_pc (constant size)
         first_body.push(0); // end of compile-unit children
         let mut info = info_unit(&first_body);
         let second_unit_offset = info.len();
         let second_die_offset = second_unit_offset + 11 + 1;
-        info[13..21].copy_from_slice(&(second_die_offset as u64).to_le_bytes());
+        info[13..17].copy_from_slice(&(second_die_offset as u32).to_le_bytes());
 
         let mut second_body = vec![1, 3];
         second_body.extend_from_slice(b"cross_unit_target\0");
