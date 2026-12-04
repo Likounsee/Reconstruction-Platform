@@ -1432,6 +1432,56 @@ fn resolve_thumb_pc_relative_table(
     entries
 }
 
+fn parse_thumb_compare_immediate(operands: &str, index_register: &str) -> Option<usize> {
+    let (register, immediate) = operands.split_once(',')?;
+    if !register.trim().eq_ignore_ascii_case(index_register) {
+        return None;
+    }
+    let immediate = immediate.trim().strip_prefix('#')?.trim();
+    let immediate = immediate.trim_end_matches(|character: char| {
+        !character.is_ascii_hexdigit() && character != 'x'
+    });
+    if let Some(hex) = immediate.strip_prefix("0x") {
+        usize::from_str_radix(hex, 16).ok()
+    } else {
+        immediate.parse::<usize>().ok()
+    }
+}
+
+/// Accept only a nearby unsigned upper-bound guard before TBB/TBH.
+/// BHI after CMP #N admits indices 0..=N; BHS/BCS admits 0..N.
+fn thumb_table_index_bound(
+    instructions: &[DisassembledInstruction],
+    table_instruction_index: usize,
+    index_register: &str,
+) -> Option<usize> {
+    let window_start = table_instruction_index.saturating_sub(4);
+    for compare_index in (window_start..table_instruction_index).rev() {
+        let compare = &instructions[compare_index];
+        if !compare.mnemonic.eq_ignore_ascii_case("cmp") {
+            continue;
+        }
+        let immediate = parse_thumb_compare_immediate(&compare.operands, index_register)?;
+        if immediate >= MAX_JUMP_TABLE_ENTRIES {
+            return None;
+        }
+        let guard = instructions[compare_index + 1..table_instruction_index]
+            .iter()
+            .find(|candidate| candidate.flow == "ConditionalBranch")?;
+        let count = if guard.mnemonic.eq_ignore_ascii_case("bhi") {
+            immediate.checked_add(1)?
+        } else if guard.mnemonic.eq_ignore_ascii_case("bhs")
+            || guard.mnemonic.eq_ignore_ascii_case("bcs")
+        {
+            immediate
+        } else {
+            return None;
+        };
+        return (count > 0 && count <= MAX_JUMP_TABLE_ENTRIES).then_some(count);
+    }
+    None
+}
+
 fn collect_jump_table_candidates(
     file: &object::File<'_>,
     functions: &[DisassembledFunction],
@@ -1442,7 +1492,7 @@ fn collect_jump_table_candidates(
         // Thumb TBB/TBH use a PC-relative byte/halfword table. Resolve only
         // when the index register has an explicit nearby CMP bound; otherwise
         // scanning adjacent bytes would risk treating unrelated data as entries.
-        for instruction in &function.instructions {
+        for (instruction_index, instruction) in function.instructions.iter().enumerate() {
             let is_tbb = instruction.mnemonic.eq_ignore_ascii_case("tbb");
             let is_tbh = instruction.mnemonic.eq_ignore_ascii_case("tbh");
             if is_tbb || is_tbh {
@@ -1455,23 +1505,11 @@ fn collect_jump_table_candidates(
                 let table_address = instruction.address
                     .checked_add(4)
                     .map(|pc| pc & !3);
-                let register_prefix = format!("{index_register},");
-                let bound = function.instructions.iter()
-                    .filter(|previous| previous.address < instruction.address)
-                    .filter(|previous| previous.mnemonic.eq_ignore_ascii_case("cmp"))
-                    .filter(|previous| previous.operands.to_ascii_lowercase().starts_with(register_prefix.as_str()))
-                    .filter_map(|previous| previous.operands.split('#').nth(1))
-                    .filter_map(|value| {
-                        let value = value.trim().trim_end_matches(|c: char| !c.is_ascii_hexdigit() && c != 'x');
-                        if let Some(hex) = value.strip_prefix("0x") {
-                            usize::from_str_radix(hex, 16).ok()
-                        } else {
-                            value.parse::<usize>().ok()
-                        }
-                    })
-                    .filter(|value| *value < 256)
-                    .max()
-                    .map(|maximum| maximum + 1);
+                let bound = thumb_table_index_bound(
+                    &function.instructions,
+                    instruction_index,
+                    &index_register,
+                );
                 let entry_size = if is_tbb { 1u32 } else { 2u32 };
                 let entries = match (table_address, bound) {
                     (Some(table_address), Some(count)) =>
