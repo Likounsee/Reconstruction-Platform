@@ -2207,18 +2207,18 @@ mod tests {
 
         // ImgDelayDescr: RVA-based fields, DLL name, IAT and INT.
         data[0x480..0x484].copy_from_slice(&1u32.to_le_bytes());
-        data[0x484..0x488].copy_from_slice(&0x20A0u32.to_le_bytes());
-        data[0x48C..0x490].copy_from_slice(&0x20B0u32.to_le_bytes());
+        data[0x484..0x488].copy_from_slice(&0x20C0u32.to_le_bytes());
+        data[0x48C..0x490].copy_from_slice(&0x20D0u32.to_le_bytes());
         data[0x490..0x494].copy_from_slice(&0x20C0u32.to_le_bytes());
-        data[0x4A0..0x4AA].copy_from_slice(b"DELAY.dll\0");
-        data[0x4C0..0x4C8].copy_from_slice(&0x20D0u64.to_le_bytes());
-        data[0x4D0..0x4D2].copy_from_slice(&0u16.to_le_bytes());
-        data[0x4D2..0x4DA].copy_from_slice(b"Delayed\0");
+        data[0x4C0..0x4CA].copy_from_slice(b"DELAY.dll\0");
+        data[0x4E0..0x4E8].copy_from_slice(&0x20F0u64.to_le_bytes());
+        data[0x4F0..0x4F2].copy_from_slice(&0u16.to_le_bytes());
+        data[0x4F2..0x4FA].copy_from_slice(b"Delayed\0");
 
         let evidence = collect_pe_iat_evidence(&data, 0x1400_0000);
         let delay = evidence.iter().find(|entry| entry.source == "pe_delay_import_address_table")
             .expect("delay import evidence");
-        assert_eq!(delay.address, 0x1400_20B0);
+        assert_eq!(delay.address, 0x1400_20D0);
         assert_eq!(delay.target_symbol.as_deref(), Some("DELAY.dll!Delayed"));
         assert_eq!(delay.target_address, None);
     }
