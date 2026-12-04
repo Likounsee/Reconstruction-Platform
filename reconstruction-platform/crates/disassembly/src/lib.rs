@@ -18,6 +18,7 @@ pub const MAX_FUNCTIONS: usize = 4096;
 const MAX_FUNCTION_SYMBOLS: usize = 32_768;
 pub const MAX_FUNCTION_BYTES: usize = 1024 * 1024;
 pub const MAX_INSTRUCTIONS: usize = 1_000_000;
+pub const MAX_JUMP_TABLE_ENTRIES: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum DisassemblyError {
@@ -45,6 +46,11 @@ pub struct DisassembledInstruction {
     /// Absolute address of a RIP-relative memory operand, when present.
     /// This is the address of the memory slot, not the value stored there.
     pub memory_reference_address: Option<u64>,
+    /// Effective addressing registers for indexed memory operands (x86/x64).
+    pub memory_base_register: Option<String>,
+    pub memory_index_register: Option<String>,
+    pub memory_index_scale: Option<u32>,
+    pub memory_displacement: Option<u64>,
     pub valid: bool,
 }
 
@@ -106,6 +112,27 @@ pub struct DisassembledFunction {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct JumpTableEntry {
+    pub index: usize,
+    pub entry_address: u64,
+    pub raw_value: u64,
+    pub target_address: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct JumpTableCandidate {
+    pub instruction_address: u64,
+    pub function: String,
+    pub table_address: Option<u64>,
+    pub index_register: String,
+    pub base_register: Option<String>,
+    pub entry_size: u32,
+    pub entries: Vec<JumpTableEntry>,
+    pub resolution: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DisassemblyReport {
     pub path: String,
     pub format: String,
@@ -114,6 +141,7 @@ pub struct DisassemblyReport {
     pub entry_point: u64,
     pub functions: Vec<DisassembledFunction>,
     pub indirect_control_flow_sites: Vec<IndirectControlFlowSite>,
+    pub jump_tables: Vec<JumpTableCandidate>,
     pub decoded_instructions: usize,
     pub limitations: Vec<String>,
 }
@@ -384,6 +412,17 @@ fn decode_x86_recursive(
                 memory_reference_address: instruction
                     .is_ip_rel_memory_operand()
                     .then(|| instruction.ip_rel_memory_address()),
+                memory_base_register: (instruction.op0_kind() == OpKind::Memory)
+                    .then(|| format!("{:?}", instruction.memory_base()))
+                    .filter(|register| register != "None"),
+                memory_index_register: (instruction.op0_kind() == OpKind::Memory)
+                    .then(|| format!("{:?}", instruction.memory_index()))
+                    .filter(|register| register != "None"),
+                memory_index_scale: (instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_index() != iced_x86::Register::None)
+                    .then(|| instruction.memory_index_scale()),
+                memory_displacement: (instruction.op0_kind() == OpKind::Memory)
+                    .then(|| instruction.memory_displacement64()),
                 valid: !instruction.is_invalid(),
             },
         );
@@ -476,6 +515,10 @@ fn decode_aarch64_recursive(
                         flow: "Next".to_owned(),
                         branch_target: None,
                         memory_reference_address: None,
+                        memory_base_register: None,
+                        memory_index_register: None,
+                        memory_index_scale: None,
+                        memory_displacement: None,
                         valid: false,
                     },
                 );
@@ -521,6 +564,10 @@ fn decode_aarch64_recursive(
                 flow: flow.to_owned(),
                 branch_target,
                 memory_reference_address: None,
+                memory_base_register: None,
+                memory_index_register: None,
+                memory_index_scale: None,
+                memory_displacement: None,
                 valid: true,
             },
         );
@@ -609,6 +656,17 @@ fn decode_x86(
             memory_reference_address: instruction
                 .is_ip_rel_memory_operand()
                 .then(|| instruction.ip_rel_memory_address()),
+            memory_base_register: (instruction.op0_kind() == OpKind::Memory)
+                .then(|| format!("{:?}", instruction.memory_base()))
+                .filter(|register| register != "None"),
+            memory_index_register: (instruction.op0_kind() == OpKind::Memory)
+                .then(|| format!("{:?}", instruction.memory_index()))
+                .filter(|register| register != "None"),
+            memory_index_scale: (instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_index() != iced_x86::Register::None)
+                .then(|| instruction.memory_index_scale()),
+            memory_displacement: (instruction.op0_kind() == OpKind::Memory)
+                .then(|| instruction.memory_displacement64()),
             valid: !instruction.is_invalid(),
         });
     }
@@ -852,6 +910,119 @@ fn collect_pe_iat_evidence(data: &[u8], image_base: u64) -> Vec<RelocationEviden
     }
 
     evidence
+}
+
+
+fn is_executable_address(address: u64, code_sections: &[(String, u64, &[u8])]) -> bool {
+    code_sections.iter().any(|(_, start, data)| {
+        let end = start.saturating_add(data.len() as u64);
+        address >= *start && address < end
+    })
+}
+
+fn resolve_jump_table_entries(
+    table_address: u64,
+    entry_size: u32,
+    data: &[u8],
+    file_offset: usize,
+    code_sections: &[(String, u64, &[u8])],
+) -> Vec<JumpTableEntry> {
+    let mut entries = Vec::new();
+    for index in 0..MAX_JUMP_TABLE_ENTRIES {
+        let Some(byte_offset) = index.checked_mul(entry_size as usize) else { break };
+        let Some(offset) = file_offset.checked_add(byte_offset) else { break };
+        let raw = match entry_size {
+            8 => {
+                let Some(bytes) = data.get(offset..offset.saturating_add(8)) else { break };
+                u64::from_le_bytes(bytes.try_into().expect("eight-byte jump table entry"))
+            }
+            4 => {
+                let Some(bytes) = data.get(offset..offset.saturating_add(4)) else { break };
+                u64::from(u32::from_le_bytes(bytes.try_into().expect("four-byte jump table entry")))
+            }
+            _ => break,
+        };
+        let possible_targets = if entry_size == 8 {
+            vec![raw]
+        } else {
+            let relative = (raw as u32 as i32) as i64;
+            table_address
+                .checked_add_signed(relative)
+                .into_iter()
+                .chain(std::iter::once(raw))
+                .collect::<Vec<_>>()
+        };
+        let valid_targets = possible_targets
+            .into_iter()
+            .filter(|target| is_executable_address(*target, code_sections))
+            .collect::<std::collections::BTreeSet<_>>();
+        if valid_targets.len() != 1 { break; }
+        let target_address = *valid_targets.first().expect("one validated target");
+        let Some(entry_address) = table_address.checked_add(byte_offset as u64) else { break };
+        entries.push(JumpTableEntry { index, entry_address, raw_value: raw, target_address });
+    }
+    entries
+}
+
+fn collect_jump_table_candidates(
+    file: &object::File<'_>,
+    functions: &[DisassembledFunction],
+    code_sections: &[(String, u64, &[u8])],
+) -> Vec<JumpTableCandidate> {
+    let mut candidates = Vec::new();
+    for function in functions {
+        for instruction in &function.instructions {
+            if instruction.flow != "IndirectBranch"
+                || instruction.memory_index_register.is_none()
+                || !matches!(instruction.memory_index_scale, Some(4 | 8))
+            {
+                continue;
+            }
+            let entry_size = instruction.memory_index_scale.unwrap_or_default();
+            let base_register = instruction.memory_base_register.clone();
+            let table_address = if matches!(base_register.as_deref(), Some("RIP" | "EIP")) {
+                instruction.memory_reference_address
+            } else if base_register.is_none() {
+                instruction.memory_displacement
+            } else {
+                None
+            };
+            let mut entries = Vec::new();
+            if let Some(address) = table_address {
+                for section in file.sections() {
+                    if !matches!(section.kind(), SectionKind::Data | SectionKind::ReadOnlyData) {
+                        continue;
+                    }
+                    let section_address = section.address();
+                    let Ok(data) = section.data() else { continue };
+                    let section_end = section_address.saturating_add(data.len() as u64);
+                    if address < section_address || address >= section_end { continue; }
+                    let offset = (address - section_address) as usize;
+                    entries = resolve_jump_table_entries(address, entry_size, data, offset, code_sections);
+                    break;
+                }
+            }
+            let resolution = if entries.len() >= 2 {
+                "resolved_entries"
+            } else if table_address.is_some() {
+                "table_address_found_but_entries_unresolved"
+            } else {
+                "runtime_base_register_unresolved"
+            };
+            candidates.push(JumpTableCandidate {
+                instruction_address: instruction.address,
+                function: function.name.clone(),
+                table_address,
+                index_register: instruction.memory_index_register.clone().unwrap_or_default(),
+                base_register,
+                entry_size,
+                entries,
+                resolution: resolution.to_owned(),
+            });
+        }
+    }
+    candidates.sort_by_key(|candidate| candidate.instruction_address);
+    candidates
 }
 
 fn collect_relocation_evidence(
@@ -1280,6 +1451,10 @@ pub fn disassemble_binary_bytes(
     let mut indirect_control_flow_sites = collect_indirect_control_flow_sites(&functions);
     let relocation_evidence = collect_relocation_evidence(&file, bytes);
     attach_relocation_evidence(&mut indirect_control_flow_sites, &relocation_evidence);
+    let jump_tables = collect_jump_table_candidates(&file, &functions, &code_sections);
+    if jump_tables.iter().any(|table| table.entries.len() >= 2) {
+        limitations.push("indexed indirect branches yielded bounded jump-table entries; table bounds are heuristic and only entries pointing into executable sections are retained".to_owned());
+    }
     let decoded_instructions = functions.iter().map(|function| function.instructions.len()).sum();
     Ok(DisassemblyReport {
         path: display_path.into(),
@@ -1289,6 +1464,7 @@ pub fn disassemble_binary_bytes(
         entry_point,
         functions,
         indirect_control_flow_sites,
+        jump_tables,
         decoded_instructions,
         limitations,
     })
@@ -1451,6 +1627,10 @@ mod tests {
             flow: "Call".to_owned(),
             branch_target: Some(0x2000),
             memory_reference_address: None,
+            memory_base_register: None,
+            memory_index_register: None,
+            memory_index_scale: None,
+            memory_displacement: None,
             valid: true,
         };
         let mut functions = vec![
@@ -1501,6 +1681,10 @@ mod tests {
             flow: flow.to_owned(),
             branch_target: target,
             memory_reference_address: None,
+            memory_base_register: None,
+            memory_index_register: None,
+            memory_index_scale: None,
+            memory_displacement: None,
             valid: true,
         };
         let instructions = vec![
@@ -1726,6 +1910,44 @@ mod tests {
         truncated[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
         truncated[0x80..0x84].copy_from_slice(b"PE\0\0");
         assert!(collect_pe_iat_evidence(&truncated, 0x1400_0000).is_empty());
+    }
+
+
+    #[test]
+    fn resolves_bounded_absolute_and_relative_jump_table_entries() {
+        let code = [0x90u8; 0x100];
+        let code_sections = vec![(".text".to_owned(), 0x1000, code.as_slice())];
+        let mut absolute = vec![0u8; 24];
+        absolute[0..8].copy_from_slice(&0x1010u64.to_le_bytes());
+        absolute[8..16].copy_from_slice(&0x1020u64.to_le_bytes());
+        absolute[16..24].copy_from_slice(&0x9000u64.to_le_bytes());
+        let entries = resolve_jump_table_entries(0x2000, 8, &absolute, 0, &code_sections);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].target_address, 0x1010);
+        assert_eq!(entries[1].target_address, 0x1020);
+
+        let mut relative = vec![0u8; 12];
+        relative[0..4].copy_from_slice(&(0x1010i32 - 0x3000i32).to_le_bytes());
+        relative[4..8].copy_from_slice(&(0x1020i32 - 0x3000i32).to_le_bytes());
+        relative[8..12].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        let entries = resolve_jump_table_entries(0x3000, 4, &relative, 0, &code_sections);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].target_address, 0x1010);
+        assert_eq!(entries[1].target_address, 0x1020);
+    }
+
+    #[test]
+    fn indexed_indirect_branch_metadata_is_preserved_by_x86_decoder() {
+        // jmp qword ptr [rip + 0x10 + rax*8]
+        let code = [0xFF, 0x24, 0xC5, 0x10, 0x00, 0x00, 0x00];
+        let (instructions, truncated, _) = decode_x86_recursive(64, &code, 0x1000, 10);
+        assert!(!truncated);
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].flow, "IndirectBranch");
+        assert_eq!(instructions[0].memory_index_register.as_deref(), Some("RAX"));
+        assert_eq!(instructions[0].memory_index_scale, Some(8));
+        assert_eq!(instructions[0].memory_base_register.as_deref(), Some("RIP"));
+        assert_eq!(instructions[0].memory_reference_address, Some(0x1017));
     }
 
     #[test]
