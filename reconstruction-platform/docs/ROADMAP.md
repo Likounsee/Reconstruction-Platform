@@ -134,7 +134,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Verify DWARF line-table extraction against synthetic ELF executables containing real DWARF v4 sections, including GNU `.zdebug_line` Zlib compression and ELF `SHF_COMPRESSED` Zlib/Zstandard section headers, with source-path and line/address assertions.
 - [x] Load bounded GNU `.zdebug_*` sections and decompress Zlib/Zstandard payloads with declared-size and total-section budgets; GNU Zlib `.zdebug_line` is covered end-to-end by an ELF fixture.
 - [x] Initial external split-DWARF `.dwo`/`.dwp` loading for function names/ranges, strict DWO-ID matching, skeleton attribute relocation and bounded companion parsing; CLI accepts `--dwarf-companion`.
-- [ ] Add valid `.dwo`/`.dwp` end-to-end fixtures, merge split line tables and support supplementary objects/cross-unit references.
+- [ ] Add a valid `.dwp` package end-to-end fixture, merge split line tables and support supplementary objects/cross-unit references.
 - [x] Parse Mach-O compact-unwind regular and compressed second-level pages to recover bounded function-entry candidates.
 - [x] Parse Mach-O FAT/FAT64 architecture tables, validate slice ranges/alignment/overlap, and disassemble each supported slice independently.
 - [ ] Decode compact-unwind register encodings, personalities and LSDA semantics; support additional Mach-O endian/architecture variants and real-world universal-binary corpus validation.
