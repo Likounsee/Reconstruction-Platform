@@ -5494,6 +5494,25 @@ mod tests {
     }
 
     #[test]
+    fn resolves_thumb_literal_pool_outside_function_boundary() {
+        // Thumb LDR literal and BX are inside the function; the pool follows it.
+        let section = [
+            0x00, 0x48, // 0x1000: ldr r0, [pc, #0]
+            0x00, 0x47, // 0x1002: bx r0
+            0x01, 0x20, 0x00, 0x00, // 0x1004: literal 0x2001
+        ];
+        let function = &section[..4];
+        let (instructions, truncated, calls) = decode_armv7_recursive_with_literals(
+            function, 0x1000, &section, 0x1000, true, 16,
+        );
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        let bx = instructions.iter().find(|instruction| instruction.address == 0x1002)
+            .expect("Thumb BX R0 instruction");
+        assert_eq!(bx.branch_target, Some(0x2000));
+    }
+
+    #[test]
     fn resolves_a32_bx_literal_target_and_interworks_to_thumb() {
         // ldr r0, [pc]; bx r0; literal 0x100d; Thumb NOP at 0x100c.
         let code = [
