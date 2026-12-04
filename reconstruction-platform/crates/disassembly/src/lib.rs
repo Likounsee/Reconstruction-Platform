@@ -1947,6 +1947,7 @@ fn collect_dwarf_function_candidates(
     let mut units = dwarf.units();
     let mut unit_count = 0usize;
     let mut entry_count = 0usize;
+    let mut line_row_budget_exhausted = false;
     while output.len() < MAX_FUNCTION_SYMBOLS {
         let header = match units.next() {
             Ok(Some(header)) => header,
@@ -1969,8 +1970,9 @@ fn collect_dwarf_function_candidates(
                 continue;
             }
         };
-        if let Some(program) = unit.line_program.clone() {
-            let mut rows = program.rows();
+        if !line_row_budget_exhausted {
+            if let Some(program) = unit.line_program.clone() {
+                let mut rows = program.rows();
             loop {
                 let (header, row) = match rows.next_row() {
                     Ok(Some(row)) => row,
@@ -2013,8 +2015,10 @@ fn collect_dwarf_function_candidates(
                     limitations.push(format!(
                         "DWARF line-row parsing capped at {MAX_DWARF_LINE_ROWS} records"
                     ));
+                    line_row_budget_exhausted = true;
                     break;
                 }
+            }
             }
         }
 
