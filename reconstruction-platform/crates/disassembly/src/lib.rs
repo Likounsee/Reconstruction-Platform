@@ -800,6 +800,103 @@ fn resolve_arm_register_value(
     None
 }
 
+fn resolve_arm_register_value_across_blocks(
+    instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
+    before_address: u64,
+    register: &str,
+    code: &[u8],
+    code_address: u64,
+    thumb: bool,
+    depth: u8,
+    visited: &mut std::collections::HashSet<u64>,
+) -> Option<u64> {
+    if depth >= 8 || !visited.insert(before_address) {
+        return None;
+    }
+    if let Some(value) = resolve_arm_register_value(
+        instructions, before_address, register, code, code_address, thumb, depth,
+    ) {
+        visited.remove(&before_address);
+        return Some(value);
+    }
+
+    let wanted = parse_arm_register(register)?;
+    let mut block_start = before_address;
+    let mut expected_address = before_address;
+    let mut found_definition = false;
+    for (_, previous) in instructions.range(..before_address).rev().take(16) {
+        if previous.address.checked_add(u64::from(previous.size))? != expected_address
+            || previous.flow != "Next"
+            || !previous.valid
+        {
+            break;
+        }
+        expected_address = previous.address;
+        block_start = previous.address;
+        if split_arm_operands(&previous.operands)
+            .first()
+            .and_then(|part| parse_arm_register(part)) == Some(wanted)
+        {
+            found_definition = true;
+            break;
+        }
+    }
+    // An unsupported write in this block is a hard barrier: never carry an
+    // older value through a definition we cannot model.
+    if found_definition {
+        visited.remove(&before_address);
+        return None;
+    }
+
+    let mut predecessors = Vec::new();
+    for candidate in instructions.values() {
+        let end = candidate.address.checked_add(u64::from(candidate.size));
+        let fallthrough = end == Some(block_start)
+            && candidate.flow == "ConditionalBranch";
+        let taken = candidate.branch_target == Some(block_start)
+            && matches!(
+                candidate.flow.as_str(),
+                "UnconditionalBranch" | "ConditionalBranch" | "IndirectBranch"
+            );
+        if (fallthrough || taken) && candidate.valid {
+            predecessors.push(candidate.address);
+            if predecessors.len() > 16 {
+                visited.remove(&before_address);
+                return None;
+            }
+        }
+    }
+    if predecessors.is_empty() {
+        visited.remove(&before_address);
+        return None;
+    }
+
+    let mut agreed = None;
+    for predecessor in predecessors {
+        let value = resolve_arm_register_value_across_blocks(
+            instructions,
+            predecessor,
+            register,
+            code,
+            code_address,
+            thumb,
+            depth + 1,
+            visited,
+        );
+        let Some(value) = value else {
+            visited.remove(&before_address);
+            return None;
+        };
+        if agreed.is_some_and(|existing| existing != value) {
+            visited.remove(&before_address);
+            return None;
+        }
+        agreed = Some(value);
+    }
+    visited.remove(&before_address);
+    agreed
+}
+
 fn resolve_arm_indirect_target(
     instruction: &DisassembledInstruction,
     code: &[u8],
@@ -1042,6 +1139,54 @@ fn decode_armv7_recursive(
             }
         } else if next_address < code_end {
             pending.insert((next_address, current_thumb));
+        }
+    }
+
+    // The initial recursive walk may reach an indirect branch before all of
+    // its predecessor blocks have been decoded. Retry unresolved BX/BLX
+    // register targets once the bounded instruction map is complete.
+    let unresolved: Vec<_> = decoded
+        .values()
+        .filter(|instruction| {
+            instruction.branch_target.is_none()
+                && matches!(instruction.flow.as_str(), "IndirectBranch" | "Call")
+                && matches!(
+                    instruction.mnemonic.to_ascii_lowercase().as_str(),
+                    "bx" | "bxj" | "blx"
+                )
+        })
+        .cloned()
+        .collect();
+    for instruction in unresolved {
+        let Some(register) = split_arm_operands(&instruction.operands)
+            .first()
+            .and_then(|operand| parse_arm_register(operand))
+        else {
+            continue;
+        };
+        let Some(raw_target) = resolve_arm_register_value_across_blocks(
+            &decoded,
+            instruction.address,
+            &format!("r{register}"),
+            code,
+            address,
+            thumb,
+            0,
+            &mut BTreeSet::new(),
+        ) else {
+            continue;
+        };
+        let target_thumb = raw_target & 1 != 0;
+        let target = if target_thumb {
+            raw_target & !1
+        } else {
+            raw_target & !3
+        };
+        if let Some(resolved) = decoded.get_mut(&instruction.address) {
+            resolved.branch_target = Some(target);
+        }
+        if instruction.flow == "Call" {
+            call_targets.insert(if target_thumb { target | 1 } else { target & !1 });
         }
     }
 
@@ -5333,6 +5478,72 @@ mod tests {
         assert_eq!(bx.branch_target, Some(0x100c));
         assert!(instructions.iter().any(|instruction| instruction.address == 0x100c && instruction.size == 2),
             "resolved Thumb target was not decoded: {instructions:?}");
+    }
+
+    #[test]
+    fn resolves_a32_bx_register_target_across_basic_blocks() {
+        // ldr r0, [pc, #4]; b to BX block; literal 0x1021; BX r0.
+        // The register definition is in a predecessor block separated by B.
+        let code = [
+            0x04, 0x00, 0x9f, 0xe5, // 0x1000: ldr r0, [pc, #4]
+            0x01, 0x00, 0x00, 0xea, // 0x1004: b 0x1010
+            0x00, 0x00, 0xa0, 0xe1, // 0x1008: unreachable
+            0x21, 0x10, 0x00, 0x00, // 0x100c: literal 0x1021
+            0x10, 0xff, 0x2f, 0xe1, // 0x1010: bx r0
+            0x00, 0x00, 0xa0, 0xe1, // 0x1014: fallthrough
+            0x00, 0xbf, 0x00, 0xbf, // 0x1018: padding
+            0x00, 0xbf, 0x00, 0xbf, // 0x1020: Thumb NOPs
+        ];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&code, 0x1000, false, 32);
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        let bx = instructions.iter().find(|instruction| instruction.address == 0x1010)
+            .expect("BX R0 instruction");
+        assert_eq!(bx.flow, "IndirectBranch");
+        assert_eq!(bx.branch_target, Some(0x1020));
+    }
+
+    #[test]
+    fn does_not_resolve_arm_register_target_when_predecessors_disagree() {
+        let instructions = std::collections::BTreeMap::from([
+            (0x1000, DisassembledInstruction {
+                address: 0x1000, size: 4, bytes: vec![], mnemonic: "mov".into(),
+                operands: "r0, #0x2001".into(), flow: "Next".into(),
+                branch_target: None, memory_reference_address: None,
+                memory_base_register: None, memory_index_register: None,
+                memory_index_scale: None, memory_displacement: None,
+                written_register: None, valid: true,
+            }),
+            (0x1004, DisassembledInstruction {
+                address: 0x1004, size: 4, bytes: vec![], mnemonic: "b".into(),
+                operands: "0x1010".into(), flow: "UnconditionalBranch".into(),
+                branch_target: Some(0x1010), memory_reference_address: None,
+                memory_base_register: None, memory_index_register: None,
+                memory_index_scale: None, memory_displacement: None,
+                written_register: None, valid: true,
+            }),
+            (0x1008, DisassembledInstruction {
+                address: 0x1008, size: 4, bytes: vec![], mnemonic: "mov".into(),
+                operands: "r0, #0x3001".into(), flow: "Next".into(),
+                branch_target: None, memory_reference_address: None,
+                memory_base_register: None, memory_index_register: None,
+                memory_index_scale: None, memory_displacement: None,
+                written_register: None, valid: true,
+            }),
+            (0x100c, DisassembledInstruction {
+                address: 0x100c, size: 4, bytes: vec![], mnemonic: "b".into(),
+                operands: "0x1010".into(), flow: "UnconditionalBranch".into(),
+                branch_target: Some(0x1010), memory_reference_address: None,
+                memory_base_register: None, memory_index_register: None,
+                memory_index_scale: None, memory_displacement: None,
+                written_register: None, valid: true,
+            }),
+        ]);
+        let resolved = resolve_arm_register_value_across_blocks(
+            &instructions, 0x1010, "r0", &[], 0x1000, false, 0,
+            &mut std::collections::HashSet::new(),
+        );
+        assert_eq!(resolved, None);
     }
 
     #[test]
