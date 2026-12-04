@@ -2733,6 +2733,15 @@ fn collect_dwarf_function_candidates(
             }
         }
     }
+    if let Some(companion) = dwarf_companion {
+        collect_dwarf_companion_candidates(
+            &owned_dwarf,
+            companion,
+            endian,
+            output,
+            limitations,
+        );
+    }
 }
 
 fn collect_split_dwarf_unit<R: gimli::Reader>(
@@ -2811,8 +2820,8 @@ fn collect_split_dwarf_unit<R: gimli::Reader>(
     }
 }
 
-fn collect_dwarf_companion_candidates<R: gimli::Reader<Offset = usize>>(
-    parent: &gimli::Dwarf<R>,
+fn collect_dwarf_companion_candidates(
+    parent_sections: &gimli::DwarfSections<Vec<u8>>,
     bytes: &[u8],
     endian: gimli::RunTimeEndian,
     output: &mut Vec<FunctionCandidate>,
@@ -2915,6 +2924,7 @@ fn collect_dwarf_companion_candidates<R: gimli::Reader<Offset = usize>>(
                 return;
             }
         };
+        let parent = parent_sections.borrow(|section| EndianSlice::new(section, endian));
         let mut units = parent.units();
         let mut matched = 0usize;
         loop {
@@ -2934,7 +2944,7 @@ fn collect_dwarf_companion_candidates<R: gimli::Reader<Offset = usize>>(
                 }
             };
             let Some(id) = skeleton.dwo_id else { continue };
-            match package.find_cu(id, parent) {
+            match package.find_cu(id, &parent) {
                 Ok(Some(split)) => {
                     let mut split_units = split.units();
                     loop {
@@ -2976,8 +2986,9 @@ fn collect_dwarf_companion_candidates<R: gimli::Reader<Offset = usize>>(
                 return;
             }
         };
+        let parent = parent_sections.borrow(|section| EndianSlice::new(section, endian));
         let mut split = owned.borrow(|section| EndianSlice::new(section, endian));
-        split.make_dwo(parent);
+        split.make_dwo(&parent);
         let mut units = split.units();
         let mut matched = 0usize;
         loop {
@@ -3032,9 +3043,6 @@ fn collect_dwarf_companion_candidates<R: gimli::Reader<Offset = usize>>(
         if matched == 0 {
             limitations.push("DWO companion contains no unit matching a parent skeleton DWO ID".to_owned());
         }
-    }
-    if let Some(companion) = dwarf_companion {
-        collect_dwarf_companion_candidates(&dwarf, companion, endian, output, limitations);
     }
 }
 
