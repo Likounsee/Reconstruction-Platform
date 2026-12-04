@@ -2411,6 +2411,91 @@ pub fn disassemble_binary_bytes(
             actual: bytes.len() as u64,
         });
     }
+    let display_path = display_path.into();
+    if let Some(slices) = parse_macho_fat_slices(bytes)
+        .map_err(DisassemblyError::Parse)?
+    {
+        let total_budget = max_instructions.clamp(1, MAX_INSTRUCTIONS);
+        let base_budget = total_budget / slices.len();
+        let remainder = total_budget % slices.len();
+        let mut slice_reports = Vec::with_capacity(slices.len());
+        let mut limitations = Vec::new();
+
+        for (index, slice) in slices.iter().enumerate() {
+            let slice_bytes = &bytes[slice.offset..slice.offset + slice.size];
+            let slice_budget = base_budget + usize::from(index < remainder);
+            let slice_path = format!(
+                "{display_path} [Mach-O CPU {:#x}/{:#x}]",
+                slice.cpu_type, slice.cpu_subtype
+            );
+            if slice_budget == 0 {
+                let error = "global instruction budget leaves no capacity for this architecture slice".to_owned();
+                limitations.push(format!("slice {index}: {error}"));
+                slice_reports.push(MachOSliceReport {
+                    cpu_type: slice.cpu_type,
+                    cpu_subtype: slice.cpu_subtype,
+                    file_offset: slice.offset as u64,
+                    file_size: slice.size as u64,
+                    architecture: "not_analyzed".to_owned(),
+                    bitness: 0,
+                    report: None,
+                    error: Some(error),
+                });
+                continue;
+            }
+
+            match disassemble_binary_bytes(slice_path, slice_bytes, slice_budget) {
+                Ok(report) => {
+                    let architecture = report.architecture.clone();
+                    let bitness = report.bitness;
+                    slice_reports.push(MachOSliceReport {
+                        cpu_type: slice.cpu_type,
+                        cpu_subtype: slice.cpu_subtype,
+                        file_offset: slice.offset as u64,
+                        file_size: slice.size as u64,
+                        architecture,
+                        bitness,
+                        report: Some(Box::new(report)),
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    limitations.push(format!("slice {index}: {message}"));
+                    slice_reports.push(MachOSliceReport {
+                        cpu_type: slice.cpu_type,
+                        cpu_subtype: slice.cpu_subtype,
+                        file_offset: slice.offset as u64,
+                        file_size: slice.size as u64,
+                        architecture: "unsupported_or_invalid".to_owned(),
+                        bitness: 0,
+                        report: None,
+                        error: Some(message),
+                    });
+                }
+            }
+        }
+
+        return Ok(DisassemblyReport {
+            path: display_path,
+            format: "MachOUniversal".to_owned(),
+            architecture: "Universal".to_owned(),
+            bitness: 0,
+            entry_point: 0,
+            functions: Vec::new(),
+            indirect_control_flow_sites: Vec::new(),
+            jump_tables: Vec::new(),
+            source_lines: Vec::new(),
+            decoded_instructions: slice_reports
+                .iter()
+                .filter_map(|slice| slice.report.as_ref())
+                .map(|report| report.decoded_instructions)
+                .sum(),
+            limitations,
+            macho_slices: slice_reports,
+        });
+    }
+
     let file = object::File::parse(bytes)
         .map_err(|error| DisassemblyError::Parse(error.to_string()))?;
     let architecture = format!("{:?}", file.architecture());
@@ -2490,6 +2575,24 @@ pub fn disassemble_binary_bytes(
             );
         } else {
             limitations.push("skipped Mach-O LC_FUNCTION_STARTS because the function candidate budget is exhausted".to_owned());
+        }
+
+        if let Some(text_address) = parse_macho_text_segment_address(bytes) {
+            if let Some(unwind_section) = file.section_by_name("__unwind_info") {
+                match unwind_section.data() {
+                    Ok(data) => {
+                        let remaining = MAX_FUNCTION_SYMBOLS.saturating_sub(function_symbols.len());
+                        function_symbols.extend(
+                            parse_macho_compact_unwind(data, text_address, &mut limitations)
+                                .into_iter()
+                                .take(remaining),
+                        );
+                    }
+                    Err(error) => limitations.push(format!("could not read Mach-O __unwind_info: {error}")),
+                }
+            }
+        } else if file.section_by_name("__unwind_info").is_some() {
+            limitations.push("could not locate the Mach-O __TEXT segment for compact-unwind addresses".to_owned());
         }
     }
     function_symbols.sort_by_key(|candidate| candidate.address);
@@ -2772,7 +2875,7 @@ pub fn disassemble_binary_bytes(
     }
     let decoded_instructions = functions.iter().map(|function| function.instructions.len()).sum();
     Ok(DisassemblyReport {
-        path: display_path.into(),
+        path: display_path,
         format: format!("{:?}", file.format()),
         architecture,
         bitness,
@@ -3684,6 +3787,135 @@ mod tests {
         assert_eq!(functions[0].address, 0x1_0000_0010);
         assert_eq!(functions[1].address, 0x1_0000_0030);
         assert_eq!(functions[0].recovered_from, "macho_lc_function_starts");
+    }
+
+    #[test]
+    fn parses_macho_compact_unwind_regular_second_level_page() {
+        fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut data = vec![0u8; 76];
+        put_u32(&mut data, 0, 1); // version
+        put_u32(&mut data, 4, 28); // common encodings
+        put_u32(&mut data, 8, 0);
+        put_u32(&mut data, 20, 28); // index array
+        put_u32(&mut data, 24, 2); // one page plus sentinel
+        put_u32(&mut data, 28, 0);
+        put_u32(&mut data, 32, 52);
+        put_u32(&mut data, 40, 0x100);
+        put_u32(&mut data, 44, 0);
+        put_u32(&mut data, 52, 2); // regular page
+        put_u16(&mut data, 56, 8);
+        put_u16(&mut data, 58, 2);
+        put_u32(&mut data, 60, 0x10);
+        put_u32(&mut data, 64, 0x0100_0000);
+        put_u32(&mut data, 68, 0x20);
+        put_u32(&mut data, 72, 0x0200_0000);
+
+        let mut limitations = Vec::new();
+        let functions = parse_macho_compact_unwind(&data, 0x1_0000_0000, &mut limitations);
+        assert_eq!(functions.len(), 2, "limitations: {limitations:?}");
+        assert_eq!(functions[0].address, 0x1_0000_0010);
+        assert_eq!(functions[1].address, 0x1_0000_0020);
+        assert_eq!(functions[0].recovered_from, "macho_compact_unwind");
+    }
+
+    #[test]
+    fn parses_macho_compact_unwind_compressed_second_level_page() {
+        fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut data = vec![0u8; 76];
+        put_u32(&mut data, 0, 1);
+        put_u32(&mut data, 20, 28);
+        put_u32(&mut data, 24, 2);
+        put_u32(&mut data, 28, 0);
+        put_u32(&mut data, 32, 52);
+        put_u32(&mut data, 40, 0x100);
+        put_u32(&mut data, 44, 0);
+        put_u32(&mut data, 52, 3); // compressed page
+        put_u16(&mut data, 56, 12);
+        put_u16(&mut data, 58, 2);
+        put_u16(&mut data, 60, 20);
+        put_u16(&mut data, 62, 1);
+        put_u32(&mut data, 64, 0x0000_0030);
+        put_u32(&mut data, 68, 0x0000_0040);
+        put_u32(&mut data, 72, 0x0100_0000); // page-local encoding
+
+        let mut limitations = Vec::new();
+        let functions = parse_macho_compact_unwind(&data, 0x5000, &mut limitations);
+        assert_eq!(functions.len(), 2, "limitations: {limitations:?}");
+        assert_eq!(functions[0].address, 0x5030);
+        assert_eq!(functions[1].address, 0x5040);
+    }
+
+    #[test]
+    fn parses_macho_fat_and_fat64_architecture_slices() {
+        fn put_be_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        fn put_be_u64(data: &mut [u8], offset: usize, value: u64) {
+            data[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+        }
+
+        let mut fat = vec![0u8; 0x140];
+        fat[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        put_be_u32(&mut fat, 4, 2);
+        put_be_u32(&mut fat, 8, 0x0100_0007); // x86_64
+        put_be_u32(&mut fat, 12, 3);
+        put_be_u32(&mut fat, 16, 0x100);
+        put_be_u32(&mut fat, 20, 0x20);
+        put_be_u32(&mut fat, 24, 4);
+        put_be_u32(&mut fat, 28, 0x0100_000c); // arm64
+        put_be_u32(&mut fat, 32, 0);
+        put_be_u32(&mut fat, 36, 0x120);
+        put_be_u32(&mut fat, 40, 0x20);
+        put_be_u32(&mut fat, 44, 4);
+        let slices = parse_macho_fat_slices(&fat).expect("valid FAT header").expect("FAT file");
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0].cpu_type, 0x0100_0007);
+        assert_eq!(slices[1].cpu_type, 0x0100_000c);
+        assert_eq!(slices[0].offset, 0x100);
+
+        let mut fat64 = vec![0u8; 0x140];
+        fat64[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbf]);
+        put_be_u32(&mut fat64, 4, 1);
+        put_be_u32(&mut fat64, 8, 0x0100_000c);
+        put_be_u32(&mut fat64, 12, 0);
+        put_be_u64(&mut fat64, 16, 0x100);
+        put_be_u64(&mut fat64, 24, 0x40);
+        put_be_u32(&mut fat64, 32, 4);
+        let slices = parse_macho_fat_slices(&fat64).expect("valid FAT64 header").expect("FAT64 file");
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].offset, 0x100);
+        assert_eq!(slices[0].size, 0x40);
+    }
+
+    #[test]
+    fn rejects_overlapping_and_truncated_macho_fat_slices() {
+        fn put_be_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        let mut data = vec![0u8; 0x100];
+        data[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        put_be_u32(&mut data, 4, 2);
+        put_be_u32(&mut data, 16, 0x80);
+        put_be_u32(&mut data, 20, 0x40);
+        put_be_u32(&mut data, 24, 0);
+        put_be_u32(&mut data, 28, 0x0100_000c);
+        put_be_u32(&mut data, 36, 0xa0);
+        put_be_u32(&mut data, 40, 0x40);
+        put_be_u32(&mut data, 44, 0);
+        assert!(parse_macho_fat_slices(&data).is_err());
+        assert!(parse_macho_fat_slices(&data[..12]).is_err());
     }
 
     #[test]
