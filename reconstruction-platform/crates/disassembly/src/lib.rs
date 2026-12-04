@@ -2413,6 +2413,9 @@ fn decompress_dwarf_section(
     compressed: object::read::CompressedData<'_>,
     max_size: usize,
 ) -> Result<Vec<u8>, String> {
+    use object::read::CompressionFormat;
+    use std::io::Read;
+
     let declared_size = usize::try_from(compressed.uncompressed_size)
         .map_err(|_| "declared decompressed size does not fit memory limits".to_owned())?;
     if declared_size > max_size {
@@ -2420,10 +2423,34 @@ fn decompress_dwarf_section(
             "declared decompressed size {declared_size} exceeds the limit {max_size}"
         ));
     }
-    let bytes = compressed
-        .decompress()
-        .map_err(|error| error.to_string())?
-        .into_owned();
+
+    let mut bytes = Vec::with_capacity(declared_size);
+    let output_limit = u64::try_from(declared_size)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    match compressed.format {
+        CompressionFormat::None => bytes.extend_from_slice(compressed.data),
+        CompressionFormat::Zlib => {
+            let decoder = flate2::read::ZlibDecoder::new(compressed.data);
+            decoder
+                .take(output_limit)
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("invalid zlib stream: {error}"))?;
+        }
+        CompressionFormat::Zstandard => {
+            let decoder = zstd::stream::read::Decoder::new(compressed.data)
+                .map_err(|error| format!("invalid zstandard stream: {error}"))?;
+            decoder
+                .take(output_limit)
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("invalid zstandard stream: {error}"))?;
+        }
+        CompressionFormat::Unknown => {
+            return Err("unsupported DWARF compression format".to_owned());
+        }
+        _ => return Err("unsupported DWARF compression format".to_owned()),
+    }
+
     if bytes.len() != declared_size {
         return Err(format!(
             "decompressed size mismatch: expected {declared_size} bytes, got {}",
