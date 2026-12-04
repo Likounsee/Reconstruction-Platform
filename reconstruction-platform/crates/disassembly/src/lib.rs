@@ -1713,7 +1713,15 @@ fn parse_eh_frame_function_ranges(
     let mut entries = eh_frame.entries(&bases);
     let mut output = Vec::new();
     let mut entry_count = 0usize;
-    while let Some(entry) = entries.next() {
+    loop {
+        let entry = match entries.next() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(error) => {
+                limitations.push(format!("stopped .eh_frame parsing after malformed CFI data: {error}"));
+                break;
+            }
+        };
         if entry_count >= MAX_FUNCTION_SYMBOLS {
             limitations.push(format!(
                 ".eh_frame entry parsing capped at {MAX_FUNCTION_SYMBOLS} records"
@@ -1722,10 +1730,10 @@ fn parse_eh_frame_function_ranges(
         }
         entry_count += 1;
         match entry {
-            Ok(gimli::CieOrFde::Cie(_)) => {}
-            Ok(gimli::CieOrFde::Fde(partial)) => {
-                let fde = match partial.parse(|section, bases, offset| {
-                    section.cie_from_offset(bases, offset)
+            gimli::CieOrFde::Cie(_) => {}
+            gimli::CieOrFde::Fde(partial) => {
+                let fde = match partial.parse(|_, bases, offset| {
+                    eh_frame.cie_from_offset(bases, offset)
                 }) {
                     Ok(fde) => fde,
                     Err(error) => {
@@ -1747,10 +1755,6 @@ fn parse_eh_frame_function_ranges(
                     declared_size: Some(size),
                     recovered_from: "eh_frame_fde".to_owned(),
                 });
-            }
-            Err(error) => {
-                limitations.push(format!("stopped .eh_frame parsing after malformed CFI data: {error}"));
-                break;
             }
         }
     }
