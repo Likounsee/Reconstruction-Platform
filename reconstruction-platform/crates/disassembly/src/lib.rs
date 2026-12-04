@@ -114,7 +114,6 @@ pub struct DisassembledFunction {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct JumpTableEntry {
     pub index: usize,
     pub entry_address: u64,
