@@ -12,7 +12,7 @@
 - [ ] Analyse des architectures fat/universal Mach-O et des exécutables multi-architecture.
 - [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.
 - [x] Premier décodeur AArch64 little-endian avec parcours récursif des branches directes, appels BL, retours et CFG.
-- [ ] ARM32/Thumb, NEON, SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
+- [x] Premier décodage linéaire borné ARMv7 A32 et Thumb/Thumb-2, avec sélection du mode Thumb depuis le bit bas des symboles ARM.\n- [ ] Parcours récursif des branches ARM/Thumb, interworking ARM/Thumb, récupération des tables de saut ARM et support NEON ARMv7.\n- [ ] SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
 - [x] Inventaire des appels/branchements indirects x86/x64 et AArch64 dans le rapport, avec localisation des slots mémoire RIP-relative sans les confondre avec les destinations finales.
 - [x] Corrélation des slots indirects avec les relocations de sections et relocations dynamiques, avec type et symbole cible lorsque la correspondance est unique ; aucune destination n'est inventée pour un symbole importé non défini.
 - [x] Lecture bornée des tables d'import PE32/PE32+ standard et différées (Delay Import Directory), association des slots IAT/Delay-IAT aux DLL et noms/ordinaux ; conversion VA/RVA contrôlée et adresses de destination runtime laissées inconnues.
