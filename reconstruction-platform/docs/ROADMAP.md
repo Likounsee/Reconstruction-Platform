@@ -14,6 +14,7 @@
 - [x] Premier décodeur AArch64 little-endian avec parcours récursif des branches directes, appels BL, retours et CFG.
 - [x] Premier décodage linéaire borné ARMv7 A32 et Thumb/Thumb-2, avec sélection du mode Thumb depuis le bit bas des symboles ARM.
 - [x] Parcours récursif des branches ARM/Thumb et appels directs, avec première prise en charge des bascules interworking BLX ; test A32 BLX immédiat et conservation du bit d'état Thumb dans la cible récupérée.
+- [x] Calcul de la cible Thumb BLX immédiat conforme à `Align(PC, 4)`, avec test de l'interworking Thumb vers A32 à une adresse d'instruction alignée sur 2 octets.
 - [x] Inventaire des transferts indirects ARMv7/Thumb : BX/BXJ, BLX registre, écritures PC via MOV/LDR/ALU, POP/LDM vers PC et TBB/TBH ; distinction des retours usuels et des cibles non résolues.
 - [ ] Récupération des tables de saut ARM et support NEON ARMv7.
 - [ ] SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
