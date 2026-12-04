@@ -143,3 +143,5 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [ ] Decode compact-unwind register encodings, personalities and LSDA semantics; support additional Mach-O endian/architecture variants and real-world universal-binary corpus validation.
 
 - [x] Résoudre les lectures de littéraux ARM/Thumb dans toute la section exécutable, même lorsque le pool se trouve hors de la tranche de fonction décodée (lecture bornée, sans étendre le parcours de code à la section entière).
+
+- [x] Reconnaître et résoudre les tables de saut A32 `LDR pc, [pc, Rn, LSL #2]` lorsque le registre d'index est borné par un `CMP` et une branche non signée proche ; valider chaque destination dans une section exécutable et préserver le bit d'interworking ARM/Thumb.

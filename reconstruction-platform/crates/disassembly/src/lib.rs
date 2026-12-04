@@ -1865,6 +1865,65 @@ fn resolve_thumb_pc_relative_table(
     entries
 }
 
+fn a32_pc_relative_word_table(
+    instruction: &DisassembledInstruction,
+) -> Option<(String, u64)> {
+    if instruction.flow != "IndirectBranch"
+        || !instruction.mnemonic.eq_ignore_ascii_case("ldr")
+    {
+        return None;
+    }
+    let operands = split_arm_operands(&instruction.operands);
+    if parse_arm_register(operands.first()?) != Some(15) {
+        return None;
+    }
+    let memory = operands.get(1)?.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let memory_parts = split_arm_operands(memory);
+    if memory_parts.len() != 3 || parse_arm_register(&memory_parts[0]) != Some(15) {
+        return None;
+    }
+    let index_register = parse_arm_register(&memory_parts[1])?;
+    let mut shift = memory_parts[2].split_whitespace();
+    if !shift.next()?.eq_ignore_ascii_case("lsl")
+        || parse_arm_immediate(shift.next()?)? != 2
+        || shift.next().is_some()
+    {
+        return None;
+    }
+    let table_address = instruction.address.checked_add(8)? & !3;
+    Some((format!("r{index_register}"), table_address))
+}
+
+fn resolve_a32_pc_relative_word_table(
+    code_sections: &[(String, u64, &[u8])],
+    table_address: u64,
+    count: usize,
+) -> Vec<JumpTableEntry> {
+    let Some((_, section_address, section_data)) = code_sections.iter().find(|(_, base, data)| {
+        table_address >= *base && table_address < base.saturating_add(data.len() as u64)
+    }) else {
+        return Vec::new();
+    };
+    let Some(table_offset) = usize::try_from(table_address - *section_address).ok() else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for index in 0..count.min(MAX_JUMP_TABLE_ENTRIES) {
+        let Some(byte_offset) = index.checked_mul(4) else { break };
+        let Some(offset) = table_offset.checked_add(byte_offset) else { break };
+        let Some(bytes) = section_data.get(offset..offset.saturating_add(4)) else { break };
+        let raw_value = u64::from(u32::from_le_bytes(bytes.try_into().expect("four-byte A32 table entry")));
+        // Bit zero carries the ARM/Thumb interworking state, not part of the address.
+        let target_address = raw_value & !1;
+        if !is_executable_address(target_address, code_sections) {
+            break;
+        }
+        let Some(entry_address) = table_address.checked_add(byte_offset as u64) else { break };
+        entries.push(JumpTableEntry { index, entry_address, raw_value, target_address });
+    }
+    entries
+}
+
 fn parse_thumb_compare_immediate(operands: &str, index_register: &str) -> Option<usize> {
     let (register, immediate) = operands.split_once(',')?;
     if !register.trim().eq_ignore_ascii_case(index_register) {
@@ -1883,7 +1942,7 @@ fn parse_thumb_compare_immediate(operands: &str, index_register: &str) -> Option
 
 /// Accept only a nearby unsigned upper-bound guard before TBB/TBH.
 /// BHI after CMP #N admits indices 0..=N; BHS/BCS admits 0..N.
-fn thumb_table_index_bound(
+fn arm_table_index_bound(
     instructions: &[DisassembledInstruction],
     table_instruction_index: usize,
     index_register: &str,
@@ -1928,6 +1987,34 @@ fn collect_jump_table_candidates(
         for (instruction_index, instruction) in function.instructions.iter().enumerate() {
             let is_tbb = instruction.mnemonic.eq_ignore_ascii_case("tbb");
             let is_tbh = instruction.mnemonic.eq_ignore_ascii_case("tbh");
+            if let Some((index_register, table_address)) = a32_pc_relative_word_table(instruction) {
+                let bound = arm_table_index_bound(
+                    &function.instructions,
+                    instruction_index,
+                    &index_register,
+                );
+                let entries = bound
+                    .map(|count| resolve_a32_pc_relative_word_table(code_sections, table_address, count))
+                    .unwrap_or_default();
+                let resolution = if entries.len() >= 2 {
+                    "resolved_entries"
+                } else if bound.is_some() {
+                    "table_address_found_but_entries_unresolved"
+                } else {
+                    "missing_index_bound"
+                };
+                candidates.push(JumpTableCandidate {
+                    instruction_address: instruction.address,
+                    function: function.name.clone(),
+                    table_address: Some(table_address),
+                    index_register,
+                    base_register: Some("PC".to_owned()),
+                    entry_size: 4,
+                    entries,
+                    resolution: resolution.to_owned(),
+                });
+                continue;
+            }
             if is_tbb || is_tbh {
                 let index_register = instruction.operands
                     .split(|character: char| !character.is_ascii_alphanumeric())
@@ -1936,7 +2023,7 @@ fn collect_jump_table_candidates(
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 let table_address = thumb_pc_relative_table_base(instruction.address);
-                let bound = thumb_table_index_bound(
+                let bound = arm_table_index_bound(
                     &function.instructions,
                     instruction_index,
                     &index_register,
@@ -4114,6 +4201,73 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_bounded_a32_pc_relative_word_table() {
+        let instruction = test_instruction(
+            0x1000,
+            "ldr",
+            "pc, [pc, r0, lsl #2]",
+            "IndirectBranch",
+        );
+        assert_eq!(
+            a32_pc_relative_word_table(&instruction),
+            Some(("r0".to_owned(), 0x1008)),
+        );
+
+        let wrong_scale = test_instruction(
+            0x1000,
+            "ldr",
+            "pc, [pc, r0, lsl #1]",
+            "IndirectBranch",
+        );
+        assert_eq!(a32_pc_relative_word_table(&wrong_scale), None);
+
+        let non_pc_base = test_instruction(
+            0x1000,
+            "ldr",
+            "pc, [r1, r0, lsl #2]",
+            "IndirectBranch",
+        );
+        assert_eq!(a32_pc_relative_word_table(&non_pc_base), None);
+    }
+
+    #[test]
+    fn resolves_bounded_a32_word_table_and_preserves_thumb_state_bit() {
+        let mut section = vec![0u8; 0x40];
+        section[0x08..0x0c].copy_from_slice(&0x1010u32.to_le_bytes());
+        section[0x0c..0x10].copy_from_slice(&0x1021u32.to_le_bytes());
+        let sections = vec![(".text".to_owned(), 0x1000, section.as_slice())];
+        let entries = resolve_a32_pc_relative_word_table(&sections, 0x1008, 2);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].entry_address, 0x1008);
+        assert_eq!(entries[0].raw_value, 0x1010);
+        assert_eq!(entries[0].target_address, 0x1010);
+        assert_eq!(entries[1].raw_value, 0x1021);
+        assert_eq!(entries[1].target_address, 0x1020);
+    }
+
+    #[test]
+    fn refuses_a32_word_table_entries_outside_executable_sections() {
+        let mut section = vec![0u8; 0x40];
+        section[0x08..0x0c].copy_from_slice(&0x1010u32.to_le_bytes());
+        section[0x0c..0x10].copy_from_slice(&0x9000u32.to_le_bytes());
+        let sections = vec![(".text".to_owned(), 0x1000, section.as_slice())];
+        let entries = resolve_a32_pc_relative_word_table(&sections, 0x1008, 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].target_address, 0x1010);
+    }
+
+    #[test]
+    fn a32_table_bounds_require_matching_nearby_unsigned_guard() {
+        let instructions = vec![
+            test_instruction(0x1000, "cmp", "r0, #3", "Next"),
+            test_instruction(0x1004, "bhi", "0x1020", "ConditionalBranch"),
+            test_instruction(0x1008, "ldr", "pc, [pc, r0, lsl #2]", "IndirectBranch"),
+        ];
+        assert_eq!(arm_table_index_bound(&instructions, 2, "r0"), Some(4));
+        assert_eq!(arm_table_index_bound(&instructions, 2, "r1"), None);
+    }
+
+    #[test]
     fn thumb_table_branch_pc_base_is_not_word_aligned() {
         assert_eq!(thumb_pc_relative_table_base(0x5000), Some(0x5004));
         assert_eq!(thumb_pc_relative_table_base(0x5002), Some(0x5006));
@@ -4176,35 +4330,35 @@ mod tests {
             test_instruction(0x1002, "bhi", "0x1010", "ConditionalBranch"),
             test_instruction(0x1004, "tbb", "[pc, r0]", "IndirectBranch"),
         ];
-        assert_eq!(thumb_table_index_bound(&instructions, 2, "r0"), Some(4));
+        assert_eq!(arm_table_index_bound(&instructions, 2, "r0"), Some(4));
 
         let exclusive_bound = vec![
             test_instruction(0x1100, "cmp", "r1, #4", "Next"),
             test_instruction(0x1102, "bhs", "0x1110", "ConditionalBranch"),
             test_instruction(0x1104, "tbh", "[pc, r1]", "IndirectBranch"),
         ];
-        assert_eq!(thumb_table_index_bound(&exclusive_bound, 2, "r1"), Some(4));
+        assert_eq!(arm_table_index_bound(&exclusive_bound, 2, "r1"), Some(4));
 
         let wrong_register = vec![
             test_instruction(0x1200, "cmp", "r2, #3", "Next"),
             test_instruction(0x1202, "bhi", "0x1210", "ConditionalBranch"),
             test_instruction(0x1204, "tbb", "[pc, r0]", "IndirectBranch"),
         ];
-        assert_eq!(thumb_table_index_bound(&wrong_register, 2, "r0"), None);
+        assert_eq!(arm_table_index_bound(&wrong_register, 2, "r0"), None);
 
         let signed_guard = vec![
             test_instruction(0x1300, "cmp", "r0, #3", "Next"),
             test_instruction(0x1302, "bgt", "0x1310", "ConditionalBranch"),
             test_instruction(0x1304, "tbb", "[pc, r0]", "IndirectBranch"),
         ];
-        assert_eq!(thumb_table_index_bound(&signed_guard, 2, "r0"), None);
+        assert_eq!(arm_table_index_bound(&signed_guard, 2, "r0"), None);
 
         let unguarded = vec![
             test_instruction(0x1400, "cmp", "r0, #3", "Next"),
             test_instruction(0x1402, "nop", "", "Next"),
             test_instruction(0x1404, "tbb", "[pc, r0]", "IndirectBranch"),
         ];
-        assert_eq!(thumb_table_index_bound(&unguarded, 2, "r0"), None);
+        assert_eq!(arm_table_index_bound(&unguarded, 2, "r0"), None);
     }
 
     // 0 = uncompressed, 1 = GNU .zdebug_line, 2 = ELF SHF_COMPRESSED/ZLIB, 3 = ELF SHF_COMPRESSED/ZSTD.
