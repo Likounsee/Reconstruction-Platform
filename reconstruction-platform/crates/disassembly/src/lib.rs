@@ -5,7 +5,9 @@
 //! presented as complete function recovery.
 
 use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter, OpKind};
-use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
+use object::{
+    Object, ObjectSection, ObjectSymbol, RelocationTarget, SectionKind, SymbolKind,
+};
 use serde::Serialize;
 use std::{fs, io::Read, path::Path};
 use thiserror::Error;
@@ -65,6 +67,13 @@ pub struct IndirectControlFlowSite {
     /// For RIP-relative x86/x64 operands, this identifies the memory slot only.
     /// It is not treated as the resolved call/jump destination.
     pub memory_reference_address: Option<u64>,
+    /// Relocation metadata is attached only when exactly one relocation matches the slot.
+    pub relocation_kind: Option<String>,
+    pub relocation_target_symbol: Option<String>,
+    /// Set only for a defined symbol with a known virtual address.
+    pub relocation_target_address: Option<u64>,
+    pub relocation_source: Option<String>,
+    pub relocation_matches: usize,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -107,6 +116,15 @@ pub struct DisassemblyReport {
     pub indirect_control_flow_sites: Vec<IndirectControlFlowSite>,
     pub decoded_instructions: usize,
     pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RelocationEvidence {
+    address: u64,
+    kind: String,
+    target_symbol: Option<String>,
+    target_address: Option<u64>,
+    source: String,
 }
 
 #[derive(Debug, Clone)]
@@ -620,12 +638,160 @@ fn collect_indirect_control_flow_sites(
                     mnemonic: instruction.mnemonic.clone(),
                     operands: instruction.operands.clone(),
                     memory_reference_address: instruction.memory_reference_address,
+                    relocation_kind: None,
+                    relocation_target_symbol: None,
+                    relocation_target_address: None,
+                    relocation_source: None,
+                    relocation_matches: 0,
                 })
             })
         })
         .collect::<Vec<_>>();
     sites.sort_by_key(|site| (site.instruction_address, site.kind.clone()));
     sites
+}
+
+
+fn collect_relocation_evidence(file: &object::File<'_>) -> Vec<RelocationEvidence> {
+    use std::collections::HashMap;
+
+    let mut evidence = Vec::new();
+    for section in file.sections() {
+        let source = section.name().unwrap_or("<unnamed-section>").to_owned();
+        for (offset, relocation) in section.relocations() {
+            let Some(address) = section.address().checked_add(offset) else {
+                continue;
+            };
+            let (target_symbol, target_address) = match relocation.target() {
+                RelocationTarget::Symbol(index) => file
+                    .symbol_by_index(index)
+                    .ok()
+                    .map(|symbol| {
+                        (
+                            symbol.name().ok().map(str::to_owned),
+                            (symbol.is_definition() && symbol.address() != 0)
+                                .then_some(symbol.address()),
+                        )
+                    })
+                    .unwrap_or((None, None)),
+                _ => (None, None),
+            };
+            evidence.push(RelocationEvidence {
+                address,
+                kind: format!("{:?}", relocation.kind()),
+                target_symbol,
+                target_address,
+                source: source.clone(),
+            });
+        }
+    }
+
+    // ELF dynamic relocation symbol indices belong to the dynamic symbol table,
+    // not the regular symbol table. Keep the two namespaces separate.
+    let dynamic_symbols = file
+        .dynamic_symbols()
+        .map(|symbol| {
+            (
+                symbol.index(),
+                (
+                    symbol.name().ok().map(str::to_owned),
+                    (symbol.is_definition() && symbol.address() != 0)
+                        .then_some(symbol.address()),
+                ),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    if let Some(relocations) = file.dynamic_relocations() {
+        for (address, relocation) in relocations {
+            let (target_symbol, target_address) = match relocation.target() {
+                RelocationTarget::Symbol(index) => dynamic_symbols
+                    .get(&index)
+                    .cloned()
+                    .unwrap_or((None, None)),
+                _ => (None, None),
+            };
+            evidence.push(RelocationEvidence {
+                address,
+                kind: format!("{:?}", relocation.kind()),
+                target_symbol,
+                target_address,
+                source: "dynamic_relocation".to_owned(),
+            });
+        }
+    }
+
+    evidence.sort_by(|left, right| {
+        (left.address, left.kind.as_str(), left.target_symbol.as_deref())
+            .cmp(&(right.address, right.kind.as_str(), right.target_symbol.as_deref()))
+    });
+    evidence.dedup_by(|left, right| {
+        left.address == right.address
+            && left.kind == right.kind
+            && left.target_symbol == right.target_symbol
+    });
+    evidence
+}
+
+fn attach_relocation_evidence(
+    sites: &mut [IndirectControlFlowSite],
+    evidence: &[RelocationEvidence],
+) {
+    for site in sites {
+        let Some(address) = site.memory_reference_address else {
+            continue;
+        };
+        let first = evidence.partition_point(|entry| entry.address < address);
+        let end = evidence.partition_point(|entry| entry.address <= address);
+        site.relocation_matches = end.saturating_sub(first);
+        if site.relocation_matches != 1 {
+            continue;
+        }
+        let relocation = &evidence[first];
+        site.relocation_kind = Some(relocation.kind.clone());
+        site.relocation_target_symbol = relocation.target_symbol.clone();
+        site.relocation_target_address = relocation.target_address;
+        site.relocation_source = Some(relocation.source.clone());
+    }
+}
+
+fn parse_pe_runtime_function_table(
+    data: &[u8],
+    image_base: u64,
+) -> Vec<FunctionCandidate> {
+    data.chunks_exact(12)
+        .take(MAX_FUNCTION_SYMBOLS)
+        .filter_map(|entry| {
+            let begin = u32::from_le_bytes(entry[0..4].try_into().ok()?) as u64;
+            let end = u32::from_le_bytes(entry[4..8].try_into().ok()?) as u64;
+            if begin == 0 || end <= begin {
+                return None;
+            }
+            Some(FunctionCandidate {
+                name: format!("<pdata-function-0x{begin:X}>"),
+                address: image_base.checked_add(begin)?,
+                declared_size: Some(end - begin),
+                recovered_from: "pe_runtime_function_table".to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn collect_pe_runtime_functions(
+    file: &object::File<'_>,
+    output: &mut Vec<FunctionCandidate>,
+    limitations: &mut Vec<String>,
+) {
+    let image_base = file.relative_address_base();
+    if image_base == 0 {
+        return;
+    }
+    let Some(section) = file.section_by_name(".pdata") else {
+        return;
+    };
+    match section.data() {
+        Ok(data) => output.extend(parse_pe_runtime_function_table(data, image_base)),
+        Err(error) => limitations.push(format!("could not read PE .pdata function table: {error}")),
+    }
 }
 
 pub fn disassemble_binary(
@@ -720,11 +886,15 @@ pub fn disassemble_binary_bytes(
         let remaining = MAX_FUNCTION_SYMBOLS - function_symbols.len();
         collect_function_symbols(file.dynamic_symbols().take(remaining), &mut function_symbols);
     }
+    collect_pe_runtime_functions(&file, &mut function_symbols, &mut limitations);
     function_symbols.sort_by_key(|candidate| candidate.address);
     function_symbols.dedup_by(|left, right| {
         if left.address == right.address {
-            if left.name.len() < right.name.len() {
-                left.name = right.name.clone();
+            // Symbol names are more authoritative than synthesized .pdata labels.
+            if left.recovered_from == "pe_runtime_function_table"
+                && right.recovered_from != "pe_runtime_function_table"
+            {
+                *left = right.clone();
             }
             left.declared_size = left.declared_size.or(right.declared_size);
             true
@@ -882,7 +1052,9 @@ pub fn disassemble_binary_bytes(
     limitations.push("recursive traversal follows reachable direct branches and calls; indirect branch targets, jump tables and complete function boundaries remain best-effort".to_owned());
 
     attach_references(&mut functions);
-    let indirect_control_flow_sites = collect_indirect_control_flow_sites(&functions);
+    let mut indirect_control_flow_sites = collect_indirect_control_flow_sites(&functions);
+    let relocation_evidence = collect_relocation_evidence(&file);
+    attach_relocation_evidence(&mut indirect_control_flow_sites, &relocation_evidence);
     let decoded_instructions = functions.iter().map(|function| function.instructions.len()).sum();
     Ok(DisassemblyReport {
         path: display_path.into(),
@@ -1191,6 +1363,94 @@ mod tests {
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].kind, "indirect_branch");
         assert_eq!(sites[0].memory_reference_address, None);
+    }
+
+
+    #[test]
+    fn relocation_evidence_resolves_only_unique_matching_memory_slots() {
+        let mut sites = vec![IndirectControlFlowSite {
+            instruction_address: 0x1000,
+            function: "caller".to_owned(),
+            kind: "indirect_call".to_owned(),
+            mnemonic: "call".to_owned(),
+            operands: "qword ptr [rip + 2]".to_owned(),
+            memory_reference_address: Some(0x1008),
+            relocation_kind: None,
+            relocation_target_symbol: None,
+            relocation_target_address: None,
+            relocation_source: None,
+            relocation_matches: 0,
+        }, IndirectControlFlowSite {
+            instruction_address: 0x2000,
+            function: "dispatcher".to_owned(),
+            kind: "indirect_branch".to_owned(),
+            mnemonic: "jmp".to_owned(),
+            operands: "rax".to_owned(),
+            memory_reference_address: None,
+            relocation_kind: None,
+            relocation_target_symbol: None,
+            relocation_target_address: None,
+            relocation_source: None,
+            relocation_matches: 0,
+        }];
+        let evidence = vec![RelocationEvidence {
+            address: 0x1008,
+            kind: "Absolute".to_owned(),
+            target_symbol: Some("ImportedFunction".to_owned()),
+            target_address: None,
+            source: "dynamic_relocation".to_owned(),
+        }];
+        attach_relocation_evidence(&mut sites, &evidence);
+        assert_eq!(sites[0].relocation_matches, 1);
+        assert_eq!(sites[0].relocation_target_symbol.as_deref(), Some("ImportedFunction"));
+        assert_eq!(sites[0].relocation_target_address, None);
+        assert_eq!(sites[1].relocation_matches, 0);
+        assert_eq!(sites[1].relocation_target_symbol, None);
+    }
+
+    #[test]
+    fn ambiguous_relocations_are_not_resolved_to_a_single_symbol() {
+        let mut sites = vec![IndirectControlFlowSite {
+            instruction_address: 0x1000,
+            function: "caller".to_owned(),
+            kind: "indirect_call".to_owned(),
+            mnemonic: "call".to_owned(),
+            operands: "qword ptr [rip + 2]".to_owned(),
+            memory_reference_address: Some(0x1008),
+            relocation_kind: None,
+            relocation_target_symbol: None,
+            relocation_target_address: None,
+            relocation_source: None,
+            relocation_matches: 0,
+        }];
+        let evidence = vec![
+            RelocationEvidence { address: 0x1008, kind: "Absolute".to_owned(), target_symbol: Some("A".to_owned()), target_address: None, source: "a".to_owned() },
+            RelocationEvidence { address: 0x1008, kind: "Relative".to_owned(), target_symbol: Some("B".to_owned()), target_address: None, source: "b".to_owned() },
+        ];
+        attach_relocation_evidence(&mut sites, &evidence);
+        assert_eq!(sites[0].relocation_matches, 2);
+        assert_eq!(sites[0].relocation_target_symbol, None);
+    }
+
+    #[test]
+    fn parses_bounded_pe_runtime_function_entries() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&0x1000u32.to_le_bytes());
+        data.extend_from_slice(&0x1040u32.to_le_bytes());
+        data.extend_from_slice(&0x2000u32.to_le_bytes());
+        data.extend_from_slice(&0x2000u32.to_le_bytes()); // invalid empty range
+        data.extend_from_slice(&0x1FF0u32.to_le_bytes());
+        data.extend_from_slice(&0x3000u32.to_le_bytes());
+        data.extend_from_slice(&0x3000u32.to_le_bytes());
+        data.extend_from_slice(&0x3010u32.to_le_bytes());
+        data.extend_from_slice(&0x2100u32.to_le_bytes());
+        let functions = parse_pe_runtime_function_table(&data, 0x1400_0000);
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0].address, 0x1400_1000);
+        assert_eq!(functions[0].declared_size, Some(0x40));
+        assert_eq!(functions[0].recovered_from, "pe_runtime_function_table");
+        assert_eq!(functions[1].address, 0x1400_3000);
+        assert_eq!(functions[1].declared_size, Some(0x10));
     }
 
     #[test]
