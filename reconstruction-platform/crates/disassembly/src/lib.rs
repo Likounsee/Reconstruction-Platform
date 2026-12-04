@@ -51,6 +51,8 @@ pub struct DisassembledInstruction {
     pub memory_index_register: Option<String>,
     pub memory_index_scale: Option<u32>,
     pub memory_displacement: Option<u64>,
+    /// Destination register for LEA, used to recover a table base from prior setup.
+    pub written_register: Option<String>,
     pub valid: bool,
 }
 
@@ -398,6 +400,24 @@ fn decode_x86_recursive(
         };
         let flow = format!("{:?}", instruction.flow_control());
         let raw = &code[offset..offset + size];
+        let memory_operand_index = (0..instruction.op_count())
+            .find(|operand| instruction.op_kind(*operand) == OpKind::Memory);
+        let memory_reference_address = memory_operand_index
+            .filter(|_| instruction.is_ip_rel_memory_operand())
+            .map(|_| instruction.ip_rel_memory_address());
+        let memory_base_register = memory_operand_index
+            .map(|_| format!("{:?}", instruction.memory_base()))
+            .filter(|register| register != "None");
+        let memory_index_register = memory_operand_index
+            .map(|_| format!("{:?}", instruction.memory_index()))
+            .filter(|register| register != "None");
+        let memory_index_scale = memory_operand_index
+            .filter(|_| instruction.memory_index() != iced_x86::Register::None)
+            .map(|_| instruction.memory_index_scale());
+        let memory_displacement = memory_operand_index.map(|_| instruction.memory_displacement64());
+        let written_register = (instruction.mnemonic() == iced_x86::Mnemonic::Lea
+            && instruction.op0_kind() == OpKind::Register)
+            .then(|| format!("{:?}", instruction.op0_register()));
 
         decoded.insert(
             current_address,
@@ -409,20 +429,12 @@ fn decode_x86_recursive(
                 operands,
                 flow: flow.clone(),
                 branch_target,
-                memory_reference_address: instruction
-                    .is_ip_rel_memory_operand()
-                    .then(|| instruction.ip_rel_memory_address()),
-                memory_base_register: (instruction.op0_kind() == OpKind::Memory)
-                    .then(|| format!("{:?}", instruction.memory_base()))
-                    .filter(|register| register != "None"),
-                memory_index_register: (instruction.op0_kind() == OpKind::Memory)
-                    .then(|| format!("{:?}", instruction.memory_index()))
-                    .filter(|register| register != "None"),
-                memory_index_scale: (instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_index() != iced_x86::Register::None)
-                    .then(|| instruction.memory_index_scale()),
-                memory_displacement: (instruction.op0_kind() == OpKind::Memory)
-                    .then(|| instruction.memory_displacement64()),
+                memory_reference_address,
+                memory_base_register,
+                memory_index_register,
+                memory_index_scale,
+                memory_displacement,
+                written_register,
                 valid: !instruction.is_invalid(),
             },
         );
@@ -519,6 +531,7 @@ fn decode_aarch64_recursive(
                         memory_index_register: None,
                         memory_index_scale: None,
                         memory_displacement: None,
+                        written_register: None,
                         valid: false,
                     },
                 );
@@ -568,6 +581,7 @@ fn decode_aarch64_recursive(
                 memory_index_register: None,
                 memory_index_scale: None,
                 memory_displacement: None,
+                written_register: None,
                 valid: true,
             },
         );
@@ -644,6 +658,24 @@ fn decode_x86(
         let mut parts = formatted.splitn(2, char::is_whitespace);
         let mnemonic = parts.next().unwrap_or_default().to_owned();
         let operands = parts.next().unwrap_or_default().trim().to_owned();
+        let memory_operand_index = (0..instruction.op_count())
+            .find(|operand| instruction.op_kind(*operand) == OpKind::Memory);
+        let memory_reference_address = memory_operand_index
+            .filter(|_| instruction.is_ip_rel_memory_operand())
+            .map(|_| instruction.ip_rel_memory_address());
+        let memory_base_register = memory_operand_index
+            .map(|_| format!("{:?}", instruction.memory_base()))
+            .filter(|register| register != "None");
+        let memory_index_register = memory_operand_index
+            .map(|_| format!("{:?}", instruction.memory_index()))
+            .filter(|register| register != "None");
+        let memory_index_scale = memory_operand_index
+            .filter(|_| instruction.memory_index() != iced_x86::Register::None)
+            .map(|_| instruction.memory_index_scale());
+        let memory_displacement = memory_operand_index.map(|_| instruction.memory_displacement64());
+        let written_register = (instruction.mnemonic() == iced_x86::Mnemonic::Lea
+            && instruction.op0_kind() == OpKind::Register)
+            .then(|| format!("{:?}", instruction.op0_register()));
 
         instructions.push(DisassembledInstruction {
             address: start,
@@ -653,20 +685,12 @@ fn decode_x86(
             operands,
             flow: format!("{:?}", instruction.flow_control()),
             branch_target,
-            memory_reference_address: instruction
-                .is_ip_rel_memory_operand()
-                .then(|| instruction.ip_rel_memory_address()),
-            memory_base_register: (instruction.op0_kind() == OpKind::Memory)
-                .then(|| format!("{:?}", instruction.memory_base()))
-                .filter(|register| register != "None"),
-            memory_index_register: (instruction.op0_kind() == OpKind::Memory)
-                .then(|| format!("{:?}", instruction.memory_index()))
-                .filter(|register| register != "None"),
-            memory_index_scale: (instruction.op0_kind() == OpKind::Memory
-                && instruction.memory_index() != iced_x86::Register::None)
-                .then(|| instruction.memory_index_scale()),
-            memory_displacement: (instruction.op0_kind() == OpKind::Memory)
-                .then(|| instruction.memory_displacement64()),
+            memory_reference_address,
+            memory_base_register,
+            memory_index_register,
+            memory_index_scale,
+            memory_displacement,
+            written_register,
             valid: !instruction.is_invalid(),
         });
     }
@@ -985,7 +1009,12 @@ fn collect_jump_table_candidates(
             } else if base_register.is_none() {
                 instruction.memory_displacement
             } else {
-                None
+                function.instructions.iter()
+                    .filter(|previous| previous.address < instruction.address)
+                    .filter(|previous| previous.written_register.as_deref() == base_register.as_deref())
+                    .filter(|previous| previous.mnemonic.eq_ignore_ascii_case("lea"))
+                    .filter_map(|previous| previous.memory_reference_address)
+                    .max()
             };
             let mut entries = Vec::new();
             if let Some(address) = table_address {
@@ -1631,6 +1660,7 @@ mod tests {
             memory_index_register: None,
             memory_index_scale: None,
             memory_displacement: None,
+            written_register: None,
             valid: true,
         };
         let mut functions = vec![
@@ -1685,6 +1715,7 @@ mod tests {
             memory_index_register: None,
             memory_index_scale: None,
             memory_displacement: None,
+            written_register: None,
             valid: true,
         };
         let instructions = vec![
