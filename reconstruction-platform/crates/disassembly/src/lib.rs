@@ -609,12 +609,23 @@ fn decode_armv7_recursive(
         };
         let Some(raw) = remaining.get(..size) else { continue };
         let next_address = current_address.saturating_add(size as u64);
-        let direct_displacement = instruction.operands.iter().find_map(|operand| match operand {
-            Operand::BranchOffset(value) => Some(i64::from(*value) * 4),
-            Operand::BranchThumbOffset(value) => Some(i64::from(*value) * 2),
+        let branch_operand = instruction.operands.iter().find_map(|operand| match operand {
+            Operand::BranchOffset(value) => Some((true, *value)),
+            Operand::BranchThumbOffset(value) => Some((false, *value)),
             _ => None,
         });
-        let is_direct_blx = instruction.opcode == Opcode::BLX && direct_displacement.is_some();
+        let is_direct_blx = instruction.opcode == Opcode::BLX && branch_operand.is_some();
+        let direct_displacement = branch_operand.map(|(arm_scaled, value)| {
+            if arm_scaled {
+                i64::from(value) * 4
+            } else if current_thumb {
+                // Thumb branch immediates are relative to the architectural PC (current + 4).
+                4 + i64::from(value) * 2
+            } else {
+                // A32 BLX immediate is already shifted by one in the decoder and uses PC + 8.
+                8 + i64::from(value)
+            }
+        });
         let is_register_blx = instruction.opcode == Opcode::BLX && direct_displacement.is_none();
         let text = instruction.to_string();
         let mut parts = text.splitn(2, char::is_whitespace);
@@ -2548,7 +2559,7 @@ mod tests {
         // bl +8; fallthrough mov r0,r0; callee mov r1,r1
         let bytes = [
             0x00, 0x00, 0x00, 0xEB,
-            0x00, 0x00, 0xA0, 0xE1,
+            0x1E, 0xFF, 0x2F, 0xE1, // bx lr
             0x01, 0x10, 0xA0, 0xE1,
         ];
         let (instructions, truncated, calls) = decode_armv7_recursive(&bytes, 0x1200, false, 8);
