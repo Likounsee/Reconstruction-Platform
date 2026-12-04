@@ -189,6 +189,13 @@ where
 }
 
 fn build_control_flow(instructions: &[DisassembledInstruction]) -> Vec<BasicBlock> {
+    build_control_flow_with_jump_targets(instructions, &std::collections::HashMap::new())
+}
+
+fn build_control_flow_with_jump_targets(
+    instructions: &[DisassembledInstruction],
+    jump_targets: &std::collections::HashMap<u64, Vec<u64>>,
+) -> Vec<BasicBlock> {
     use std::collections::{BTreeSet, HashMap};
 
     if instructions.is_empty() {
@@ -206,6 +213,13 @@ fn build_control_flow(instructions: &[DisassembledInstruction]) -> Vec<BasicBloc
         if let Some(target) = instruction.branch_target {
             if let Some(target_index) = instruction_indices.get(&target) {
                 leaders.insert(*target_index);
+            }
+        }
+        if let Some(targets) = jump_targets.get(&instruction.address) {
+            for target in targets {
+                if let Some(target_index) = instruction_indices.get(target) {
+                    leaders.insert(*target_index);
+                }
             }
         }
         if index + 1 < instructions.len() {
@@ -285,7 +299,15 @@ fn build_control_flow(instructions: &[DisassembledInstruction]) -> Vec<BasicBloc
             "UnconditionalBranch" => {
                 add_edge("unconditional", instruction.branch_target);
             }
-            "IndirectBranch" => add_edge("indirect", None),
+            "IndirectBranch" => {
+                if let Some(targets) = jump_targets.get(&instruction.address) {
+                    for target in targets {
+                        add_edge("jump_table", Some(*target));
+                    }
+                } else {
+                    add_edge("indirect", None);
+                }
+            }
             "Return" => {}
             _ => {
                 if let Some(target) = fallthrough {
@@ -348,19 +370,45 @@ fn decode_x86_recursive(
     address: u64,
     instruction_budget: usize,
 ) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
+    decode_x86_recursive_with_entries(bitness, code, address, &[], &[address], instruction_budget)
+}
+
+fn decode_x86_recursive_with_entries(
+    bitness: u32,
+    code: &[u8],
+    address: u64,
+    predecoded: &[DisassembledInstruction],
+    additional_entries: &[u64],
+    instruction_budget: usize,
+) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
     use std::collections::{BTreeMap, BTreeSet};
 
-    let mut pending = BTreeSet::from([address]);
-    let mut decoded = BTreeMap::<u64, DisassembledInstruction>::new();
+    let code_end = address.saturating_add(code.len() as u64);
+    let mut pending = additional_entries
+        .iter()
+        .copied()
+        .filter(|entry| *entry >= address && *entry < code_end)
+        .collect::<BTreeSet<_>>();
+    if predecoded.is_empty() && pending.is_empty() {
+        pending.insert(address);
+    }
+    let mut decoded = predecoded
+        .iter()
+        .cloned()
+        .map(|instruction| (instruction.address, instruction))
+        .collect::<BTreeMap<_, _>>();
+    let initial_instruction_count = decoded.len();
     let mut call_targets = BTreeSet::new();
     let mut formatter = IntelFormatter::new();
-    let code_end = address.saturating_add(code.len() as u64);
 
     while let Some(current_address) = pending.pop_first() {
         if decoded.contains_key(&current_address) {
             continue;
         }
-        if decoded.len() >= instruction_budget || current_address < address || current_address >= code_end {
+        if decoded.len().saturating_sub(initial_instruction_count) >= instruction_budget
+            || current_address < address
+            || current_address >= code_end
+        {
             pending.insert(current_address);
             break;
         }
@@ -1480,6 +1528,92 @@ pub fn disassemble_binary_bytes(
     let relocation_evidence = collect_relocation_evidence(&file, bytes);
     attach_relocation_evidence(&mut indirect_control_flow_sites, &relocation_evidence);
     let jump_tables = collect_jump_table_candidates(&file, &functions, &code_sections);
+    let mut jump_targets_by_function = std::collections::HashMap::<String, std::collections::HashMap<u64, Vec<u64>>>::new();
+    for table in &jump_tables {
+        let targets = jump_targets_by_function.entry(table.function.clone()).or_default();
+        let instruction_targets = targets.entry(table.instruction_address).or_default();
+        for entry in &table.entries {
+            if !instruction_targets.contains(&entry.target_address) {
+                instruction_targets.push(entry.target_address);
+            }
+        }
+        instruction_targets.sort_unstable();
+    }
+
+    if architecture != "Aarch64" {
+        for function in &mut functions {
+            let Some(jump_targets) = jump_targets_by_function.get(&function.name) else {
+                continue;
+            };
+            let Some((_, section_address, section_data)) = code_sections
+                .iter()
+                .find(|(name, _, _)| name == &function.section)
+            else {
+                continue;
+            };
+            let section_end = section_address.saturating_add(section_data.len() as u64);
+            let next_function = functions
+                .iter()
+                .filter(|other| other.section == function.section && other.address > function.address)
+                .map(|other| other.address)
+                .min()
+                .unwrap_or(section_end);
+            let inferred_end = function
+                .declared_size
+                .and_then(|size| function.address.checked_add(size))
+                .unwrap_or(next_function)
+                .min(next_function)
+                .min(section_end);
+            if inferred_end <= function.address {
+                continue;
+            }
+            let start_offset = (function.address - section_address) as usize;
+            let available = (inferred_end - function.address) as usize;
+            let code_size = available.min(MAX_FUNCTION_BYTES);
+            let code = &section_data[start_offset..start_offset + code_size];
+            let entries = jump_targets
+                .values()
+                .flatten()
+                .copied()
+                .filter(|target| *target >= function.address && *target < function.address.saturating_add(code_size as u64))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if entries.is_empty() {
+                continue;
+            }
+            let previous_count = function.instructions.len();
+            let (instructions, decoder_truncated, _) = decode_x86_recursive_with_entries(
+                bitness,
+                code,
+                function.address,
+                &function.instructions,
+                &entries,
+                remaining_instructions,
+            );
+            let additional_count = instructions.len().saturating_sub(previous_count);
+            remaining_instructions = remaining_instructions.saturating_sub(additional_count);
+            function.instructions = instructions;
+            function.range_end = function.instructions
+                .iter()
+                .map(|instruction| instruction.address.saturating_add(u64::from(instruction.size)))
+                .max()
+                .unwrap_or(function.address);
+            function.truncated |= decoder_truncated;
+            function.basic_blocks = build_control_flow_with_jump_targets(&function.instructions, jump_targets);
+            if additional_count > 0 {
+                limitations.push(format!(
+                    "decoded {additional_count} additional instructions from jump-table destinations in {}",
+                    function.name
+                ));
+            }
+        }
+    }
+    for function in &mut functions {
+        if let Some(jump_targets) = jump_targets_by_function.get(&function.name) {
+            function.basic_blocks = build_control_flow_with_jump_targets(&function.instructions, jump_targets);
+        }
+    }
     if jump_tables.iter().any(|table| table.entries.len() >= 2) {
         limitations.push("indexed indirect branches yielded bounded jump-table entries; table bounds are heuristic and only entries pointing into executable sections are retained".to_owned());
     }
@@ -1999,6 +2133,45 @@ mod tests {
         assert_eq!(instructions[1].memory_base_register.as_deref(), Some("RDX"));
         assert_eq!(instructions[1].memory_index_register.as_deref(), Some("RAX"));
         assert_eq!(instructions[1].memory_index_scale, Some(8));
+    }
+
+
+    #[test]
+    fn recursive_decoder_follows_additional_jump_table_entries() {
+        // jmp rax; unreachable nop; ret. The table resolver supplies 0x5002.
+        let code = [0xFF, 0xE0, 0x90, 0xC3];
+        let (initial, truncated, _) = decode_x86_recursive(64, &code, 0x5000, 10);
+        assert!(!truncated);
+        assert_eq!(initial.len(), 1);
+        let (expanded, truncated, _) = decode_x86_recursive_with_entries(
+            64, &code, 0x5000, &initial, &[0x5002], 10,
+        );
+        assert!(!truncated);
+        assert_eq!(expanded.iter().map(|instruction| instruction.address).collect::<Vec<_>>(), vec![0x5000, 0x5002, 0x5003]);
+        assert_eq!(expanded[1].mnemonic, "nop");
+        assert_eq!(expanded[2].flow, "Return");
+    }
+
+    #[test]
+    fn jump_table_destinations_become_cfg_successor_edges() {
+        let make = |address, flow: &str, size| DisassembledInstruction {
+            address, size, bytes: "90".to_owned(), mnemonic: "test".to_owned(),
+            operands: String::new(), flow: flow.to_owned(), branch_target: None,
+            memory_reference_address: None, memory_base_register: None,
+            memory_index_register: None, memory_index_scale: None,
+            memory_displacement: None, written_register: None, valid: true,
+        };
+        let instructions = vec![
+            make(0x6000, "IndirectBranch", 2),
+            make(0x6002, "Next", 1),
+            make(0x6003, "Return", 1),
+        ];
+        let targets = std::collections::HashMap::from([(0x6000, vec![0x6002, 0x6003])]);
+        let blocks = build_control_flow_with_jump_targets(&instructions, &targets);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].successors.iter().filter(|edge| edge.kind == "jump_table").count(), 2);
+        assert!(blocks[0].successors.iter().any(|edge| edge.target_block == Some(0x6002)));
+        assert!(blocks[0].successors.iter().any(|edge| edge.target_block == Some(0x6003)));
     }
 
     #[test]
