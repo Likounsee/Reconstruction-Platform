@@ -2209,7 +2209,7 @@ mod tests {
         data[0x480..0x484].copy_from_slice(&1u32.to_le_bytes());
         data[0x484..0x488].copy_from_slice(&0x20C0u32.to_le_bytes());
         data[0x48C..0x490].copy_from_slice(&0x20D0u32.to_le_bytes());
-        data[0x490..0x494].copy_from_slice(&0x20C0u32.to_le_bytes());
+        data[0x490..0x494].copy_from_slice(&0x20E0u32.to_le_bytes());
         data[0x4C0..0x4CA].copy_from_slice(b"DELAY.dll\0");
         data[0x4E0..0x4E8].copy_from_slice(&0x20F0u64.to_le_bytes());
         data[0x4F0..0x4F2].copy_from_slice(&0u16.to_le_bytes());
