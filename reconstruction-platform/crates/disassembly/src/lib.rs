@@ -2474,6 +2474,7 @@ fn collect_dwarf_function_candidates(
     output: &mut Vec<FunctionCandidate>,
     source_lines: &mut Vec<SourceLineMapping>,
     limitations: &mut Vec<String>,
+    dwarf_companion: Option<&[u8]>,
 ) {
     use gimli::{ColumnType, DwarfSections, EndianSlice};
 
@@ -2734,35 +2735,368 @@ fn collect_dwarf_function_candidates(
     }
 }
 
+fn collect_split_dwarf_unit<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
+    skeleton: &gimli::Unit<R>,
+    mut split_unit: gimli::Unit<R>,
+    output: &mut Vec<FunctionCandidate>,
+    limitations: &mut Vec<String>,
+    entries_seen: &mut usize,
+) {
+    const MAX_SPLIT_DWARF_ENTRIES: usize = 1_000_000;
+    if skeleton.dwo_id.is_none() || split_unit.dwo_id != skeleton.dwo_id {
+        limitations.push("ignored split DWARF unit with a missing or mismatched DWO ID".to_owned());
+        return;
+    }
+    split_unit.copy_relocated_attributes(skeleton);
+    let mut entries = split_unit.entries();
+    loop {
+        let entry = match entries.next_dfs() {
+            Ok(Some((_, entry))) => entry,
+            Ok(None) => break,
+            Err(error) => {
+                limitations.push(format!("stopped split DWARF DIE parsing: {error}"));
+                break;
+            }
+        };
+        *entries_seen = (*entries_seen).saturating_add(1);
+        if *entries_seen > MAX_SPLIT_DWARF_ENTRIES {
+            limitations.push(format!(
+                "split DWARF DIE parsing capped at {MAX_SPLIT_DWARF_ENTRIES} entries"
+            ));
+            return;
+        }
+        if output.len() >= MAX_FUNCTION_SYMBOLS {
+            limitations.push("split DWARF function candidate budget exhausted".to_owned());
+            return;
+        }
+        let recovered_from = match entry.tag() {
+            gimli::DW_TAG_subprogram => "split_dwarf_subprogram",
+            gimli::DW_TAG_inlined_subroutine => "split_dwarf_inlined_subroutine",
+            _ => continue,
+        };
+        let Some(name) = dwarf_entry_name(dwarf, &split_unit, entry, 0) else {
+            continue;
+        };
+        let mut ranges = match dwarf.die_ranges(&split_unit, entry) {
+            Ok(ranges) => ranges,
+            Err(error) => {
+                limitations.push(format!("could not read split DWARF ranges for {name}: {error}"));
+                continue;
+            }
+        };
+        loop {
+            let range = match ranges.next() {
+                Ok(Some(range)) => range,
+                Ok(None) => break,
+                Err(error) => {
+                    limitations.push(format!("stopped split DWARF ranges for {name}: {error}"));
+                    break;
+                }
+            };
+            if range.end <= range.begin {
+                continue;
+            }
+            output.push(FunctionCandidate {
+                name: name.clone(),
+                address: range.begin,
+                declared_size: Some(range.end - range.begin),
+                recovered_from: recovered_from.to_owned(),
+            });
+            if output.len() >= MAX_FUNCTION_SYMBOLS {
+                limitations.push("split DWARF function candidate budget exhausted".to_owned());
+                return;
+            }
+        }
+    }
+}
+
+fn collect_dwarf_companion_candidates<R: gimli::Reader<Offset = usize>>(
+    parent: &gimli::Dwarf<R>,
+    bytes: &[u8],
+    endian: gimli::RunTimeEndian,
+    output: &mut Vec<FunctionCandidate>,
+    limitations: &mut Vec<String>,
+) {
+    use gimli::{DwarfPackageSections, DwarfSections, EndianSlice};
+    const MAX_COMPANION_SIZE: usize = 512 * 1024 * 1024;
+    const MAX_SECTION_SIZE: usize = 64 * 1024 * 1024;
+    const MAX_TOTAL_SIZE: usize = 192 * 1024 * 1024;
+    const MAX_SECTIONS: usize = 32;
+
+    if bytes.len() > MAX_COMPANION_SIZE {
+        limitations.push(format!(
+            "ignored DWARF companion: {} bytes exceeds the {MAX_COMPANION_SIZE}-byte limit",
+            bytes.len()
+        ));
+        return;
+    }
+    let file = match object::File::parse(bytes) {
+        Ok(file) => file,
+        Err(error) => {
+            limitations.push(format!("could not parse DWARF companion: {error}"));
+            return;
+        }
+    };
+    if !matches!(file.format(), object::BinaryFormat::Elf | object::BinaryFormat::MachO) {
+        limitations.push("ignored DWARF companion with unsupported object format".to_owned());
+        return;
+    }
+    if file.is_little_endian() != matches!(endian, gimli::RunTimeEndian::Little) {
+        limitations.push("ignored DWARF companion with a different byte order".to_owned());
+        return;
+    }
+
+    let mut sections = std::collections::HashMap::<String, Vec<u8>>::new();
+    let mut ambiguous = std::collections::HashSet::<String>::new();
+    let mut total_size = 0usize;
+    let mut section_count = 0usize;
+    for section in file.sections() {
+        let Ok(raw_name) = section.name() else { continue };
+        let Some(name) = canonical_dwarf_section_name(raw_name) else { continue };
+        if section_count >= MAX_SECTIONS {
+            limitations.push(format!("DWARF companion section count capped at {MAX_SECTIONS}"));
+            break;
+        }
+        section_count += 1;
+        if ambiguous.contains(&name) {
+            continue;
+        }
+        if sections.contains_key(&name) {
+            sections.remove(&name);
+            ambiguous.insert(name.clone());
+            limitations.push(format!("ignored ambiguous duplicate DWARF companion section {name}"));
+            continue;
+        }
+        let compressed = match section.compressed_data() {
+            Ok(data) => data,
+            Err(error) => {
+                limitations.push(format!("could not inspect companion section {name}: {error}"));
+                continue;
+            }
+        };
+        let declared = match usize::try_from(compressed.uncompressed_size) {
+            Ok(size) => size,
+            Err(_) => {
+                limitations.push(format!("ignored companion section {name}: invalid declared size"));
+                continue;
+            }
+        };
+        if declared > MAX_SECTION_SIZE || total_size.saturating_add(declared) > MAX_TOTAL_SIZE {
+            limitations.push(format!("ignored companion section {name}: DWARF memory budget exceeded"));
+            continue;
+        }
+        match decompress_dwarf_section(compressed, MAX_SECTION_SIZE) {
+            Ok(data) => {
+                total_size = total_size.saturating_add(data.len());
+                sections.insert(name.clone(), data);
+            }
+            Err(error) => limitations.push(format!("could not decompress companion section {name}: {error}")),
+        }
+    }
+
+    let mut entries_seen = 0usize;
+    if sections.contains_key(".debug_cu_index") {
+        let owned = match DwarfPackageSections::load(|id| {
+            let name = id.dwo_name().unwrap_or_else(|| id.name());
+            Ok::<Vec<u8>, gimli::Error>(sections.get(name).cloned().unwrap_or_default())
+        }) {
+            Ok(owned) => owned,
+            Err(error) => {
+                limitations.push(format!("could not load DWP package sections: {error}"));
+                return;
+            }
+        };
+        let empty = EndianSlice::new(&[] as &[u8], endian);
+        let package = match owned.borrow(|section| EndianSlice::new(section, endian), empty) {
+            Ok(package) => package,
+            Err(error) => {
+                limitations.push(format!("could not parse DWP package index: {error}"));
+                return;
+            }
+        };
+        let mut units = parent.units();
+        let mut matched = 0usize;
+        loop {
+            let header = match units.next() {
+                Ok(Some(header)) => header,
+                Ok(None) => break,
+                Err(error) => {
+                    limitations.push(format!("could not enumerate skeleton units for DWP: {error}"));
+                    break;
+                }
+            };
+            let skeleton = match parent.unit(header) {
+                Ok(unit) => unit,
+                Err(error) => {
+                    limitations.push(format!("could not parse skeleton unit for DWP: {error}"));
+                    continue;
+                }
+            };
+            let Some(id) = skeleton.dwo_id else { continue };
+            match package.find_cu(id, parent) {
+                Ok(Some(split)) => {
+                    let mut split_units = split.units();
+                    loop {
+                        let split_header = match split_units.next() {
+                            Ok(Some(header)) => header,
+                            Ok(None) => break,
+                            Err(error) => {
+                                limitations.push(format!("could not enumerate DWP contribution {:#x}: {error}", id.0));
+                                break;
+                            }
+                        };
+                        match split.unit(split_header) {
+                            Ok(unit) if unit.dwo_id == Some(id) => {
+                                collect_split_dwarf_unit(
+                                    &split, &skeleton, unit, output, limitations, &mut entries_seen,
+                                );
+                                matched += 1;
+                            }
+                            Ok(_) => limitations.push(format!("ignored DWP unit with mismatched DWO ID {:#x}", id.0)),
+                            Err(error) => limitations.push(format!("could not parse DWP split unit: {error}")),
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => limitations.push(format!("could not resolve DWP contribution {:#x}: {error}", id.0)),
+            }
+        }
+        if matched == 0 {
+            limitations.push("DWP package contains no contribution matching a skeleton DWO ID".to_owned());
+        }
+    } else {
+        let owned = match DwarfSections::load(|id| {
+            let name = id.dwo_name().unwrap_or_else(|| id.name());
+            Ok::<Vec<u8>, gimli::Error>(sections.get(name).cloned().unwrap_or_default())
+        }) {
+            Ok(owned) => owned,
+            Err(error) => {
+                limitations.push(format!("could not load DWO companion sections: {error}"));
+                return;
+            }
+        };
+        let mut split = owned.borrow(|section| EndianSlice::new(section, endian));
+        split.make_dwo(parent);
+        let mut units = split.units();
+        let mut matched = 0usize;
+        loop {
+            let header = match units.next() {
+                Ok(Some(header)) => header,
+                Ok(None) => break,
+                Err(error) => {
+                    limitations.push(format!("could not enumerate DWO compilation units: {error}"));
+                    break;
+                }
+            };
+            let unit = match split.unit(header) {
+                Ok(unit) => unit,
+                Err(error) => {
+                    limitations.push(format!("could not parse DWO compilation unit: {error}"));
+                    continue;
+                }
+            };
+            let Some(id) = unit.dwo_id else {
+                limitations.push("ignored DWO unit without a DWO ID".to_owned());
+                continue;
+            };
+            let mut skeleton_units = parent.units();
+            let mut skeleton = None;
+            loop {
+                let skeleton_header = match skeleton_units.next() {
+                    Ok(Some(header)) => header,
+                    Ok(None) => break,
+                    Err(error) => {
+                        limitations.push(format!("could not scan parent DWARF skeleton units: {error}"));
+                        break;
+                    }
+                };
+                match parent.unit(skeleton_header) {
+                    Ok(candidate) if candidate.dwo_id == Some(id) => {
+                        skeleton = Some(candidate);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) => limitations.push(format!("could not parse parent skeleton unit: {error}")),
+                }
+            }
+            if let Some(skeleton) = skeleton {
+                collect_split_dwarf_unit(
+                    &split, &skeleton, unit, output, limitations, &mut entries_seen,
+                );
+                matched += 1;
+            } else {
+                limitations.push(format!("ignored DWO unit with unmatched DWO ID {:#x}", id.0));
+            }
+        }
+        if matched == 0 {
+            limitations.push("DWO companion contains no unit matching a parent skeleton DWO ID".to_owned());
+        }
+    }
+    if let Some(companion) = dwarf_companion {
+        collect_dwarf_companion_candidates(&dwarf, companion, endian, output, limitations);
+    }
+}
+
 pub fn disassemble_binary(
     path: impl AsRef<Path>,
     max_instructions: usize,
 ) -> Result<DisassemblyReport, DisassemblyError> {
-    let path = path.as_ref();
-    let metadata = fs::metadata(path)?;
-    if metadata.len() > MAX_BINARY_SIZE {
-        return Err(DisassemblyError::TooLarge {
-            limit: MAX_BINARY_SIZE,
-            actual: metadata.len(),
-        });
-    }
+    disassemble_binary_with_dwarf_companion(path, None, max_instructions)
+}
 
-    let file = fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_BINARY_SIZE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BINARY_SIZE {
-        return Err(DisassemblyError::TooLarge {
-            limit: MAX_BINARY_SIZE,
-            actual: bytes.len() as u64,
-        });
-    }
-    disassemble_binary_bytes(path.display().to_string(), &bytes, max_instructions)
+/// Disassemble a binary with an optional external DWARF companion (.dwo or .dwp).
+/// Both inputs are read with the same 512 MiB cap and are never executed.
+pub fn disassemble_binary_with_dwarf_companion(
+    path: impl AsRef<Path>,
+    dwarf_companion: Option<&Path>,
+    max_instructions: usize,
+) -> Result<DisassemblyReport, DisassemblyError> {
+    let path = path.as_ref();
+    let read_bounded = |input: &Path| -> Result<Vec<u8>, DisassemblyError> {
+        let metadata = fs::metadata(input)?;
+        if metadata.len() > MAX_BINARY_SIZE {
+            return Err(DisassemblyError::TooLarge {
+                limit: MAX_BINARY_SIZE,
+                actual: metadata.len(),
+            });
+        }
+        let file = fs::File::open(input)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BINARY_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BINARY_SIZE {
+            return Err(DisassemblyError::TooLarge {
+                limit: MAX_BINARY_SIZE,
+                actual: bytes.len() as u64,
+            });
+        }
+        Ok(bytes)
+    };
+    let bytes = read_bounded(path)?;
+    let companion_bytes = dwarf_companion.map(read_bounded).transpose()?;
+    disassemble_binary_bytes_with_dwarf_companion(
+        path.display().to_string(),
+        &bytes,
+        companion_bytes.as_deref(),
+        max_instructions,
+    )
 }
 
 /// Disassemble x86/x86-64 code from a PE, ELF or Mach-O executable in memory.
 pub fn disassemble_binary_bytes(
     display_path: impl Into<String>,
     bytes: &[u8],
+    max_instructions: usize,
+) -> Result<DisassemblyReport, DisassemblyError> {
+    disassemble_binary_bytes_with_dwarf_companion(display_path, bytes, None, max_instructions)
+}
+
+/// Disassemble a binary and optionally enrich function recovery from a matching
+/// DWO or DWP companion. The companion is never executed.
+pub fn disassemble_binary_bytes_with_dwarf_companion(
+    display_path: impl Into<String>,
+    bytes: &[u8],
+    dwarf_companion: Option<&[u8]>,
     max_instructions: usize,
 ) -> Result<DisassemblyReport, DisassemblyError> {
     if bytes.len() as u64 > MAX_BINARY_SIZE {
@@ -2804,7 +3138,12 @@ pub fn disassemble_binary_bytes(
                 continue;
             }
 
-            match disassemble_binary_bytes(slice_path, slice_bytes, slice_budget) {
+            match disassemble_binary_bytes_with_dwarf_companion(
+                slice_path,
+                slice_bytes,
+                dwarf_companion,
+                slice_budget,
+            ) {
                 Ok(report) => {
                     let architecture = report.architecture.clone();
                     let bitness = report.bitness;
@@ -2925,6 +3264,7 @@ pub fn disassemble_binary_bytes(
         &mut function_symbols,
         &mut source_lines,
         &mut limitations,
+        dwarf_companion,
     );
     source_lines.sort_by(|left, right| {
         (left.address, left.file.as_str(), left.line, left.column, left.discriminator)
@@ -3551,6 +3891,7 @@ mod tests {
             &mut functions,
             &mut source_lines,
             &mut limitations,
+            None,
         );
 
         assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
@@ -3575,6 +3916,7 @@ mod tests {
             &mut functions,
             &mut source_lines,
             &mut limitations,
+            None,
         );
 
         assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
@@ -3599,6 +3941,7 @@ mod tests {
             &mut functions,
             &mut source_lines,
             &mut limitations,
+            None,
         );
 
         assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
@@ -3624,6 +3967,7 @@ mod tests {
             &mut functions,
             &mut source_lines,
             &mut limitations,
+            None,
         );
 
         assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
@@ -3657,12 +4001,33 @@ mod tests {
             &mut functions,
             &mut source_lines,
             &mut limitations,
+            None,
         );
 
         assert_eq!(functions.len(), MAX_FUNCTION_SYMBOLS);
         assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
         assert_eq!(source_lines[0].address, 0x401000);
         assert_eq!(source_lines[1].address, 0x401004);
+    }
+
+    #[test]
+    fn malformed_dwarf_companion_is_reported_without_aborting_main_dwarf_analysis() {
+        let bytes = build_elf_with_dwarf_line_table(0);
+        let file = object::File::parse(bytes.as_slice()).expect("synthetic ELF executable");
+        let mut functions = Vec::new();
+        let mut source_lines = Vec::new();
+        let mut limitations = Vec::new();
+
+        collect_dwarf_function_candidates(
+            &file,
+            &mut functions,
+            &mut source_lines,
+            &mut limitations,
+            Some(b"not an object file"),
+        );
+
+        assert_eq!(source_lines.len(), 2);
+        assert!(limitations.iter().any(|message| message.contains("could not parse DWARF companion")));
     }
 
     #[test]
