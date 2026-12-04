@@ -1982,6 +1982,26 @@ mod tests {
         assert_eq!(instructions[0].memory_displacement, Some(0x10));
     }
 
+
+    #[test]
+    fn recovers_jump_table_base_from_rip_relative_lea_setup() {
+        // lea rdx, [rip + 0x100]; jmp qword ptr [rdx + rax*8]
+        let code = [
+            0x48, 0x8D, 0x15, 0x00, 0x01, 0x00, 0x00,
+            0xFF, 0x24, 0xC2,
+        ];
+        let (instructions, truncated, _) = decode_x86_recursive(64, &code, 0x1000, 10);
+        assert!(!truncated);
+        assert_eq!(instructions.len(), 2);
+        assert_eq!(instructions[0].mnemonic, "lea");
+        assert_eq!(instructions[0].written_register.as_deref(), Some("RDX"));
+        assert_eq!(instructions[0].memory_reference_address, Some(0x1107));
+        assert_eq!(instructions[1].flow, "IndirectBranch");
+        assert_eq!(instructions[1].memory_base_register.as_deref(), Some("RDX"));
+        assert_eq!(instructions[1].memory_index_register.as_deref(), Some("RAX"));
+        assert_eq!(instructions[1].memory_index_scale, Some(8));
+    }
+
     #[test]
     fn invalid_opcodes_are_reported_without_panicking() {
         let code = [0x0F, 0x0B, 0xC3]; // ud2; ret
