@@ -17,6 +17,7 @@
 - [x] Calcul de la cible Thumb BLX immédiat conforme à `Align(PC, 4)`, avec test de l'interworking Thumb vers A32 à une adresse d'instruction alignée sur 2 octets.
 - [x] Inventaire des transferts indirects ARMv7/Thumb : BX/BXJ, BLX registre, écritures PC via MOV/LDR/ALU, POP/LDM vers PC et TBB/TBH ; distinction des retours usuels et des cibles non résolues.
 - [x] Première résolution conservative des cibles indirectes A32/Thumb : BX/BLX registre et écritures PC via MOV/MOVW/MOVT, ADD/SUB et LDR littéral PC-relative ; suivi borné dans le même bloc, validation dans la section exécutable et conservation du bit Thumb.
+- [x] Résolution conservative des cibles BX/BLX registre entre blocs de base : remontée bornée des prédécesseurs, acceptation uniquement si toutes les voies établissent la même valeur et rejet des définitions inconnues ou ambiguës.
 
 - [ ] Récupération des tables de saut ARM et support NEON ARMv7.
 - [ ] SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
