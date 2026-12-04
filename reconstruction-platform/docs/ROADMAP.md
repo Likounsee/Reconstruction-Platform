@@ -18,7 +18,8 @@
 - [x] Lecture bornée des tables d'import PE32/PE32+ et association des slots IAT aux DLL et noms/ordinaux importés ; les adresses de destination runtime restent inconnues.
 - [x] Récupération des plages de fonctions PE x64 depuis la table `.pdata` / `RUNTIME_FUNCTION`, en complément des symboles et appels directs.
 - [x] Première récupération bornée de tables de saut x86/x64 : index et échelle mémoire, base RIP-relative via `LEA`, entrées absolues 64 bits et offsets relatifs 32 bits validés contre les sections exécutables (256 entrées maximum).
-- [ ] Déduire les bornes exactes des tables depuis les comparaisons/branches de garde, prendre en charge les bases chargées autrement que par `LEA`, puis intégrer les destinations confirmées au CFG et au parcours récursif.
+- [x] Injecter les destinations récupérées dans les successeurs CFG (`jump_table`) et relancer le parcours x86/x64 depuis les entrées de table non encore décodées, en respectant le budget global d'instructions.
+- [ ] Déduire les bornes exactes des tables depuis les comparaisons/branches de garde, prendre en charge les bases chargées autrement que par `LEA` et itérer sur les tables imbriquées.
 - [ ] Résoudre les cas IAT PE liés/différés et les slots dont la valeur n'est disponible qu'à l'exécution.
 - [ ] Décodeurs MIPS et autres architectures ; validation différentielle sur corpus réels.
 - [x] Construction des premiers blocs de base et arêtes du graphe de flot de contrôle x86/x86-64 (branchements conditionnels/inconditionnels, retours et chemins de continuation).
