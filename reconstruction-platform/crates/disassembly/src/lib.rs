@@ -19,6 +19,9 @@ const MAX_FUNCTION_SYMBOLS: usize = 32_768;
 pub const MAX_FUNCTION_BYTES: usize = 1024 * 1024;
 pub const MAX_INSTRUCTIONS: usize = 1_000_000;
 pub const MAX_JUMP_TABLE_ENTRIES: usize = 256;
+const MAX_UNWIND_SECTION_SIZE: usize = 64 * 1024 * 1024;
+const MAX_FUNCTION_STARTS_DATA_SIZE: usize = 16 * 1024 * 1024;
+const MAX_MACHO_LOAD_COMMANDS: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum DisassemblyError {
@@ -1549,6 +1552,261 @@ fn collect_pe_runtime_functions(
     }
 }
 
+
+fn read_uleb128(data: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let byte = *data.get(*offset)?;
+        *offset = offset.checked_add(1)?;
+        let payload = u64::from(byte & 0x7f);
+        if shift == 63 && payload > 1 {
+            return None;
+        }
+        value |= payload.checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn parse_macho_function_starts(data: &[u8]) -> Vec<FunctionCandidate> {
+    const LC_SEGMENT: u32 = 0x1;
+    const LC_SEGMENT_64: u32 = 0x19;
+    const LC_FUNCTION_STARTS: u32 = 0x26;
+
+    let Some(magic) = read_pe_u32(data, 0) else {
+        return Vec::new();
+    };
+    let (header_size, is_64) = match magic {
+        0xfeed_face => (28usize, false),
+        0xfeed_facf => (32usize, true),
+        _ => return Vec::new(),
+    };
+    let (Some(command_count), Some(command_bytes)) = (
+        read_pe_u32(data, 16).and_then(|value| usize::try_from(value).ok()),
+        read_pe_u32(data, 20).and_then(|value| usize::try_from(value).ok()),
+    ) else {
+        return Vec::new();
+    };
+    if command_count > MAX_MACHO_LOAD_COMMANDS {
+        return Vec::new();
+    }
+    let Some(commands_end) = header_size.checked_add(command_bytes) else {
+        return Vec::new();
+    };
+    if commands_end > data.len() {
+        return Vec::new();
+    }
+
+    let mut text_address = None;
+    let mut function_data = None;
+    let mut cursor = header_size;
+    for _ in 0..command_count {
+        let (Some(command), Some(command_size)) = (
+            read_pe_u32(data, cursor),
+            read_pe_u32(data, cursor.saturating_add(4))
+                .and_then(|value| usize::try_from(value).ok()),
+        ) else {
+            return Vec::new();
+        };
+        if command_size < 8 {
+            return Vec::new();
+        }
+        let Some(command_end) = cursor.checked_add(command_size) else {
+            return Vec::new();
+        };
+        if command_end > commands_end {
+            return Vec::new();
+        }
+
+        match command {
+            LC_SEGMENT_64 if is_64 && command_size >= 72 => {
+                if data.get(cursor + 8..cursor + 24).is_some_and(|name| name.starts_with(b"__TEXT")) {
+                    text_address = read_pe_u64(data, cursor + 24);
+                }
+            }
+            LC_SEGMENT if !is_64 && command_size >= 56 => {
+                if data.get(cursor + 8..cursor + 24).is_some_and(|name| name.starts_with(b"__TEXT")) {
+                    text_address = read_pe_u32(data, cursor + 24).map(u64::from);
+                }
+            }
+            LC_FUNCTION_STARTS if command_size >= 16 => {
+                let (Some(file_offset), Some(size)) = (
+                    read_pe_u32(data, cursor + 8).and_then(|value| usize::try_from(value).ok()),
+                    read_pe_u32(data, cursor + 12).and_then(|value| usize::try_from(value).ok()),
+                ) else {
+                    return Vec::new();
+                };
+                if size > MAX_FUNCTION_STARTS_DATA_SIZE {
+                    return Vec::new();
+                }
+                let Some(end) = file_offset.checked_add(size) else {
+                    return Vec::new();
+                };
+                let Some(bytes) = data.get(file_offset..end) else {
+                    return Vec::new();
+                };
+                function_data = Some(bytes);
+            }
+            _ => {}
+        }
+        cursor = command_end;
+    }
+
+    let (Some(mut address), Some(encoded_starts)) = (text_address, function_data) else {
+        return Vec::new();
+    };
+    let mut output = Vec::new();
+    let mut offset = 0usize;
+    while output.len() < MAX_FUNCTION_SYMBOLS {
+        let Some(delta) = read_uleb128(encoded_starts, &mut offset) else {
+            break;
+        };
+        if delta == 0 {
+            break;
+        }
+        let Some(next_address) = address.checked_add(delta) else {
+            break;
+        };
+        address = next_address;
+        output.push(FunctionCandidate {
+            name: format!("<macho-function-0x{address:X}>"),
+            address,
+            declared_size: None,
+            recovered_from: "macho_lc_function_starts".to_owned(),
+        });
+    }
+    output
+}
+
+fn parse_eh_frame_function_ranges(
+    data: &[u8],
+    endian: gimli::RunTimeEndian,
+    address_size: u8,
+    eh_frame_address: u64,
+    text_address: Option<u64>,
+    got_address: Option<u64>,
+    limitations: &mut Vec<String>,
+) -> Vec<FunctionCandidate> {
+    use gimli::UnwindSection;
+
+    if data.len() > MAX_UNWIND_SECTION_SIZE {
+        limitations.push(format!(
+            "skipped .eh_frame larger than {MAX_UNWIND_SECTION_SIZE} bytes"
+        ));
+        return Vec::new();
+    }
+
+    let mut eh_frame = gimli::EhFrame::new(data, endian);
+    eh_frame.set_address_size(address_size);
+    let mut bases = gimli::BaseAddresses::default().set_eh_frame(eh_frame_address);
+    if let Some(address) = text_address {
+        bases = bases.set_text(address);
+    }
+    if let Some(address) = got_address {
+        bases = bases.set_got(address);
+    }
+
+    let mut entries = eh_frame.entries(&bases);
+    let mut output = Vec::new();
+    let mut entry_count = 0usize;
+    while let Some(entry) = entries.next() {
+        if entry_count >= MAX_FUNCTION_SYMBOLS {
+            limitations.push(format!(
+                ".eh_frame entry parsing capped at {MAX_FUNCTION_SYMBOLS} records"
+            ));
+            break;
+        }
+        entry_count += 1;
+        match entry {
+            Ok(gimli::CieOrFde::Cie(_)) => {}
+            Ok(gimli::CieOrFde::Fde(partial)) => {
+                let fde = match partial.parse(|section, bases, offset| {
+                    section.cie_from_offset(bases, offset)
+                }) {
+                    Ok(fde) => fde,
+                    Err(error) => {
+                        limitations.push(format!("could not fully parse an .eh_frame FDE: {error}"));
+                        continue;
+                    }
+                };
+                let start = fde.initial_address();
+                let size = fde.len();
+                let Some(end) = start.checked_add(size) else {
+                    continue;
+                };
+                if size == 0 || end <= start {
+                    continue;
+                }
+                output.push(FunctionCandidate {
+                    name: format!("<eh-frame-function-0x{start:X}>"),
+                    address: start,
+                    declared_size: Some(size),
+                    recovered_from: "eh_frame_fde".to_owned(),
+                });
+            }
+            Err(error) => {
+                limitations.push(format!("stopped .eh_frame parsing after malformed CFI data: {error}"));
+                break;
+            }
+        }
+    }
+    output
+}
+
+fn collect_eh_frame_functions(
+    file: &object::File<'_>,
+    output: &mut Vec<FunctionCandidate>,
+    limitations: &mut Vec<String>,
+) {
+    if !matches!(file.format(), object::BinaryFormat::Elf | object::BinaryFormat::MachO) {
+        return;
+    }
+    let Some(section) = file
+        .section_by_name(".eh_frame")
+        .or_else(|| file.section_by_name("__eh_frame"))
+    else {
+        return;
+    };
+    let text_address = file
+        .sections()
+        .find(|candidate| candidate.kind() == SectionKind::Text)
+        .map(|candidate| candidate.address());
+    let got_address = file.section_by_name(".got").map(|candidate| candidate.address());
+    let endian = if file.is_little_endian() {
+        gimli::RunTimeEndian::Little
+    } else {
+        gimli::RunTimeEndian::Big
+    };
+    let address_size = if file.is_64() { 8 } else { 4 };
+    match section.data() {
+        Ok(data) => {
+            let remaining = MAX_FUNCTION_SYMBOLS.saturating_sub(output.len());
+            if remaining == 0 {
+                limitations.push("skipped .eh_frame because the function candidate budget is exhausted".to_owned());
+                return;
+            }
+            output.extend(
+                parse_eh_frame_function_ranges(
+                    data,
+                    endian,
+                    address_size,
+                    section.address(),
+                    text_address,
+                    got_address,
+                    limitations,
+                )
+                .into_iter()
+                .take(remaining),
+            );
+        }
+        Err(error) => limitations.push(format!("could not read .eh_frame: {error}")),
+    }
+}
+
 pub fn disassemble_binary(
     path: impl AsRef<Path>,
     max_instructions: usize,
@@ -1642,12 +1900,25 @@ pub fn disassemble_binary_bytes(
         collect_function_symbols(file.dynamic_symbols().take(remaining), &mut function_symbols);
     }
     collect_pe_runtime_functions(&file, &mut function_symbols, &mut limitations);
+    collect_eh_frame_functions(&file, &mut function_symbols, &mut limitations);
+    if file.format() == object::BinaryFormat::MachO {
+        let remaining = MAX_FUNCTION_SYMBOLS.saturating_sub(function_symbols.len());
+        if remaining > 0 {
+            function_symbols.extend(
+                parse_macho_function_starts(bytes)
+                    .into_iter()
+                    .take(remaining),
+            );
+        } else {
+            limitations.push("skipped Mach-O LC_FUNCTION_STARTS because the function candidate budget is exhausted".to_owned());
+        }
+    }
     function_symbols.sort_by_key(|candidate| candidate.address);
     function_symbols.dedup_by(|left, right| {
         if left.address == right.address {
             // Symbol names are more authoritative than synthesized .pdata labels.
-            if left.recovered_from == "pe_runtime_function_table"
-                && right.recovered_from != "pe_runtime_function_table"
+            if left.recovered_from != "symbol_table"
+                && right.recovered_from == "symbol_table"
             {
                 *left = right.clone();
             }
@@ -2602,4 +2873,63 @@ mod tests {
         assert_eq!(instructions.len(), 2);
         assert_eq!(instructions[0].mnemonic, "ud2");
     }
+    #[test]
+    fn parses_macho_lc_function_starts_delta_stream() {
+        fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u64(data: &mut [u8], offset: usize, value: u64) {
+            data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut bytes = vec![0u8; 0x90];
+        put_u32(&mut bytes, 0, 0xfeed_facf);
+        put_u32(&mut bytes, 16, 2);
+        put_u32(&mut bytes, 20, 88);
+
+        let segment = 32;
+        put_u32(&mut bytes, segment, 0x19);
+        put_u32(&mut bytes, segment + 4, 72);
+        bytes[segment + 8..segment + 14].copy_from_slice(b"__TEXT");
+        put_u64(&mut bytes, segment + 24, 0x1_0000_0000);
+
+        let starts = segment + 72;
+        put_u32(&mut bytes, starts, 0x26);
+        put_u32(&mut bytes, starts + 4, 16);
+        put_u32(&mut bytes, starts + 8, 0x80);
+        put_u32(&mut bytes, starts + 12, 3);
+        bytes[0x80..0x83].copy_from_slice(&[0x10, 0x20, 0x00]);
+
+        let functions = parse_macho_function_starts(&bytes);
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0].address, 0x1_0000_0010);
+        assert_eq!(functions[1].address, 0x1_0000_0030);
+        assert_eq!(functions[0].recovered_from, "macho_lc_function_starts");
+    }
+
+    #[test]
+    fn rejects_truncated_macho_function_starts_and_malformed_uleb128() {
+        assert!(parse_macho_function_starts(&[0xcf, 0xfa, 0xed, 0xfe]).is_empty());
+        let mut offset = 0;
+        assert_eq!(read_uleb128(&[0x80], &mut offset), None);
+        let mut offset = 0;
+        assert_eq!(read_uleb128(&[0xff; 10], &mut offset), None);
+    }
+
+    #[test]
+    fn rejects_malformed_eh_frame_without_panicking() {
+        let mut limitations = Vec::new();
+        let functions = parse_eh_frame_function_ranges(
+            &[0xff; 8],
+            gimli::RunTimeEndian::Little,
+            8,
+            0x1000,
+            Some(0x2000),
+            None,
+            &mut limitations,
+        );
+        assert!(functions.is_empty());
+        assert!(!limitations.is_empty());
+    }
+
 }

@@ -213,3 +213,8 @@ V2 reconstruction : scripts, gameplay, backends, profils, fidélité Classic/Enh
 V3 écosystème : synchronisation cloud, catalogue, dépôts officiels/communautaires, plugins, certification et optimisation multi-configuration.
 
 Les décisions encore ouvertes (format définitif du modèle normalisé, stratégie de conversion des sauvegardes entre versions, fournisseur de runtime et limites exactes cloud) restent derrière des interfaces versionnées et ne bloquent pas les fondations.
+
+
+### Cross-format function-boundary evidence
+
+The disassembler combines symbol tables with PE x64 `.pdata`, ELF/Mach-O `.eh_frame` FDE ranges and Mach-O `LC_FUNCTION_STARTS` entry addresses. These sources produce bounded candidates, not guaranteed source-level functions. ARMv7 A32 and Thumb use recursive direct-control-flow traversal with separate instruction modes; unresolved register-indirect control flow is reported as a limitation. DWARF function names/line tables and Mach-O compact unwind remain future work.

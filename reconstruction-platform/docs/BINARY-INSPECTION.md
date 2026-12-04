@@ -50,3 +50,14 @@ Limites appliquées : 512 Mio par fichier, 128 Mio par section de code, 4 096 fo
 - Le parcours récursif réduit l'interprétation de données intégrées au code, mais les tables de saut, les branchements indirects et le code auto-modifiant peuvent encore limiter la couverture.
 
 L'inspection utilise le parseur Rust `object`, qui fournit une API unifiée de lecture des formats PE/COFF, ELF et Mach-O. Le décodage x86/x86-64 utilise `iced-x86` et AArch64/ARMv7/Thumb utilisent `yaxpeax-arm`. Ces bibliothèques décodent les instructions ; le graphe de flot, la récupération des fonctions et les références sont construits par Reconstruction Platform.
+
+
+## Additional stripped-function recovery
+
+The disassembler now adds bounded function candidates from ELF/Mach-O `.eh_frame` FDE records using `gimli`. An FDE describes an address range with unwind information; it is useful evidence for a function boundary, but is not treated as proof that every range is a distinct source-level function.
+
+Mach-O `LC_FUNCTION_STARTS` is also decoded as a bounded ULEB128 delta stream relative to the `__TEXT` segment. It provides entry addresses only, not function names or sizes. Candidate addresses are reconciled with symbols and executable sections before disassembly.
+
+ARMv7 A32 and Thumb decoding now follows reachable direct branches and conditional fallthrough paths. Direct calls are returned as additional function candidates. Thumb branch offsets account for the architectural PC bias; register-indirect transfers remain unresolved unless their target is statically known.
+
+Remaining limitations: DWARF `DW_TAG_subprogram` names and line tables are not yet extracted; ARM register-indirect target recovery, complete interworking analysis, Mach-O compact-unwind decoding, and universal/fat Mach-O slice enumeration remain future work.

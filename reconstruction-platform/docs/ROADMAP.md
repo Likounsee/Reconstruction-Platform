@@ -112,3 +112,13 @@
 - [ ] Migration contrôlée et build éphémère avec suppression auditée.
 
 Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limites mémoire et CI. Les gains FPS, stockage et fidélité doivent être mesurés.
+
+
+### Function-boundary recovery across executable formats
+
+- [x] Follow reachable ARMv7 A32 and Thumb direct branches, conditional branches and direct calls.
+- [x] Recover ELF and Mach-O function candidates from bounded `.eh_frame` FDE records.
+- [x] Recover stripped Mach-O function entry addresses from `LC_FUNCTION_STARTS` ULEB128 deltas.
+- [ ] Resolve ARM register-indirect branches, jump tables and all ARM/Thumb interworking paths.
+- [ ] Extract named function DIEs and source-line mappings from DWARF `.debug_info` / `.debug_line`.
+- [ ] Parse Mach-O compact unwind records and enumerate universal/fat Mach-O slices.
