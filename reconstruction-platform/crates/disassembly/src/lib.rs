@@ -3011,6 +3011,7 @@ fn collect_dwarf_function_candidates(
             companion,
             endian,
             output,
+            source_lines,
             limitations,
         );
     }
@@ -3021,15 +3022,66 @@ fn collect_split_dwarf_unit<R: gimli::Reader>(
     skeleton: &gimli::Unit<R>,
     mut split_unit: gimli::Unit<R>,
     output: &mut Vec<FunctionCandidate>,
+    source_lines: &mut Vec<SourceLineMapping>,
     limitations: &mut Vec<String>,
     entries_seen: &mut usize,
+    line_rows_seen: &mut usize,
 ) {
     const MAX_SPLIT_DWARF_ENTRIES: usize = 1_000_000;
+    const MAX_SPLIT_DWARF_LINE_ROWS: usize = 1_000_000;
     if skeleton.dwo_id.is_none() || split_unit.dwo_id != skeleton.dwo_id {
         limitations.push("ignored split DWARF unit with a missing or mismatched DWO ID".to_owned());
         return;
     }
     split_unit.copy_relocated_attributes(skeleton);
+
+    // Split line tables live in the companion rather than the skeleton object.
+    // Keep the same global row budget across every matched DWO/DWP contribution.
+    if let Some(program) = split_unit.line_program.clone() {
+        let mut rows = program.rows();
+        loop {
+            let (header, row) = match rows.next_row() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(error) => {
+                    limitations.push(format!("stopped split DWARF line-table parsing: {error}"));
+                    break;
+                }
+            };
+            if row.end_sequence() {
+                continue;
+            }
+            let (Some(line), Some(file_entry)) = (row.line(), row.file(header)) else {
+                continue;
+            };
+            let Some(file_name) = dwarf_value_string(dwarf, &split_unit, file_entry.path_name()) else {
+                continue;
+            };
+            let directory_value = file_entry.directory(header)
+                .or_else(|| split_unit.comp_dir.clone().map(gimli::AttributeValue::String));
+            let directory = directory_value
+                .and_then(|value| dwarf_value_string(dwarf, &split_unit, value));
+            source_lines.push(SourceLineMapping {
+                address: row.address(),
+                file: join_dwarf_source_path(directory.as_deref(), &file_name),
+                line: line.get(),
+                column: match row.column() {
+                    gimli::ColumnType::Column(column) => column.get(),
+                    gimli::ColumnType::LeftEdge => 0,
+                },
+                discriminator: row.discriminator(),
+                is_statement: row.is_stmt(),
+            });
+            *line_rows_seen = line_rows_seen.saturating_add(1);
+            if *line_rows_seen >= MAX_SPLIT_DWARF_LINE_ROWS {
+                limitations.push(format!(
+                    "split DWARF line-row parsing capped at {MAX_SPLIT_DWARF_LINE_ROWS} records"
+                ));
+                break;
+            }
+        }
+    }
+
     let mut entries = split_unit.entries();
     loop {
         let entry = match entries.next_dfs() {
@@ -3097,6 +3149,7 @@ fn collect_dwarf_companion_candidates(
     bytes: &[u8],
     endian: gimli::RunTimeEndian,
     output: &mut Vec<FunctionCandidate>,
+    source_lines: &mut Vec<SourceLineMapping>,
     limitations: &mut Vec<String>,
 ) {
     use gimli::{DwarfPackageSections, DwarfSections, EndianSlice};
@@ -3177,6 +3230,7 @@ fn collect_dwarf_companion_candidates(
     }
 
     let mut entries_seen = 0usize;
+    let mut line_rows_seen = 0usize;
     if sections.contains_key(".debug_cu_index") {
         let owned = match DwarfPackageSections::load(|id| {
             let name = id.dwo_name().unwrap_or_else(|| id.name());
@@ -3231,7 +3285,8 @@ fn collect_dwarf_companion_candidates(
                         match split.unit(split_header) {
                             Ok(unit) if unit.dwo_id == Some(id) => {
                                 collect_split_dwarf_unit(
-                                    &split, &skeleton, unit, output, limitations, &mut entries_seen,
+                                    &split, &skeleton, unit, output, source_lines, limitations,
+                                    &mut entries_seen, &mut line_rows_seen,
                                 );
                                 matched += 1;
                             }
@@ -3305,7 +3360,8 @@ fn collect_dwarf_companion_candidates(
             }
             if let Some(skeleton) = skeleton {
                 collect_split_dwarf_unit(
-                    &split, &skeleton, unit, output, limitations, &mut entries_seen,
+                    &split, &skeleton, unit, output, source_lines, limitations,
+                    &mut entries_seen, &mut line_rows_seen,
                 );
                 matched += 1;
             } else {
