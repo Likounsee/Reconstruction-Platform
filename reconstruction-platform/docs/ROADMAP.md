@@ -128,13 +128,15 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Recover ELF and Mach-O function candidates from bounded `.eh_frame` FDE records.
 - [x] Recover stripped Mach-O function entry addresses from `LC_FUNCTION_STARTS` ULEB128 deltas.
 - [x] Recover bounded Thumb TBB/TBH PC-relative jump tables only when a nearby unsigned CMP is paired with a recognized BHI/BHS/BCS range guard; retain only executable targets and feed recovered destinations into the shared CFG.
-- [ ] Extend ARM register dataflow beyond the same basic block, resolve literal pools outside the current code section, recover non-PC-relative ARM/Thumb jump tables and complete remaining interworking paths.
+- [ ] Extend ARM register dataflow across basic blocks using conservative predecessor/merge analysis, resolve literal pools outside the current code section, recover non-PC-relative ARM/Thumb jump tables and complete remaining interworking paths.
 - [x] Extract named `DW_TAG_subprogram` / `DW_TAG_inlined_subroutine` DIEs and their address ranges from bounded DWARF `.debug_info` parsing.
 - [x] Extract bounded source-line mappings (address, file, line, column, discriminator and statement flag) from DWARF `.debug_line`.
 - [x] Verify DWARF line-table extraction against synthetic ELF executables containing real DWARF v4 sections, including GNU `.zdebug_line` Zlib compression and ELF `SHF_COMPRESSED` Zlib/Zstandard section headers, with source-path and line/address assertions.
 - [x] Load bounded GNU `.zdebug_*` sections and decompress Zlib/Zstandard payloads with declared-size and total-section budgets; GNU Zlib `.zdebug_line` is covered end-to-end by an ELF fixture.
 - [x] Initial external split-DWARF `.dwo`/`.dwp` loading for function names/ranges, strict DWO-ID matching, skeleton attribute relocation and bounded companion parsing; CLI accepts `--dwarf-companion`.
-- [ ] Add a valid `.dwp` package end-to-end fixture, merge split line tables and support supplementary objects/cross-unit references.
+- [x] Add a valid `.dwp` package end-to-end fixture that verifies DWO-ID matching and function/range recovery.
+- [x] Merge source-line mappings from matching split `.dwo`/`.dwp` units under a bounded row budget.
+- [ ] Support supplementary DWARF objects and cross-unit references; add a split-line-table fixture and broader real-world `.dwp` validation.
 - [x] Parse Mach-O compact-unwind regular and compressed second-level pages to recover bounded function-entry candidates.
 - [x] Parse Mach-O FAT/FAT64 architecture tables, validate slice ranges/alignment/overlap, and disassemble each supported slice independently.
 - [ ] Decode compact-unwind register encodings, personalities and LSDA semantics; support additional Mach-O endian/architecture variants and real-world universal-binary corpus validation.
