@@ -125,7 +125,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Follow reachable ARMv7 A32 and Thumb direct branches, conditional branches and direct calls.
 - [x] Recover ELF and Mach-O function candidates from bounded `.eh_frame` FDE records.
 - [x] Recover stripped Mach-O function entry addresses from `LC_FUNCTION_STARTS` ULEB128 deltas.
-- [x] Recover bounded Thumb TBB/TBH PC-relative jump tables when a nearby CMP provides an explicit index bound; retain only entries targeting executable code and feed recovered destinations into the shared CFG.
+- [x] Recover bounded Thumb TBB/TBH PC-relative jump tables only when a nearby unsigned CMP is paired with a recognized BHI/BHS/BCS range guard; retain only executable targets and feed recovered destinations into the shared CFG.
 - [ ] Resolve general ARM register-indirect branches, non-PC-relative ARM/Thumb jump tables and all remaining interworking paths.
 - [x] Extract named `DW_TAG_subprogram` / `DW_TAG_inlined_subroutine` DIEs and their address ranges from bounded DWARF `.debug_info` parsing.
 - [x] Extract bounded source-line mappings (address, file, line, column, discriminator and statement flag) from DWARF `.debug_line`.
