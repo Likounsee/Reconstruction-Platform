@@ -525,6 +525,95 @@ fn decode_x86_recursive_with_entries(
     )
 }
 
+/// Bounded ARMv7/Thumb linear decoding. Control-flow recovery is deliberately
+/// left disabled until branch-state (ARM <-> Thumb interworking) is modeled.
+fn decode_armv7_linear(
+    code: &[u8],
+    address: u64,
+    thumb: bool,
+    instruction_budget: usize,
+) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
+    use yaxpeax_arch::{Decoder as YaxDecoder, U8Reader};
+    use yaxpeax_arm::armv7::InstDecoder;
+
+    let decoder = if thumb {
+        InstDecoder::default_thumb()
+    } else {
+        InstDecoder::default()
+    };
+    let mut decoded = Vec::new();
+    let mut offset = 0usize;
+
+    while offset < code.len() && decoded.len() < instruction_budget {
+        let current_address = address.saturating_add(offset as u64);
+        let remaining = &code[offset..];
+        let mut reader = U8Reader::new(remaining);
+        let instruction = match decoder.decode(&mut reader) {
+            Ok(instruction) => instruction,
+            Err(_) => {
+                let size = if thumb {
+                    let halfword = remaining.get(..2)
+                        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+                    if halfword.is_some_and(|word| word >> 11 >= 0b11101) { 4 } else { 2 }
+                } else {
+                    4
+                };
+                let Some(raw) = remaining.get(..size.min(remaining.len())) else { break };
+                let value = raw.iter().enumerate().fold(0u32, |acc, (index, byte)| {
+                    acc | (u32::from(*byte) << (index * 8))
+                });
+                decoded.push(DisassembledInstruction {
+                    address: current_address,
+                    size: raw.len() as u8,
+                    bytes: raw.iter().map(|byte| format!("{byte:02X}")).collect(),
+                    mnemonic: if thumb { ".hword" } else { ".word" }.to_owned(),
+                    operands: format!("0x{value:0width$X}", width = raw.len() * 2),
+                    flow: "Next".to_owned(),
+                    branch_target: None,
+                    memory_reference_address: None,
+                    memory_base_register: None,
+                    memory_index_register: None,
+                    memory_index_scale: None,
+                    memory_displacement: None,
+                    written_register: None,
+                    valid: false,
+                });
+                offset = offset.saturating_add(raw.len());
+                continue;
+            }
+        };
+        let size = if thumb {
+            if instruction.wide { 4usize } else { 2usize }
+        } else {
+            4usize
+        };
+        let Some(raw) = remaining.get(..size) else { break };
+        let text = instruction.to_string();
+        let mut parts = text.splitn(2, char::is_whitespace);
+        let mnemonic = parts.next().unwrap_or_default().to_owned();
+        let operands = parts.next().unwrap_or_default().trim().to_owned();
+        decoded.push(DisassembledInstruction {
+            address: current_address,
+            size: size as u8,
+            bytes: raw.iter().map(|byte| format!("{byte:02X}")).collect(),
+            mnemonic,
+            operands,
+            flow: "Next".to_owned(),
+            branch_target: None,
+            memory_reference_address: None,
+            memory_base_register: None,
+            memory_index_register: None,
+            memory_index_scale: None,
+            memory_displacement: None,
+            written_register: None,
+            valid: true,
+        });
+        offset = offset.saturating_add(size);
+    }
+
+    (decoded, offset < code.len(), Vec::new())
+}
+
 fn decode_aarch64_recursive(
     code: &[u8],
     address: u64,
@@ -1406,7 +1495,7 @@ pub fn disassemble_binary_bytes(
         .map_err(|error| DisassemblyError::Parse(error.to_string()))?;
     let architecture = format!("{:?}", file.architecture());
     let bitness = match file.architecture() {
-        object::Architecture::I386 => 32,
+        object::Architecture::I386 | object::Architecture::Arm => 32,
         object::Architecture::X86_64 | object::Architecture::Aarch64 => 64,
         other => {
             return Err(DisassemblyError::UnsupportedArchitecture(format!("{other:?}")));
@@ -1553,10 +1642,15 @@ pub fn disassemble_binary_bytes(
             let available = (end_address - candidate.address) as usize;
             let function_size = available.min(MAX_FUNCTION_BYTES);
             let code = &section_data[start_offset..start_offset + function_size];
-            let (instructions, decoder_truncated, call_targets) = if architecture == "Aarch64" {
-                decode_aarch64_recursive(code, candidate.address, remaining_instructions)
-            } else {
-                decode_x86_recursive(bitness, code, candidate.address, remaining_instructions)
+            let (instructions, decoder_truncated, call_targets) = match architecture.as_str() {
+                "Aarch64" => decode_aarch64_recursive(code, candidate.address, remaining_instructions),
+                "Arm" => decode_armv7_linear(
+                    code,
+                    candidate.address & !1,
+                    candidate.address & 1 != 0,
+                    remaining_instructions,
+                ),
+                _ => decode_x86_recursive(bitness, code, candidate.address, remaining_instructions),
             };
             remaining_instructions = remaining_instructions.saturating_sub(instructions.len());
             if instructions.is_empty() {
@@ -1618,7 +1712,7 @@ pub fn disassemble_binary_bytes(
         limitations.push("AArch64 decoding uses the yaxpeax-arm backend; SVE/SVE2 and some evolving architectural extensions may be reported as undecodable".to_owned());
         limitations.push("AArch64 direct branches and direct calls are followed recursively; indirect register branches and jump tables are recorded as unresolved control flow".to_owned());
     } else {
-        limitations.push("only little-endian x86 and x86-64 plus AArch64 are decoded in this version; ARM32, MIPS and other architectures are not yet supported".to_owned());
+        limitations.push("only little-endian x86/x86-64, AArch64 and initial ARMv7/Thumb linear decoding are supported; MIPS and other architectures are not yet supported".to_owned());
     }
     limitations.push("recursive traversal follows reachable direct branches and calls; indirect branch targets, jump tables and complete function boundaries remain best-effort".to_owned());
 
