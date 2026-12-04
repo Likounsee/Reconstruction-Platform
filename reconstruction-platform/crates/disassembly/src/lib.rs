@@ -927,6 +927,7 @@ fn resolve_arm_indirect_target(
     }
 }
 
+#[cfg(test)]
 fn decode_armv7_recursive(
     code: &[u8],
     address: u64,
@@ -3207,6 +3208,7 @@ fn load_supplementary_dwarf_sections(
     }).map_err(|error| format!("could not initialize supplementary DWARF sections: {error}"))
 }
 
+#[cfg(test)]
 fn collect_dwarf_function_candidates(
     file: &object::File<'_>,
     output: &mut Vec<FunctionCandidate>,
@@ -3349,7 +3351,7 @@ fn collect_dwarf_function_candidates_with_sup(
         }
     });
     if let Some(sections) = owned_sup_dwarf.as_ref() {
-        let mut supplementary = sections.borrow(|section| EndianSlice::new(section, endian));
+        let supplementary = sections.borrow(|section| EndianSlice::new(section, endian));
         dwarf.set_sup(supplementary);
     }
 
