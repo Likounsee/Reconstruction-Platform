@@ -17,11 +17,13 @@
 - [x] Corrélation des slots indirects avec les relocations de sections et relocations dynamiques, avec type et symbole cible lorsque la correspondance est unique ; aucune destination n'est inventée pour un symbole importé non défini.
 - [x] Lecture bornée des tables d'import PE32/PE32+ et association des slots IAT aux DLL et noms/ordinaux importés ; les adresses de destination runtime restent inconnues.
 - [x] Récupération des plages de fonctions PE x64 depuis la table `.pdata` / `RUNTIME_FUNCTION`, en complément des symboles et appels directs.
-- [ ] Résolution fiable des entrées IAT PE, lecture bornée des tables de saut et récupération de leurs destinations à partir des données et registres de base.
+- [x] Première récupération bornée de tables de saut x86/x64 : index et échelle mémoire, base RIP-relative via `LEA`, entrées absolues 64 bits et offsets relatifs 32 bits validés contre les sections exécutables (256 entrées maximum).
+- [ ] Déduire les bornes exactes des tables depuis les comparaisons/branches de garde, prendre en charge les bases chargées autrement que par `LEA`, puis intégrer les destinations confirmées au CFG et au parcours récursif.
+- [ ] Résoudre les cas IAT PE liés/différés et les slots dont la valeur n'est disponible qu'à l'exécution.
 - [ ] Décodeurs MIPS et autres architectures ; validation différentielle sur corpus réels.
 - [x] Construction des premiers blocs de base et arêtes du graphe de flot de contrôle x86/x86-64 (branchements conditionnels/inconditionnels, retours et chemins de continuation).
 - [x] Parcours récursif x86/x86-64 depuis les entrées de fonctions : suivi des branches directes atteignables, arrêt aux retours et récupération de cibles d'appels directs même sans symboles.
-- [ ] Récupération des fonctions sans point d'entrée/symboles via unwind/debug info, tables de saut et analyse des références indirectes.
+- [ ] Récupération complémentaire des fonctions sans point d'entrée/symboles via unwind/debug info (`.eh_frame`, DWARF, métadonnées Mach-O) et références indirectes ; la première détection/récupération de tables de saut x86/x64 est suivie séparément ci-dessus.
 
 - [x] Workspace Rust Edition 2024 et toolchain verrouillée.
 - [x] Modèles Source/Target Footprint versionnés.
