@@ -3136,6 +3136,63 @@ pub fn disassemble_binary_bytes(
 mod tests {
     use super::*;
 
+    fn test_instruction(address: u64, mnemonic: &str, operands: &str, flow: &str) -> DisassembledInstruction {
+        DisassembledInstruction {
+            address,
+            size: 2,
+            bytes: String::new(),
+            mnemonic: mnemonic.to_owned(),
+            operands: operands.to_owned(),
+            flow: flow.to_owned(),
+            branch_target: None,
+            memory_reference_address: None,
+            memory_base_register: None,
+            memory_index_register: None,
+            memory_index_scale: None,
+            memory_displacement: None,
+            written_register: None,
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn thumb_jump_table_bounds_require_nearby_unsigned_guard() {
+        let instructions = vec![
+            test_instruction(0x1000, "cmp", "r0, #3", "Next"),
+            test_instruction(0x1002, "bhi", "0x1010", "ConditionalBranch"),
+            test_instruction(0x1004, "tbb", "[pc, r0]", "IndirectBranch"),
+        ];
+        assert_eq!(thumb_table_index_bound(&instructions, 2, "r0"), Some(4));
+
+        let exclusive_bound = vec![
+            test_instruction(0x1100, "cmp", "r1, #4", "Next"),
+            test_instruction(0x1102, "bhs", "0x1110", "ConditionalBranch"),
+            test_instruction(0x1104, "tbh", "[pc, r1]", "IndirectBranch"),
+        ];
+        assert_eq!(thumb_table_index_bound(&exclusive_bound, 2, "r1"), Some(4));
+
+        let wrong_register = vec![
+            test_instruction(0x1200, "cmp", "r2, #3", "Next"),
+            test_instruction(0x1202, "bhi", "0x1210", "ConditionalBranch"),
+            test_instruction(0x1204, "tbb", "[pc, r0]", "IndirectBranch"),
+        ];
+        assert_eq!(thumb_table_index_bound(&wrong_register, 2, "r0"), None);
+
+        let signed_guard = vec![
+            test_instruction(0x1300, "cmp", "r0, #3", "Next"),
+            test_instruction(0x1302, "bgt", "0x1310", "ConditionalBranch"),
+            test_instruction(0x1304, "tbb", "[pc, r0]", "IndirectBranch"),
+        ];
+        assert_eq!(thumb_table_index_bound(&signed_guard, 2, "r0"), None);
+
+        let unguarded = vec![
+            test_instruction(0x1400, "cmp", "r0, #3", "Next"),
+            test_instruction(0x1402, "nop", "", "Next"),
+            test_instruction(0x1404, "tbb", "[pc, r0]", "IndirectBranch"),
+        ];
+        assert_eq!(thumb_table_index_bound(&unguarded, 2, "r0"), None);
+    }
+
     fn build_elf_with_dwarf_line_table() -> Vec<u8> {
         fn put_u16(data: &mut [u8], offset: usize, value: u16) {
             data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
