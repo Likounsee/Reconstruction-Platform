@@ -933,6 +933,17 @@ fn decode_armv7_recursive(
     thumb: bool,
     instruction_budget: usize,
 ) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
+    decode_armv7_recursive_with_literals(code, address, code, address, thumb, instruction_budget)
+}
+
+fn decode_armv7_recursive_with_literals(
+    code: &[u8],
+    address: u64,
+    literal_data: &[u8],
+    literal_address: u64,
+    thumb: bool,
+    instruction_budget: usize,
+) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
     use std::collections::{BTreeMap, BTreeSet};
     use yaxpeax_arch::{Decoder as YaxDecoder, U8Reader};
     use yaxpeax_arm::armv7::{InstDecoder, Opcode, Operand};
@@ -1073,7 +1084,7 @@ fn decode_armv7_recursive(
                 valid: true,
             };
             if let Some(raw_target) = resolve_arm_indirect_target(
-                &current, code, address, &decoded, current_thumb,
+                &current, literal_data, literal_address, &decoded, current_thumb,
             ) {
                 branch_target_thumb = raw_target & 1 != 0;
                 branch_target = Some(if branch_target_thumb {
@@ -1168,8 +1179,8 @@ fn decode_armv7_recursive(
             &decoded,
             instruction.address,
             &format!("r{register}"),
-            code,
-            address,
+            literal_data,
+            literal_address,
             thumb,
             0,
             &mut std::collections::HashSet::new(),
@@ -3883,9 +3894,11 @@ pub fn disassemble_binary_bytes_with_dwarf_companion(
             let code = &section_data[start_offset..start_offset + function_size];
             let (instructions, decoder_truncated, call_targets) = match architecture.as_str() {
                 "Aarch64" => decode_aarch64_recursive(code, candidate.address, remaining_instructions),
-                "Arm" => decode_armv7_recursive(
+                "Arm" => decode_armv7_recursive_with_literals(
                     code,
                     candidate.address,
+                    section_data,
+                    *section_address,
                     thumb_mode,
                     remaining_instructions,
                 ),
@@ -5458,6 +5471,26 @@ mod tests {
         assert_eq!(blocks[0].successors.iter().filter(|edge| edge.kind == "jump_table").count(), 2);
         assert!(blocks[0].successors.iter().any(|edge| edge.target_block == Some(0x6002)));
         assert!(blocks[0].successors.iter().any(|edge| edge.target_block == Some(0x6003)));
+    }
+
+    #[test]
+    fn resolves_a32_literal_pool_outside_function_boundary() {
+        // The function ends after BX. Its PC-relative literal remains in the
+        // containing executable section but lies outside the function slice.
+        let section = [
+            0x00, 0x00, 0x9f, 0xe5, // 0x1000: ldr r0, [pc]
+            0x10, 0xff, 0x2f, 0xe1, // 0x1004: bx r0
+            0x01, 0x20, 0x00, 0x00, // 0x1008: literal 0x2001
+        ];
+        let function = &section[..8];
+        let (instructions, truncated, calls) = decode_armv7_recursive_with_literals(
+            function, 0x1000, &section, 0x1000, false, 16,
+        );
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        let bx = instructions.iter().find(|instruction| instruction.address == 0x1004)
+            .expect("BX R0 instruction");
+        assert_eq!(bx.branch_target, Some(0x2000));
     }
 
     #[test]

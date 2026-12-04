@@ -141,3 +141,5 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Parse Mach-O compact-unwind regular and compressed second-level pages to recover bounded function-entry candidates.
 - [x] Parse Mach-O FAT/FAT64 architecture tables, validate slice ranges/alignment/overlap, and disassemble each supported slice independently.
 - [ ] Decode compact-unwind register encodings, personalities and LSDA semantics; support additional Mach-O endian/architecture variants and real-world universal-binary corpus validation.
+
+- [x] Résoudre les lectures de littéraux ARM/Thumb dans toute la section exécutable, même lorsque le pool se trouve hors de la tranche de fonction décodée (lecture bornée, sans étendre le parcours de code à la section entière).
