@@ -1396,7 +1396,84 @@ fn collect_jump_table_candidates(
 ) -> Vec<JumpTableCandidate> {
     let mut candidates = Vec::new();
     for function in functions {
+        // Thumb TBB/TBH use a PC-relative byte/halfword table. Resolve only
+        // when the index register has an explicit nearby CMP bound; otherwise
+        // scanning adjacent bytes would risk treating unrelated data as entries.
         for instruction in &function.instructions {
+            let is_tbb = instruction.mnemonic.eq_ignore_ascii_case("tbb");
+            let is_tbh = instruction.mnemonic.eq_ignore_ascii_case("tbh");
+            if is_tbb || is_tbh {
+                let index_register = instruction.operands
+                    .split(|character: char| !character.is_ascii_alphanumeric())
+                    .filter(|token| !token.is_empty())
+                    .last()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let table_address = instruction.address
+                    .checked_add(4)
+                    .map(|pc| pc & !3);
+                let bound = function.instructions.iter()
+                    .filter(|previous| previous.address < instruction.address)
+                    .filter(|previous| previous.mnemonic.eq_ignore_ascii_case("cmp"))
+                    .filter(|previous| previous.operands.to_ascii_lowercase().starts_with(&format!("{index_register},")))
+                    .filter_map(|previous| previous.operands.split('#').nth(1))
+                    .filter_map(|value| {
+                        let value = value.trim().trim_end_matches(|c: char| !c.is_ascii_hexdigit() && c != 'x');
+                        if let Some(hex) = value.strip_prefix("0x") {
+                            usize::from_str_radix(hex, 16).ok()
+                        } else {
+                            value.parse::<usize>().ok()
+                        }
+                    })
+                    .filter(|value| *value < 256)
+                    .max()
+                    .map(|maximum| maximum + 1);
+                let entry_size = if is_tbb { 1u32 } else { 2u32 };
+                let mut entries = Vec::new();
+                if let (Some(table_address), Some(count)) = (table_address, bound) {
+                    if let Some((_, section_address, section_data)) = code_sections.iter().find(|(_, base, data)| {
+                        table_address >= *base && table_address < base.saturating_add(data.len() as u64)
+                    }) {
+                        let table_offset = (table_address - *section_address) as usize;
+                        for index in 0..count.min(256) {
+                            let Some(offset) = index.checked_mul(entry_size as usize)
+                                .and_then(|delta| table_offset.checked_add(delta)) else { break };
+                            let raw = if is_tbb {
+                                section_data.get(offset).copied().map(u64::from)
+                            } else {
+                                section_data.get(offset..offset.saturating_add(2))
+                                    .map(|bytes| u64::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+                            };
+                            let Some(raw_value) = raw else { break };
+                            let Some(target_address) = table_address.checked_add(raw_value.saturating_mul(2)) else { break };
+                            let executable = code_sections.iter().any(|(_, base, data)| {
+                                target_address >= *base && target_address < base.saturating_add(data.len() as u64)
+                            });
+                            if !executable { continue; }
+                            entries.push(JumpTableEntry {
+                                index,
+                                entry_address: table_address + offset as u64,
+                                raw_value,
+                                target_address,
+                            });
+                        }
+                    }
+                }
+                let resolution = if entries.len() >= 2 { "resolved_entries" }
+                    else if table_address.is_some() && bound.is_some() { "table_address_found_but_entries_unresolved" }
+                    else { "missing_pc_base_or_index_bound" };
+                candidates.push(JumpTableCandidate {
+                    instruction_address: instruction.address,
+                    function: function.name.clone(),
+                    table_address,
+                    index_register,
+                    base_register: Some("PC".to_owned()),
+                    entry_size,
+                    entries,
+                    resolution: resolution.to_owned(),
+                });
+                continue;
+            }
             if instruction.flow != "IndirectBranch"
                 || instruction.memory_index_register.is_none()
                 || !matches!(instruction.memory_index_scale, Some(4 | 8))
