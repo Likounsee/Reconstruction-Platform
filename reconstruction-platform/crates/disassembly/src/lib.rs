@@ -2498,6 +2498,158 @@ pub fn disassemble_binary_bytes(
 mod tests {
     use super::*;
 
+    fn build_elf_with_dwarf_line_table() -> Vec<u8> {
+        fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u64(data: &mut [u8], offset: usize, value: u64) {
+            data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        fn align(data: &mut Vec<u8>, alignment: usize) {
+            let padding = (alignment - data.len() % alignment) % alignment;
+            data.resize(data.len() + padding, 0);
+        }
+
+        let mut debug_info = Vec::new();
+        debug_info.extend_from_slice(&[0; 4]);
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(8);
+        debug_info.push(1); // compilation-unit abbreviation
+        debug_info.extend_from_slice(&0u32.to_le_bytes()); // DW_AT_stmt_list
+        debug_info.extend_from_slice(&0u32.to_le_bytes()); // DW_AT_comp_dir -> .debug_str[0]
+        debug_info.extend_from_slice(&11u32.to_le_bytes()); // DW_AT_name -> .debug_str[11]
+        let info_length = (debug_info.len() - 4) as u32;
+        put_u32(&mut debug_info, 0, info_length);
+
+        let debug_abbrev = [
+            1, 0x11, 0, // code 1, DW_TAG_compile_unit, no children
+            0x10, 0x17, // DW_AT_stmt_list, DW_FORM_sec_offset
+            0x1b, 0x0e, // DW_AT_comp_dir, DW_FORM_strp
+            0x03, 0x0e, // DW_AT_name, DW_FORM_strp
+            0, 0, // attribute terminator
+            0, // abbreviation table terminator
+        ];
+
+        let mut debug_line = Vec::new();
+        debug_line.extend_from_slice(&[0; 4]);
+        debug_line.extend_from_slice(&4u16.to_le_bytes());
+        debug_line.extend_from_slice(&[0; 4]); // header_length, patched below
+        let header_start = debug_line.len();
+        debug_line.extend_from_slice(&[
+            1,    // minimum_instruction_length
+            1,    // default_is_stmt
+            0xfb, // line_base = -5
+            14,   // line_range
+            13,   // opcode_base
+            0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, // standard opcode lengths
+            0, // empty include_directories list
+        ]);
+        debug_line.extend_from_slice(b"main.c\0");
+        debug_line.extend_from_slice(&[0, 0, 0]); // directory index, mtime, file size
+        debug_line.push(0); // end of file table
+        let header_length = (debug_line.len() - header_start) as u32;
+        put_u32(&mut debug_line, 6, header_length);
+
+        // DW_LNE_set_address(0x401000), copy => line 1.
+        debug_line.extend_from_slice(&[0, 9, 2]);
+        debug_line.extend_from_slice(&0x401000u64.to_le_bytes());
+        debug_line.push(1);
+        // Advance to address 0x401004 and line 4, then emit another row.
+        debug_line.extend_from_slice(&[3, 3, 2, 4, 1]);
+        // DW_LNE_end_sequence.
+        debug_line.extend_from_slice(&[0, 1, 1]);
+        let line_length = (debug_line.len() - 4) as u32;
+        put_u32(&mut debug_line, 0, line_length);
+
+        let debug_str = b"/workspace\0main.c\0".to_vec();
+        let text = vec![0x90; 16];
+        let mut shstrtab = vec![0];
+        let names = [".text", ".debug_info", ".debug_abbrev", ".debug_line", ".debug_str", ".shstrtab"];
+        let mut name_offsets = Vec::new();
+        for name in names {
+            name_offsets.push(shstrtab.len() as u32);
+            shstrtab.extend_from_slice(name.as_bytes());
+            shstrtab.push(0);
+        }
+
+        let sections: Vec<(&str, u32, u64, u64, Vec<u8>, u64)> = vec![
+            (".text", 1, 6, 0x401000, text, 16),
+            (".debug_info", 1, 0, 0, debug_info, 1),
+            (".debug_abbrev", 1, 0, 0, debug_abbrev.to_vec(), 1),
+            (".debug_line", 1, 0, 0, debug_line, 1),
+            (".debug_str", 1, 0, 0, debug_str, 1),
+            (".shstrtab", 3, 0, 0, shstrtab, 1),
+        ];
+
+        let mut elf = vec![0u8; 0x100];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        put_u16(&mut elf, 16, 2); // ET_EXEC
+        put_u16(&mut elf, 18, 62); // EM_X86_64
+        put_u32(&mut elf, 20, 1);
+        put_u64(&mut elf, 24, 0x401000);
+        put_u16(&mut elf, 52, 64);
+        put_u16(&mut elf, 58, 64);
+        put_u16(&mut elf, 60, 7);
+        put_u16(&mut elf, 62, 6);
+
+        let mut section_headers = vec![0u8; 64]; // SHT_NULL
+        for (index, (_, section_type, flags, address, data, alignment)) in sections.iter().enumerate() {
+            align(&mut elf, usize::try_from(*alignment).unwrap());
+            let offset = elf.len();
+            elf.extend_from_slice(data);
+            let mut header = vec![0u8; 64];
+            put_u32(&mut header, 0, name_offsets[index]);
+            put_u32(&mut header, 4, *section_type);
+            put_u64(&mut header, 8, *flags);
+            put_u64(&mut header, 16, *address);
+            put_u64(&mut header, 24, offset as u64);
+            put_u64(&mut header, 32, data.len() as u64);
+            put_u64(&mut header, 48, *alignment);
+            section_headers.extend_from_slice(&header);
+        }
+        align(&mut elf, 8);
+        let section_header_offset = elf.len();
+        elf.extend_from_slice(&section_headers);
+        put_u64(&mut elf, 40, section_header_offset as u64);
+        elf
+    }
+
+    #[test]
+    fn extracts_source_line_mappings_from_a_real_elf_dwarf_line_table() {
+        let bytes = build_elf_with_dwarf_line_table();
+        let file = object::File::parse(bytes.as_slice()).expect("synthetic ELF executable");
+        assert_eq!(file.format(), object::BinaryFormat::Elf);
+        assert!(file.section_by_name(".debug_info").is_some());
+        assert!(file.section_by_name(".debug_line").is_some());
+
+        let mut functions = Vec::new();
+        let mut source_lines = Vec::new();
+        let mut limitations = Vec::new();
+        collect_dwarf_function_candidates(
+            &file,
+            &mut functions,
+            &mut source_lines,
+            &mut limitations,
+        );
+
+        assert_eq!(source_lines.len(), 2, "limitations: {limitations:?}");
+        assert_eq!(source_lines[0].address, 0x401000);
+        assert_eq!(source_lines[0].file, "/workspace/main.c");
+        assert_eq!(source_lines[0].line, 1);
+        assert_eq!(source_lines[0].column, 0);
+        assert!(source_lines[0].is_statement);
+        assert_eq!(source_lines[1].address, 0x401004);
+        assert_eq!(source_lines[1].line, 4);
+        assert!(source_lines[1].is_statement);
+    }
+
     #[test]
     fn joins_dwarf_source_paths_without_corrupting_absolute_paths() {
         assert_eq!(
