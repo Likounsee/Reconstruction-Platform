@@ -648,17 +648,21 @@ fn parse_arm_immediate(operand: &str) -> Option<i64> {
     }
 }
 
-fn read_arm_literal_word(code: &[u8], code_address: u64, address: u64) -> Option<u64> {
-    let offset = usize::try_from(address.checked_sub(code_address)?).ok()?;
-    let bytes = code.get(offset..offset.checked_add(4)?)?;
-    Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+fn read_arm_literal_word(literal_sections: &[(u64, &[u8])], address: u64) -> Option<u64> {
+    for (section_address, data) in literal_sections {
+        let Some(relative_offset) = address.checked_sub(*section_address) else { continue };
+        let Ok(offset) = usize::try_from(relative_offset) else { continue };
+        let Some(end) = offset.checked_add(4) else { continue };
+        let Some(bytes) = data.get(offset..end) else { continue };
+        return Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)));
+    }
+    None
 }
 
 fn resolve_arm_memory_word(
     instruction: &DisassembledInstruction,
     operand: &str,
-    code: &[u8],
-    code_address: u64,
+    literal_sections: &[(u64, &[u8])],
     instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
     thumb: bool,
     depth: u8,
@@ -675,22 +679,20 @@ fn resolve_arm_memory_word(
             instructions,
             instruction.address,
             &format!("r{register}"),
-            code,
-            code_address,
+            literal_sections,
             thumb,
             depth.saturating_add(1),
         )?,
     };
     let displacement = parts.get(1).and_then(|part| parse_arm_immediate(part)).unwrap_or(0);
     let address = base_value.checked_add_signed(displacement)?;
-    read_arm_literal_word(code, code_address, address)
+    read_arm_literal_word(literal_sections, address)
 }
 
 fn resolve_arm_operand_value(
     instruction: &DisassembledInstruction,
     operand: &str,
-    code: &[u8],
-    code_address: u64,
+    literal_sections: &[(u64, &[u8])],
     instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
     thumb: bool,
     depth: u8,
@@ -706,8 +708,7 @@ fn resolve_arm_operand_value(
             instructions,
             instruction.address,
             &format!("r{register}"),
-            code,
-            code_address,
+            literal_sections,
             thumb,
             depth.saturating_add(1),
         );
@@ -716,8 +717,7 @@ fn resolve_arm_operand_value(
         return resolve_arm_memory_word(
             instruction,
             operand,
-            code,
-            code_address,
+            literal_sections,
             instructions,
             thumb,
             depth.saturating_add(1),
@@ -730,8 +730,7 @@ fn resolve_arm_register_value(
     instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
     before_address: u64,
     register: &str,
-    code: &[u8],
-    code_address: u64,
+    literal_sections: &[(u64, &[u8])],
     thumb: bool,
     depth: u8,
 ) -> Option<u64> {
@@ -764,14 +763,14 @@ fn resolve_arm_register_value(
                     Some((value as u64) & 0xffff)
                 } else {
                     resolve_arm_operand_value(
-                        previous, source, code, code_address, instructions, thumb, depth + 1,
+                        previous, source, literal_sections, instructions, thumb, depth + 1,
                     )
                 }
             }
             "movt" => {
                 let upper = u64::try_from(parse_arm_immediate(operands.get(1)?)?).ok()? & 0xffff;
                 let lower = resolve_arm_register_value(
-                    instructions, previous.address, register, code, code_address, thumb, depth + 1,
+                    instructions, previous.address, register, literal_sections, thumb, depth + 1,
                 )? & 0xffff;
                 Some((upper << 16) | lower)
             }
@@ -781,7 +780,7 @@ fn resolve_arm_register_value(
             }
             "add" | "adds" | "sub" | "subs" => {
                 let base = resolve_arm_operand_value(
-                    previous, operands.get(1)?, code, code_address, instructions, thumb, depth + 1,
+                    previous, operands.get(1)?, literal_sections, instructions, thumb, depth + 1,
                 )?;
                 let offset = parse_arm_immediate(operands.get(2)?)?;
                 if mnemonic.starts_with("sub") {
@@ -791,7 +790,7 @@ fn resolve_arm_register_value(
                 }
             }
             "ldr" => resolve_arm_memory_word(
-                previous, operands.get(1)?, code, code_address, instructions, thumb, depth + 1,
+                previous, operands.get(1)?, literal_sections, instructions, thumb, depth + 1,
             ),
             "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" => continue,
             _ => None,
@@ -804,8 +803,7 @@ fn resolve_arm_register_value_across_blocks(
     instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
     before_address: u64,
     register: &str,
-    code: &[u8],
-    code_address: u64,
+    literal_sections: &[(u64, &[u8])],
     thumb: bool,
     depth: u8,
     visited: &mut std::collections::HashSet<u64>,
@@ -814,7 +812,7 @@ fn resolve_arm_register_value_across_blocks(
         return None;
     }
     if let Some(value) = resolve_arm_register_value(
-        instructions, before_address, register, code, code_address, thumb, depth,
+        instructions, before_address, register, literal_sections, thumb, depth,
     ) {
         visited.remove(&before_address);
         return Some(value);
@@ -877,8 +875,7 @@ fn resolve_arm_register_value_across_blocks(
             instructions,
             predecessor,
             register,
-            code,
-            code_address,
+            literal_sections,
             thumb,
             depth + 1,
             visited,
@@ -899,8 +896,7 @@ fn resolve_arm_register_value_across_blocks(
 
 fn resolve_arm_indirect_target(
     instruction: &DisassembledInstruction,
-    code: &[u8],
-    code_address: u64,
+    literal_sections: &[(u64, &[u8])],
     instructions: &std::collections::BTreeMap<u64, DisassembledInstruction>,
     thumb: bool,
 ) -> Option<u64> {
@@ -908,20 +904,20 @@ fn resolve_arm_indirect_target(
     let mnemonic = instruction.mnemonic.to_ascii_lowercase();
     match mnemonic.as_str() {
         "bx" | "bxj" | "blx" => resolve_arm_operand_value(
-            instruction, operands.first()?, code, code_address, instructions, thumb, 0,
+            instruction, operands.first()?, literal_sections, instructions, thumb, 0,
         ),
         "mov" | "movs" => resolve_arm_operand_value(
-            instruction, operands.get(1)?, code, code_address, instructions, thumb, 0,
+            instruction, operands.get(1)?, literal_sections, instructions, thumb, 0,
         ),
         "add" | "adds" | "sub" | "subs" => {
             let base = resolve_arm_operand_value(
-                instruction, operands.get(1)?, code, code_address, instructions, thumb, 0,
+                instruction, operands.get(1)?, literal_sections, instructions, thumb, 0,
             )?;
             let offset = u64::try_from(parse_arm_immediate(operands.get(2)?)?).ok()?;
             if mnemonic.starts_with("sub") { base.checked_sub(offset) } else { base.checked_add(offset) }
         }
         "ldr" => resolve_arm_memory_word(
-            instruction, operands.get(1)?, code, code_address, instructions, thumb, 0,
+            instruction, operands.get(1)?, literal_sections, instructions, thumb, 0,
         ),
         _ => None,
     }
@@ -934,14 +930,64 @@ fn decode_armv7_recursive(
     thumb: bool,
     instruction_budget: usize,
 ) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
-    decode_armv7_recursive_with_literals(code, address, code, address, thumb, instruction_budget)
+    let literal_sections = [(address, code)];
+    decode_armv7_recursive_with_literals(code, address, &literal_sections, thumb, instruction_budget)
+}
+
+fn collect_arm_literal_sections<'data>(
+    file: &object::File<'data>,
+    code_sections: &[(String, u64, &'data [u8])],
+    limitations: &mut Vec<String>,
+) -> Vec<(u64, &'data [u8])> {
+    const MAX_LITERAL_SECTION_SIZE: usize = 128 * 1024 * 1024;
+    const MAX_LITERAL_TOTAL_SIZE: usize = 256 * 1024 * 1024;
+    const MAX_LITERAL_SECTIONS: usize = 256;
+
+    let mut literal_sections = code_sections
+        .iter()
+        .map(|(_, address, data)| (*address, *data))
+        .collect::<Vec<_>>();
+    let mut total_size = 0usize;
+    let mut additional_sections = 0usize;
+    let mut reported_unreadable = false;
+    let mut reported_budget = false;
+    for section in file.sections() {
+        if !matches!(section.kind(), SectionKind::Data | SectionKind::ReadOnlyData) {
+            continue;
+        }
+        let Ok(data) = section.data() else {
+            if !reported_unreadable {
+                limitations.push("skipped unreadable ARM literal-data sections".to_owned());
+                reported_unreadable = true;
+            }
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        let next_total = total_size.saturating_add(data.len());
+        if data.len() > MAX_LITERAL_SECTION_SIZE
+            || next_total > MAX_LITERAL_TOTAL_SIZE
+            || additional_sections >= MAX_LITERAL_SECTIONS
+        {
+            if !reported_budget {
+                limitations.push("skipped additional ARM literal-data sections after reaching the bounded section budget".to_owned());
+                reported_budget = true;
+            }
+            continue;
+        }
+        total_size = next_total;
+        additional_sections += 1;
+        literal_sections.push((section.address(), data));
+    }
+    literal_sections.sort_by_key(|(address, _)| *address);
+    literal_sections
 }
 
 fn decode_armv7_recursive_with_literals(
     code: &[u8],
     address: u64,
-    literal_data: &[u8],
-    literal_address: u64,
+    literal_sections: &[(u64, &[u8])],
     thumb: bool,
     instruction_budget: usize,
 ) -> (Vec<DisassembledInstruction>, bool, Vec<u64>) {
@@ -1085,7 +1131,7 @@ fn decode_armv7_recursive_with_literals(
                 valid: true,
             };
             if let Some(raw_target) = resolve_arm_indirect_target(
-                &current, literal_data, literal_address, &decoded, current_thumb,
+                &current, literal_sections, &decoded, current_thumb,
             ) {
                 branch_target_thumb = raw_target & 1 != 0;
                 branch_target = Some(if branch_target_thumb {
@@ -1180,8 +1226,7 @@ fn decode_armv7_recursive_with_literals(
             &decoded,
             instruction.address,
             &format!("r{register}"),
-            literal_data,
-            literal_address,
+            literal_sections,
             thumb,
             0,
             &mut std::collections::HashSet::new(),
@@ -4103,6 +4148,11 @@ pub fn disassemble_binary_bytes_with_dwarf_files(
 
     let mut functions: Vec<DisassembledFunction> = Vec::new();
     let mut limitations = Vec::new();
+    let arm_literal_sections = if architecture == "Arm" {
+        collect_arm_literal_sections(&file, &code_sections, &mut limitations)
+    } else {
+        Vec::new()
+    };
     let mut function_symbols = Vec::new();
     collect_function_symbols(
         file.symbols().take(MAX_FUNCTION_SYMBOLS),
@@ -4262,8 +4312,7 @@ pub fn disassemble_binary_bytes_with_dwarf_files(
                 "Arm" => decode_armv7_recursive_with_literals(
                     code,
                     candidate.address,
-                    section_data,
-                    *section_address,
+                    &arm_literal_sections,
                     thumb_mode,
                     remaining_instructions,
                 ),
@@ -6144,6 +6193,69 @@ mod tests {
     }
 
     #[test]
+    fn collects_readonly_data_sections_for_arm_literal_resolution() {
+        let bytes = build_elf64_with_sections(
+            vec![
+                (".text", 1, 6, 0x1000, vec![0x90; 8], 4),
+                (".rodata", 1, 2, 0x2000, vec![1, 2, 3, 4], 4),
+            ],
+            0x1000,
+        );
+        let file = object::File::parse(bytes.as_slice()).expect("ELF fixture");
+        let code_sections = file.sections()
+            .filter(|section| section.kind() == SectionKind::Text)
+            .map(|section| (
+                section.name().unwrap_or("<unnamed>").to_owned(),
+                section.address(),
+                section.data().expect("text data"),
+            ))
+            .collect::<Vec<_>>();
+        let mut limitations = Vec::new();
+        let literal_sections =
+            collect_arm_literal_sections(&file, &code_sections, &mut limitations);
+        assert!(literal_sections.iter().any(|(address, data)| {
+            *address == 0x2000 && *data == [1, 2, 3, 4]
+        }));
+        assert!(limitations.is_empty());
+    }
+
+    #[test]
+    fn resolves_a32_literal_pool_in_external_readonly_data_section() {
+        let code = [
+            0xf8, 0x0f, 0x9f, 0xe5, // ldr r0, [pc, #0xff8] -> 0x2000
+            0x10, 0xff, 0x2f, 0xe1, // bx r0
+        ];
+        let rodata = 0x3001u32.to_le_bytes();
+        let literal_sections = [(0x1000, code.as_slice()), (0x2000, rodata.as_slice())];
+        let (instructions, truncated, calls) = decode_armv7_recursive_with_literals(
+            &code, 0x1000, &literal_sections, false, 16,
+        );
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        let bx = instructions.iter().find(|instruction| instruction.address == 0x1004)
+            .expect("A32 BX R0 instruction");
+        assert_eq!(bx.branch_target, Some(0x3000));
+    }
+
+    #[test]
+    fn resolves_thumb_literal_pool_in_external_readonly_data_section() {
+        let code = [
+            0xff, 0x48, // ldr r0, [pc, #0x3fc] -> 0x1400
+            0x00, 0x47, // bx r0
+        ];
+        let rodata = 0x3001u32.to_le_bytes();
+        let literal_sections = [(0x1000, code.as_slice()), (0x1400, rodata.as_slice())];
+        let (instructions, truncated, calls) = decode_armv7_recursive_with_literals(
+            &code, 0x1000, &literal_sections, true, 16,
+        );
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        let bx = instructions.iter().find(|instruction| instruction.address == 0x1002)
+            .expect("Thumb BX R0 instruction");
+        assert_eq!(bx.branch_target, Some(0x3000));
+    }
+
+    #[test]
     fn resolves_a32_literal_pool_outside_function_boundary() {
         // The function ends after BX. Its PC-relative literal remains in the
         // containing executable section but lies outside the function slice.
@@ -6154,7 +6266,7 @@ mod tests {
         ];
         let function = &section[..8];
         let (instructions, truncated, calls) = decode_armv7_recursive_with_literals(
-            function, 0x1000, &section, 0x1000, false, 16,
+            function, 0x1000, &[(0x1000, section.as_slice())], false, 16,
         );
         assert!(!truncated);
         assert!(calls.is_empty());
@@ -6173,7 +6285,7 @@ mod tests {
         ];
         let function = &section[..4];
         let (instructions, truncated, calls) = decode_armv7_recursive_with_literals(
-            function, 0x1000, &section, 0x1000, true, 16,
+            function, 0x1000, &[(0x1000, section.as_slice())], true, 16,
         );
         assert!(!truncated);
         assert!(calls.is_empty());

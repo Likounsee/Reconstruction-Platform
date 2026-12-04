@@ -129,7 +129,9 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Recover ELF and Mach-O function candidates from bounded `.eh_frame` FDE records.
 - [x] Recover stripped Mach-O function entry addresses from `LC_FUNCTION_STARTS` ULEB128 deltas.
 - [x] Recover bounded Thumb TBB/TBH PC-relative jump tables only when a nearby unsigned CMP is paired with a recognized BHI/BHS/BCS range guard; retain only executable targets and feed recovered destinations into the shared CFG.
-- [ ] Extend ARM register dataflow across basic blocks using conservative predecessor/merge analysis, resolve literal pools outside the current code section, recover non-PC-relative ARM/Thumb jump tables and complete remaining interworking paths.
+- [x] Extend ARM register dataflow across basic blocks using conservative predecessor/merge analysis with strict agreement across analyzed predecessors.
+- [x] Resolve ARM/Thumb literal pools outside the current function and code section using bounded executable, data and read-only-data section views.
+- [ ] Recover non-PC-relative ARM/Thumb jump tables and complete remaining interworking paths.
 - [x] Extract named `DW_TAG_subprogram` / `DW_TAG_inlined_subroutine` DIEs and their address ranges from bounded DWARF `.debug_info` parsing.
 - [x] Extract bounded source-line mappings (address, file, line, column, discriminator and statement flag) from DWARF `.debug_line`.
 - [x] Verify DWARF line-table extraction against synthetic ELF executables containing real DWARF v4 sections, including GNU `.zdebug_line` Zlib compression and ELF `SHF_COMPRESSED` Zlib/Zstandard section headers, with source-path and line/address assertions.
@@ -144,6 +146,6 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Parse Mach-O FAT/FAT64 architecture tables, validate slice ranges/alignment/overlap, and disassemble each supported slice independently.
 - [ ] Decode compact-unwind register encodings, personalities and LSDA semantics; support additional Mach-O endian/architecture variants and real-world universal-binary corpus validation.
 
-- [x] Résoudre les lectures de littéraux ARM/Thumb dans toute la section exécutable, même lorsque le pool se trouve hors de la tranche de fonction décodée (lecture bornée, sans étendre le parcours de code à la section entière).
+- [x] Résoudre les lectures de littéraux ARM/Thumb dans les sections exécutables, de données et de données en lecture seule autorisées, même lorsque le pool se trouve hors de la tranche de fonction ou de la section de code décodée (lecture bornée, sans étendre le parcours de code à la section entière).
 
 - [x] Reconnaître et résoudre les tables de saut A32 `LDR pc, [pc, Rn, LSL #2]` lorsque le registre d'index est borné par un `CMP` et une branche non signée proche ; valider chaque destination dans une section exécutable et préserver le bit d'interworking ARM/Thumb.
