@@ -159,6 +159,30 @@ pub struct DisassemblyReport {
     pub source_lines: Vec<SourceLineMapping>,
     pub decoded_instructions: usize,
     pub limitations: Vec<String>,
+    /// Per-architecture reports when the input is a Mach-O universal binary.
+    #[serde(default)]
+    pub macho_slices: Vec<MachOSliceReport>,
+}
+
+/// A separately analyzed architecture slice from a Mach-O universal binary.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MachOSliceReport {
+    pub cpu_type: i32,
+    pub cpu_subtype: i32,
+    pub file_offset: u64,
+    pub file_size: u64,
+    pub architecture: String,
+    pub bitness: u32,
+    pub report: Option<Box<DisassemblyReport>>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MachOFatSlice {
+    cpu_type: i32,
+    cpu_subtype: i32,
+    offset: usize,
+    size: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1693,6 +1717,266 @@ fn parse_macho_function_starts(data: &[u8]) -> Vec<FunctionCandidate> {
     output
 }
 
+fn read_macho_u32(data: &[u8], offset: usize, little_endian: bool) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(if little_endian { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+}
+
+fn read_macho_u64(data: &[u8], offset: usize, little_endian: bool) -> Option<u64> {
+    let bytes: [u8; 8] = data.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(if little_endian { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) })
+}
+
+/// Parses FAT_MAGIC/FAT_CIGAM and their 64-bit variants without trusting offsets.
+fn parse_macho_fat_slices(data: &[u8]) -> Result<Option<Vec<MachOFatSlice>>, String> {
+    let Some(magic) = data.get(..4) else {
+        return Ok(None);
+    };
+    let (little_endian, fat64) = match magic {
+        [0xca, 0xfe, 0xba, 0xbe] => (false, false),
+        [0xbe, 0xba, 0xfe, 0xca] => (true, false),
+        [0xca, 0xfe, 0xba, 0xbf] => (false, true),
+        [0xbf, 0xba, 0xfe, 0xca] => (true, true),
+        _ => return Ok(None),
+    };
+    let count = read_macho_u32(data, 4, little_endian)
+        .ok_or_else(|| "truncated Mach-O universal header".to_owned())? as usize;
+    if count == 0 || count > 64 {
+        return Err(format!("invalid Mach-O universal architecture count: {count}"));
+    }
+    let entry_size = if fat64 { 32usize } else { 20usize };
+    let table_size = count.checked_mul(entry_size)
+        .and_then(|size| 8usize.checked_add(size))
+        .ok_or_else(|| "Mach-O universal architecture table size overflow".to_owned())?;
+    if table_size > data.len() {
+        return Err("Mach-O universal architecture table exceeds the file".to_owned());
+    }
+
+    let mut slices = Vec::with_capacity(count);
+    for index in 0..count {
+        let entry = 8usize + index * entry_size;
+        let cpu_type = read_macho_u32(data, entry, little_endian)
+            .ok_or_else(|| "truncated Mach-O universal architecture entry".to_owned())? as i32;
+        let cpu_subtype = read_macho_u32(data, entry + 4, little_endian)
+            .ok_or_else(|| "truncated Mach-O universal architecture entry".to_owned())? as i32;
+        let (offset, size, alignment) = if fat64 {
+            (
+                read_macho_u64(data, entry + 8, little_endian)
+                    .and_then(|value| usize::try_from(value).ok()),
+                read_macho_u64(data, entry + 16, little_endian)
+                    .and_then(|value| usize::try_from(value).ok()),
+                read_macho_u32(data, entry + 24, little_endian),
+            )
+        } else {
+            (
+                read_macho_u32(data, entry + 8, little_endian).map(|value| value as usize),
+                read_macho_u32(data, entry + 12, little_endian).map(|value| value as usize),
+                read_macho_u32(data, entry + 16, little_endian),
+            )
+        };
+        let offset = offset.ok_or_else(|| "Mach-O universal slice offset is out of range".to_owned())?;
+        let size = size.ok_or_else(|| "Mach-O universal slice size is out of range".to_owned())?;
+        let alignment = alignment.ok_or_else(|| "truncated Mach-O universal alignment".to_owned())?;
+        let max_alignment = if fat64 { 63 } else { 31 };
+        if alignment > max_alignment {
+            return Err(format!("invalid Mach-O universal slice alignment exponent: {alignment}"));
+        }
+        let alignment_mask = (1usize << alignment) - 1;
+        if offset & alignment_mask != 0 {
+            return Err(format!("Mach-O universal slice {index} is not correctly aligned"));
+        }
+        let end = offset.checked_add(size)
+            .ok_or_else(|| format!("Mach-O universal slice {index} range overflow"))?;
+        if size == 0 || offset < table_size || end > data.len() {
+            return Err(format!("Mach-O universal slice {index} has an invalid file range"));
+        }
+        slices.push(MachOFatSlice { cpu_type, cpu_subtype, offset, size });
+    }
+    let mut ordered = slices.clone();
+    ordered.sort_by_key(|slice| slice.offset);
+    for pair in ordered.windows(2) {
+        let previous_end = pair[0].offset.checked_add(pair[0].size)
+            .ok_or_else(|| "Mach-O universal slice range overflow".to_owned())?;
+        if previous_end > pair[1].offset {
+            return Err("Mach-O universal slices overlap".to_owned());
+        }
+    }
+    Ok(Some(slices))
+}
+
+fn parse_macho_text_segment_address(data: &[u8]) -> Option<u64> {
+    const LC_SEGMENT: u32 = 0x1;
+    const LC_SEGMENT_64: u32 = 0x19;
+    let magic = read_pe_u32(data, 0)?;
+    let (header_size, is_64) = match magic {
+        0xfeed_face => (28usize, false),
+        0xfeed_facf => (32usize, true),
+        _ => return None,
+    };
+    let command_count = read_pe_u32(data, 16)? as usize;
+    let command_bytes = read_pe_u32(data, 20)? as usize;
+    if command_count > MAX_MACHO_LOAD_COMMANDS
+        || header_size.checked_add(command_bytes)? > data.len()
+    {
+        return None;
+    }
+    let mut cursor = header_size;
+    for _ in 0..command_count {
+        let command = read_pe_u32(data, cursor)?;
+        let command_size = read_pe_u32(data, cursor.checked_add(4)?)? as usize;
+        let command_end = cursor.checked_add(command_size)?;
+        if command_size < 8 || command_end > header_size + command_bytes {
+            return None;
+        }
+        match command {
+            LC_SEGMENT_64 if is_64 && command_size >= 72 => {
+                if data.get(cursor + 8..cursor + 24)?.starts_with(b"__TEXT") {
+                    return read_pe_u64(data, cursor + 24);
+                }
+            }
+            LC_SEGMENT if !is_64 && command_size >= 56 => {
+                if data.get(cursor + 8..cursor + 24)?.starts_with(b"__TEXT") {
+                    return read_pe_u32(data, cursor + 24).map(u64::from);
+                }
+            }
+            _ => {}
+        }
+        cursor = command_end;
+    }
+    None
+}
+
+fn parse_macho_compact_unwind(
+    data: &[u8],
+    text_address: u64,
+    limitations: &mut Vec<String>,
+) -> Vec<FunctionCandidate> {
+    const HEADER_SIZE: usize = 28;
+    const INDEX_ENTRY_SIZE: usize = 12;
+    const REGULAR_PAGE_KIND: u32 = 2;
+    const COMPRESSED_PAGE_KIND: u32 = 3;
+
+    if data.len() > MAX_UNWIND_SECTION_SIZE {
+        limitations.push(format!("skipped __unwind_info larger than {MAX_UNWIND_SECTION_SIZE} bytes"));
+        return Vec::new();
+    }
+    if data.len() < HEADER_SIZE {
+        limitations.push("skipped truncated Mach-O __unwind_info header".to_owned());
+        return Vec::new();
+    }
+    let Some(version) = read_pe_u32(data, 0) else { return Vec::new() };
+    let (Some(common_offset), Some(common_count), Some(index_offset), Some(index_count)) = (
+        read_pe_u32(data, 4).map(|value| value as usize),
+        read_pe_u32(data, 8).map(|value| value as usize),
+        read_pe_u32(data, 20).map(|value| value as usize),
+        read_pe_u32(data, 24).map(|value| value as usize),
+    ) else { return Vec::new() };
+    if version != 1 || index_count < 2 || index_count > MAX_FUNCTION_SYMBOLS + 1
+        || common_count > MAX_FUNCTION_SYMBOLS
+    {
+        limitations.push("skipped unsupported or invalid Mach-O compact-unwind header".to_owned());
+        return Vec::new();
+    }
+    let Some(common_bytes) = common_count.checked_mul(4) else { return Vec::new() };
+    if common_offset.checked_add(common_bytes).is_none_or(|end| end > data.len()) {
+        limitations.push("Mach-O compact-unwind common encoding array is out of bounds".to_owned());
+        return Vec::new();
+    }
+    let Some(index_bytes) = index_count.checked_mul(INDEX_ENTRY_SIZE) else { return Vec::new() };
+    if index_offset.checked_add(index_bytes).is_none_or(|end| end > data.len()) {
+        limitations.push("Mach-O compact-unwind index array is out of bounds".to_owned());
+        return Vec::new();
+    }
+
+    let mut output = Vec::new();
+    let mut previous_function_offset = None;
+    for index in 0..index_count.saturating_sub(1) {
+        if output.len() >= MAX_FUNCTION_SYMBOLS { break; }
+        let entry = index_offset + index * INDEX_ENTRY_SIZE;
+        let (Some(function_offset), Some(page_offset)) = (
+            read_pe_u32(data, entry),
+            read_pe_u32(data, entry + 4).map(|value| value as usize),
+        ) else { break };
+        if previous_function_offset.is_some_and(|previous| function_offset < previous) {
+            limitations.push("Mach-O compact-unwind index is not sorted".to_owned());
+            break;
+        }
+        previous_function_offset = Some(function_offset);
+        if page_offset == 0 { continue; }
+        let Some(kind) = read_pe_u32(data, page_offset) else {
+            limitations.push("Mach-O compact-unwind page header is out of bounds".to_owned());
+            break;
+        };
+        let (Some(entry_page_offset), Some(entry_count)) = (
+            read_pe_u16(data, page_offset + 4).map(usize::from),
+            read_pe_u16(data, page_offset + 6).map(usize::from),
+        ) else { break };
+        if entry_count > MAX_FUNCTION_SYMBOLS {
+            limitations.push("Mach-O compact-unwind page entry count exceeds its limit".to_owned());
+            break;
+        }
+        let mut page_entries = Vec::with_capacity(entry_count);
+        match kind {
+            REGULAR_PAGE_KIND => {
+                let Some(entries_start) = page_offset.checked_add(entry_page_offset) else { break };
+                let Some(entries_size) = entry_count.checked_mul(8) else { break };
+                if entries_start.checked_add(entries_size).is_none_or(|end| end > data.len()) {
+                    limitations.push("Mach-O regular compact-unwind page entries are out of bounds".to_owned());
+                    break;
+                }
+                for entry_index in 0..entry_count {
+                    let current = entries_start + entry_index * 8;
+                    let Some(offset) = read_pe_u32(data, current) else { break };
+                    page_entries.push(offset);
+                }
+            }
+            COMPRESSED_PAGE_KIND => {
+                let (Some(encodings_page_offset), Some(encodings_count)) = (
+                    read_pe_u16(data, page_offset + 8).map(usize::from),
+                    read_pe_u16(data, page_offset + 10).map(usize::from),
+                ) else { break };
+                let Some(entries_start) = page_offset.checked_add(entry_page_offset) else { break };
+                let Some(entries_size) = entry_count.checked_mul(4) else { break };
+                let Some(encodings_start) = page_offset.checked_add(encodings_page_offset) else { break };
+                let Some(encodings_size) = encodings_count.checked_mul(4) else { break };
+                if entries_start.checked_add(entries_size).is_none_or(|end| end > data.len())
+                    || encodings_start.checked_add(encodings_size).is_none_or(|end| end > data.len())
+                {
+                    limitations.push("Mach-O compressed compact-unwind page data is out of bounds".to_owned());
+                    break;
+                }
+                for entry_index in 0..entry_count {
+                    let current = entries_start + entry_index * 4;
+                    let Some(packed) = read_pe_u32(data, current) else { break };
+                    let encoding_index = (packed >> 24) as usize;
+                    if encoding_index >= common_count + encodings_count {
+                        limitations.push("Mach-O compressed compact-unwind entry references a missing encoding".to_owned());
+                        continue;
+                    }
+                    page_entries.push(packed & 0x00ff_ffff);
+                }
+            }
+            _ => {
+                limitations.push(format!("unsupported Mach-O compact-unwind page kind {kind}"));
+                continue;
+            }
+        }
+        for function_offset in page_entries {
+            let Some(address) = text_address.checked_add(u64::from(function_offset)) else { continue };
+            output.push(FunctionCandidate {
+                name: format!("<macho-unwind-function-0x{address:X}>"),
+                address,
+                declared_size: None,
+                recovered_from: "macho_compact_unwind".to_owned(),
+            });
+            if output.len() >= MAX_FUNCTION_SYMBOLS { break; }
+        }
+    }
+    output.sort_by_key(|candidate| candidate.address);
+    output.dedup_by_key(|candidate| candidate.address);
+    output
+}
+
 fn parse_eh_frame_function_ranges(
     data: &[u8],
     endian: gimli::RunTimeEndian,
@@ -2499,6 +2783,7 @@ pub fn disassemble_binary_bytes(
         source_lines,
         decoded_instructions,
         limitations,
+        macho_slices: Vec::new(),
     })
 }
 
