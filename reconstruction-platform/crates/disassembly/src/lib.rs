@@ -2509,35 +2509,68 @@ mod tests {
     }
 
     #[test]
-    fn decodes_armv7_a32_instruction() {
-        let bytes = [0x00, 0x00, 0xA0, 0xE1]; // mov r0, r0
-        let (instructions, truncated, calls) = decode_armv7_linear(&bytes, 0x1000, false, 8);
+    fn recursively_follows_armv7_unconditional_branch() {
+        // b +8; unreachable mov r0,r0; target mov r1,r1
+        let bytes = [
+            0x00, 0x00, 0x00, 0xEA,
+            0x00, 0x10, 0xA0, 0xE1,
+            0x01, 0x10, 0xA0, 0xE1,
+        ];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&bytes, 0x1000, false, 8);
         assert!(!truncated);
         assert!(calls.is_empty());
-        assert_eq!(instructions.len(), 1);
-        assert_eq!(instructions[0].address, 0x1000);
-        assert_eq!(instructions[0].size, 4);
-        assert!(instructions[0].valid);
-        assert!(instructions[0].mnemonic.starts_with("mov"));
+        assert_eq!(instructions.iter().map(|instruction| instruction.address).collect::<Vec<_>>(), vec![0x1000, 0x1008]);
+        assert_eq!(instructions[0].flow, "UnconditionalBranch");
+        assert_eq!(instructions[0].branch_target, Some(0x1008));
     }
 
     #[test]
-    fn decodes_thumb16_instruction() {
-        let bytes = [0x01, 0x20]; // movs r0, #1
-        let (instructions, truncated, calls) = decode_armv7_linear(&bytes, 0x2000, true, 8);
+    fn recursively_follows_both_armv7_conditional_branch_paths() {
+        // bne +8; fallthrough mov r0,r0; branch target mov r1,r1
+        let bytes = [
+            0x00, 0x00, 0x00, 0x1A,
+            0x00, 0x00, 0xA0, 0xE1,
+            0x01, 0x10, 0xA0, 0xE1,
+        ];
+        let (instructions, truncated, _) = decode_armv7_recursive(&bytes, 0x1100, false, 8);
+        assert!(!truncated);
+        assert_eq!(instructions.iter().map(|instruction| instruction.address).collect::<Vec<_>>(), vec![0x1100, 0x1104, 0x1108]);
+        assert_eq!(instructions[0].flow, "ConditionalBranch");
+        assert_eq!(instructions[0].branch_target, Some(0x1108));
+    }
+
+    #[test]
+    fn follows_armv7_direct_call_and_reports_callee() {
+        // bl +8; fallthrough mov r0,r0; callee mov r1,r1
+        let bytes = [
+            0x00, 0x00, 0x00, 0xEB,
+            0x00, 0x00, 0xA0, 0xE1,
+            0x01, 0x10, 0xA0, 0xE1,
+        ];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&bytes, 0x1200, false, 8);
+        assert!(!truncated);
+        assert_eq!(instructions.iter().map(|instruction| instruction.address).collect::<Vec<_>>(), vec![0x1200, 0x1204]);
+        assert_eq!(instructions[0].flow, "Call");
+        assert_eq!(instructions[0].branch_target, Some(0x1208));
+        assert_eq!(calls, vec![0x1208]);
+    }
+
+    #[test]
+    fn recursively_follows_thumb_branch_target() {
+        // b +4; unreachable movs r0,#1; target movs r0,#2
+        let bytes = [0x00, 0xE0, 0x01, 0x20, 0x02, 0x20];
+        let (instructions, truncated, calls) = decode_armv7_recursive(&bytes, 0x2000, true, 8);
         assert!(!truncated);
         assert!(calls.is_empty());
-        assert_eq!(instructions.len(), 1);
-        assert_eq!(instructions[0].address, 0x2000);
-        assert_eq!(instructions[0].size, 2);
-        assert!(instructions[0].valid);
-        assert!(instructions[0].mnemonic.starts_with("mov"));
+        assert_eq!(instructions.iter().map(|instruction| instruction.address).collect::<Vec<_>>(), vec![0x2000, 0x2004]);
+        assert_eq!(instructions[0].flow, "UnconditionalBranch");
+        assert_eq!(instructions[0].branch_target, Some(0x2004));
     }
 
     #[test]
     fn preserves_truncated_thumb_instruction_without_panicking() {
-        let bytes = [0x01, 0x20, 0xFF]; // movs r0, #1 followed by an incomplete halfword
-        let (instructions, truncated, _) = decode_armv7_linear(&bytes, 0x3000, true, 8);
+        let bytes = [0x01, 0x20, 0xFF];
+        let (instructions, truncated, _) = decode_armv7_recursive(&bytes, 0x3000, true, 8);
         assert!(!truncated);
         assert_eq!(instructions.len(), 2);
         assert!(instructions[0].valid);
