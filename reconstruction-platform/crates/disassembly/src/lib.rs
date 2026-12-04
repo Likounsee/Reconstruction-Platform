@@ -1540,6 +1540,18 @@ pub fn disassemble_binary_bytes(
         instruction_targets.sort_unstable();
     }
 
+    let next_function_by_name = functions
+        .iter()
+        .map(|function| {
+            let next = functions
+                .iter()
+                .filter(|other| other.section == function.section && other.address > function.address)
+                .map(|other| other.address)
+                .min();
+            (function.name.clone(), next)
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+
     if architecture != "Aarch64" {
         for function in &mut functions {
             let Some(jump_targets) = jump_targets_by_function.get(&function.name) else {
@@ -1552,11 +1564,10 @@ pub fn disassemble_binary_bytes(
                 continue;
             };
             let section_end = section_address.saturating_add(section_data.len() as u64);
-            let next_function = functions
-                .iter()
-                .filter(|other| other.section == function.section && other.address > function.address)
-                .map(|other| other.address)
-                .min()
+            let next_function = next_function_by_name
+                .get(&function.name)
+                .copied()
+                .flatten()
                 .unwrap_or(section_end);
             let inferred_end = function
                 .declared_size
