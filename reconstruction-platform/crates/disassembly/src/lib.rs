@@ -3242,6 +3242,28 @@ mod tests {
     }
 
     #[test]
+    fn decompresses_bounded_zlib_dwarf_section_payload() {
+        let compressed_bytes = [
+            0x78, 0x9c, 0x73, 0x09, 0x77, 0x0c, 0x72, 0x53, 0x48, 0xce, 0xcf, 0x2d,
+            0x28, 0x4a, 0x2d, 0x2e, 0x4e, 0x4d, 0x51, 0x48, 0xcb, 0xac, 0x28, 0x29,
+            0x2d, 0x4a, 0x05, 0x00, 0x68, 0x5e, 0x08, 0xf1,
+        ];
+        let compressed = object::read::CompressedData {
+            format: object::read::CompressionFormat::Zlib,
+            data: &compressed_bytes,
+            uncompressed_size: 24,
+        };
+        let decoded = compressed.decompress().expect("valid zlib section");
+        assert_eq!(decoded.as_ref(), b"DWARF compressed fixture");
+
+        let wrong_size = object::read::CompressedData {
+            uncompressed_size: 23,
+            ..compressed
+        };
+        assert!(wrong_size.decompress().is_err());
+    }
+
+    #[test]
     fn canonicalizes_elf_gnu_and_macho_dwarf_section_names() {
         assert_eq!(canonical_dwarf_section_name(".debug_info"), Some(".debug_info".to_owned()));
         assert_eq!(canonical_dwarf_section_name(".zdebug_line"), Some(".debug_line".to_owned()));
