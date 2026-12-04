@@ -652,7 +652,210 @@ fn collect_indirect_control_flow_sites(
 }
 
 
-fn collect_relocation_evidence(file: &object::File<'_>) -> Vec<RelocationEvidence> {
+
+#[derive(Debug, Clone, Copy)]
+struct PeSectionRange {
+    virtual_address: u32,
+    raw_size: u32,
+    raw_offset: u32,
+}
+
+fn read_pe_u16(data: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(data.get(offset..offset.checked_add(2)?)?.try_into().ok()?))
+}
+
+fn read_pe_u32(data: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(offset..offset.checked_add(4)?)?.try_into().ok()?))
+}
+
+fn read_pe_u64(data: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(data.get(offset..offset.checked_add(8)?)?.try_into().ok()?))
+}
+
+fn pe_rva_to_file_offset(
+    rva: u32,
+    headers_size: u32,
+    sections: &[PeSectionRange],
+) -> Option<usize> {
+    if rva < headers_size {
+        return usize::try_from(rva).ok();
+    }
+    sections.iter().find_map(|section| {
+        let delta = rva.checked_sub(section.virtual_address)?;
+        if delta >= section.raw_size {
+            return None;
+        }
+        usize::try_from(section.raw_offset.checked_add(delta)?).ok()
+    })
+}
+
+fn read_pe_c_string(data: &[u8], offset: usize, max_len: usize) -> Option<String> {
+    let tail = data.get(offset..offset.checked_add(max_len)?.min(data.len()))?;
+    let end = tail.iter().position(|byte| *byte == 0)?;
+    Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+}
+
+fn collect_pe_iat_evidence(data: &[u8], image_base: u64) -> Vec<RelocationEvidence> {
+    const MAX_SECTIONS: usize = 96;
+    const MAX_IMPORT_DESCRIPTORS: usize = 1024;
+    const MAX_IMPORTS: usize = 8192;
+
+    let Some(pe_offset) = read_pe_u32(data, 0x3c).and_then(|value| usize::try_from(value).ok()) else {
+        return Vec::new();
+    };
+    if data.get(pe_offset..pe_offset.saturating_add(4)) != Some(b"PE\0\0") {
+        return Vec::new();
+    }
+    let coff_offset = pe_offset.saturating_add(4);
+    let Some(section_count) = read_pe_u16(data, coff_offset.saturating_add(2)) else {
+        return Vec::new();
+    };
+    let section_count = usize::from(section_count).min(MAX_SECTIONS);
+    let Some(optional_size) = read_pe_u16(data, coff_offset.saturating_add(16)) else {
+        return Vec::new();
+    };
+    let optional_offset = coff_offset.saturating_add(20);
+    let Some(magic) = read_pe_u16(data, optional_offset) else {
+        return Vec::new();
+    };
+    let (directory_offset, directory_count_offset) = match magic {
+        0x20b => (112usize, 108usize), // PE32+
+        0x10b => (96usize, 92usize),  // PE32
+        _ => return Vec::new(),
+    };
+    let Some(directory_count) = read_pe_u32(data, optional_offset.saturating_add(directory_count_offset)) else {
+        return Vec::new();
+    };
+    if directory_count <= 1 {
+        return Vec::new();
+    }
+    let Some(import_rva) = read_pe_u32(data, optional_offset.saturating_add(directory_offset + 8)) else {
+        return Vec::new();
+    };
+    let Some(import_size) = read_pe_u32(data, optional_offset.saturating_add(directory_offset + 12)) else {
+        return Vec::new();
+    };
+    if import_rva == 0 || import_size < 20 {
+        return Vec::new();
+    }
+    let Some(headers_size) = read_pe_u32(data, optional_offset.saturating_add(60)) else {
+        return Vec::new();
+    };
+
+    let section_table = optional_offset.saturating_add(usize::from(optional_size));
+    let mut sections = Vec::with_capacity(section_count);
+    for index in 0..section_count {
+        let offset = section_table.saturating_add(index.saturating_mul(40));
+        let (Some(virtual_address), Some(raw_size), Some(raw_offset)) = (
+            read_pe_u32(data, offset.saturating_add(12)),
+            read_pe_u32(data, offset.saturating_add(16)),
+            read_pe_u32(data, offset.saturating_add(20)),
+        ) else {
+            return Vec::new();
+        };
+        sections.push(PeSectionRange {
+            virtual_address,
+            raw_size,
+            raw_offset,
+        });
+    }
+
+    let Some(import_offset) = pe_rva_to_file_offset(import_rva, headers_size, &sections) else {
+        return Vec::new();
+    };
+    let descriptor_count = (usize::try_from(import_size).unwrap_or(usize::MAX) / 20)
+        .min(MAX_IMPORT_DESCRIPTORS);
+    let is_pe64 = magic == 0x20b;
+    let thunk_size = if is_pe64 { 8usize } else { 4usize };
+    let ordinal_flag = if is_pe64 { 1u64 << 63 } else { 1u64 << 31 };
+    let ordinal_mask = 0xffffu64;
+    let mut evidence = Vec::new();
+
+    for descriptor_index in 0..descriptor_count {
+        let descriptor = import_offset.saturating_add(descriptor_index.saturating_mul(20));
+        let (Some(original_thunk), Some(name_rva), Some(first_thunk)) = (
+            read_pe_u32(data, descriptor),
+            read_pe_u32(data, descriptor.saturating_add(12)),
+            read_pe_u32(data, descriptor.saturating_add(16)),
+        ) else {
+            break;
+        };
+        if original_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        if name_rva == 0 || first_thunk == 0 {
+            continue;
+        }
+        let Some(name_offset) = pe_rva_to_file_offset(name_rva, headers_size, &sections) else {
+            continue;
+        };
+        let Some(library) = read_pe_c_string(data, name_offset, 512) else {
+            continue;
+        };
+        let lookup_rva = if original_thunk != 0 { original_thunk } else { first_thunk };
+
+        for index in 0..MAX_IMPORTS.saturating_sub(evidence.len()) {
+            let Some(index_bytes) = index.checked_mul(thunk_size) else {
+                break;
+            };
+            let Some(lookup_entry_rva) = lookup_rva.checked_add(index_bytes as u32) else {
+                break;
+            };
+            let Some(lookup_offset) = pe_rva_to_file_offset(lookup_entry_rva, headers_size, &sections) else {
+                break;
+            };
+            let thunk = if is_pe64 {
+                let Some(value) = read_pe_u64(data, lookup_offset) else { break };
+                value
+            } else {
+                let Some(value) = read_pe_u32(data, lookup_offset) else { break };
+                u64::from(value)
+            };
+            if thunk == 0 {
+                break;
+            }
+            let symbol = if thunk & ordinal_flag != 0 {
+                format!("#{ordinal}", ordinal = thunk & ordinal_mask)
+            } else {
+                let Ok(hint_name_rva) = u32::try_from(thunk & !ordinal_flag) else {
+                    break;
+                };
+                let Some(hint_name_offset) = pe_rva_to_file_offset(hint_name_rva, headers_size, &sections) else {
+                    // A bound IAT without an original lookup table contains resolved VAs,
+                    // not RVAs. Do not reinterpret those values as import names.
+                    break;
+                };
+                let Some(symbol_name) = read_pe_c_string(data, hint_name_offset.saturating_add(2), 1024) else {
+                    break;
+                };
+                symbol_name
+            };
+            let Some(slot_rva) = first_thunk.checked_add(index_bytes as u32) else {
+                break;
+            };
+            let Some(slot_address) = image_base.checked_add(u64::from(slot_rva)) else {
+                break;
+            };
+            evidence.push(RelocationEvidence {
+                address: slot_address,
+                kind: "ImportAddressTable".to_owned(),
+                target_symbol: Some(format!("{library}!{symbol}")),
+                target_address: None,
+                source: "pe_import_address_table".to_owned(),
+            });
+        }
+        if evidence.len() >= MAX_IMPORTS {
+            break;
+        }
+    }
+
+    evidence
+}
+
+fn collect_relocation_evidence(
+    file: &object::File<'_>,
+    binary_data: &[u8],
+) -> Vec<RelocationEvidence> {
     use std::collections::HashMap;
 
     let mut evidence = Vec::new();
@@ -718,6 +921,10 @@ fn collect_relocation_evidence(file: &object::File<'_>) -> Vec<RelocationEvidenc
                 source: "dynamic_relocation".to_owned(),
             });
         }
+    }
+
+    if file.format() == object::BinaryFormat::Pe {
+        evidence.extend(collect_pe_iat_evidence(binary_data, file.relative_address_base()));
     }
 
     evidence.sort_by(|left, right| {
@@ -1069,7 +1276,7 @@ pub fn disassemble_binary_bytes(
 
     attach_references(&mut functions);
     let mut indirect_control_flow_sites = collect_indirect_control_flow_sites(&functions);
-    let relocation_evidence = collect_relocation_evidence(&file);
+    let relocation_evidence = collect_relocation_evidence(&file, bytes);
     attach_relocation_evidence(&mut indirect_control_flow_sites, &relocation_evidence);
     let decoded_instructions = functions.iter().map(|function| function.instructions.len()).sum();
     Ok(DisassemblyReport {
@@ -1467,6 +1674,56 @@ mod tests {
         assert_eq!(functions[0].recovered_from, "pe_runtime_function_table");
         assert_eq!(functions[1].address, 0x1400_3000);
         assert_eq!(functions[1].declared_size, Some(0x10));
+    }
+
+
+    #[test]
+    fn parses_pe32_plus_imports_and_maps_iat_slots_to_symbols() {
+        let mut data = vec![0u8; 0x600];
+        data[0..2].copy_from_slice(b"MZ");
+        data[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        data[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        data[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        let optional = coff + 20;
+        data[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        data[optional + 60..optional + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        data[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+        data[optional + 112 + 8..optional + 112 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[optional + 112 + 12..optional + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
+
+        let section = optional + 0xF0;
+        data[section..section + 8].copy_from_slice(b".idata\0\0");
+        data[section + 8..section + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        data[section + 12..section + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        data[section + 20..section + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        // IMAGE_IMPORT_DESCRIPTOR: lookup table 0x2040, DLL name 0x2060, IAT 0x2050.
+        data[0x400..0x404].copy_from_slice(&0x2040u32.to_le_bytes());
+        data[0x40C..0x410].copy_from_slice(&0x2060u32.to_le_bytes());
+        data[0x410..0x414].copy_from_slice(&0x2050u32.to_le_bytes());
+        data[0x440..0x448].copy_from_slice(&0x2070u64.to_le_bytes());
+        data[0x460..0x46D].copy_from_slice(b"KERNEL32.dll\0");
+        data[0x470..0x472].copy_from_slice(&0u16.to_le_bytes());
+        data[0x472..0x47D].copy_from_slice(b"ExitProcess\0");
+
+        let evidence = collect_pe_iat_evidence(&data, 0x1400_0000);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].address, 0x1400_2050);
+        assert_eq!(evidence[0].target_symbol.as_deref(), Some("KERNEL32.dll!ExitProcess"));
+        assert_eq!(evidence[0].target_address, None);
+        assert_eq!(evidence[0].source, "pe_import_address_table");
+    }
+
+    #[test]
+    fn pe_iat_parser_rejects_truncated_or_non_pe_inputs() {
+        assert!(collect_pe_iat_evidence(b"not a PE file", 0x1400_0000).is_empty());
+        let mut truncated = vec![0u8; 0x100];
+        truncated[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        truncated[0x80..0x84].copy_from_slice(b"PE\0\0");
+        assert!(collect_pe_iat_evidence(&truncated, 0x1400_0000).is_empty());
     }
 
     #[test]
