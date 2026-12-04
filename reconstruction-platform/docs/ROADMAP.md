@@ -16,6 +16,8 @@
 - [x] Parcours récursif des branches ARM/Thumb et appels directs, avec première prise en charge des bascules interworking BLX ; test A32 BLX immédiat et conservation du bit d'état Thumb dans la cible récupérée.
 - [x] Calcul de la cible Thumb BLX immédiat conforme à `Align(PC, 4)`, avec test de l'interworking Thumb vers A32 à une adresse d'instruction alignée sur 2 octets.
 - [x] Inventaire des transferts indirects ARMv7/Thumb : BX/BXJ, BLX registre, écritures PC via MOV/LDR/ALU, POP/LDM vers PC et TBB/TBH ; distinction des retours usuels et des cibles non résolues.
+- [x] Première résolution conservative des cibles indirectes A32/Thumb : BX/BLX registre et écritures PC via MOV/MOVW/MOVT, ADD/SUB et LDR littéral PC-relative ; suivi borné dans le même bloc, validation dans la section exécutable et conservation du bit Thumb.
+
 - [ ] Récupération des tables de saut ARM et support NEON ARMv7.
 - [ ] SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
 - [x] Inventaire des appels/branchements indirects x86/x64 et AArch64 dans le rapport, avec localisation des slots mémoire RIP-relative sans les confondre avec les destinations finales.
@@ -126,7 +128,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Recover ELF and Mach-O function candidates from bounded `.eh_frame` FDE records.
 - [x] Recover stripped Mach-O function entry addresses from `LC_FUNCTION_STARTS` ULEB128 deltas.
 - [x] Recover bounded Thumb TBB/TBH PC-relative jump tables only when a nearby unsigned CMP is paired with a recognized BHI/BHS/BCS range guard; retain only executable targets and feed recovered destinations into the shared CFG.
-- [ ] Resolve general ARM register-indirect branches, non-PC-relative ARM/Thumb jump tables and all remaining interworking paths.
+- [ ] Extend ARM register dataflow beyond the same basic block, resolve literal pools outside the current code section, recover non-PC-relative ARM/Thumb jump tables and complete remaining interworking paths.
 - [x] Extract named `DW_TAG_subprogram` / `DW_TAG_inlined_subroutine` DIEs and their address ranges from bounded DWARF `.debug_info` parsing.
 - [x] Extract bounded source-line mappings (address, file, line, column, discriminator and statement flag) from DWARF `.debug_line`.
 - [x] Verify DWARF line-table extraction against synthetic ELF executables containing real DWARF v4 sections, including GNU `.zdebug_line` Zlib compression and ELF `SHF_COMPRESSED` Zlib/Zstandard section headers, with source-path and line/address assertions.
