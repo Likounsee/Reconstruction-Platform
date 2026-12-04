@@ -4869,6 +4869,71 @@ mod tests {
         (main, supplementary)
     }
 
+    fn build_gnu_build_id_note(build_id: [u8; 4]) -> Vec<u8> {
+        let mut note = Vec::new();
+        note.extend_from_slice(&4u32.to_le_bytes()); // name size
+        note.extend_from_slice(&4u32.to_le_bytes()); // descriptor size
+        note.extend_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(&build_id);
+        note
+    }
+
+    #[test]
+    fn validates_gnu_debugaltlink_against_supplementary_build_id() {
+        let build_id = *b"ALT1";
+        let mut link = b"supplementary.debug\0".to_vec();
+        link.extend_from_slice(&build_id);
+        let main = build_elf64_with_sections(
+            vec![(".gnu_debugaltlink", 1, 0, 0, link, 1)],
+            0,
+        );
+        let supplementary = build_elf64_with_sections(
+            vec![(".note.gnu.build-id", 7, 0, 0, build_gnu_build_id_note(build_id), 4)],
+            0,
+        );
+        let main_file = object::File::parse(main.as_slice()).expect("main ELF");
+        let supplementary_file =
+            object::File::parse(supplementary.as_slice()).expect("supplementary ELF");
+        assert!(
+            validate_dwarf_supplementary_link(
+                &main_file,
+                &supplementary_file,
+                gimli::RunTimeEndian::Little,
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_gnu_debugaltlink_with_a_different_supplementary_build_id() {
+        let mut link = b"supplementary.debug\0".to_vec();
+        link.extend_from_slice(b"GOOD");
+        let main = build_elf64_with_sections(
+            vec![(".gnu_debugaltlink", 1, 0, 0, link, 1)],
+            0,
+        );
+        let supplementary = build_elf64_with_sections(
+            vec![(".note.gnu.build-id", 7, 0, 0, build_gnu_build_id_note(*b"BAD!"), 4)],
+            0,
+        );
+        let main_file = object::File::parse(main.as_slice()).expect("main ELF");
+        let supplementary_file =
+            object::File::parse(supplementary.as_slice()).expect("supplementary ELF");
+        let error = validate_dwarf_supplementary_link(
+            &main_file,
+            &supplementary_file,
+            gimli::RunTimeEndian::Little,
+        ).expect_err("mismatched build ID must be rejected");
+        assert!(error.contains("build ID does not match"));
+    }
+
+    #[test]
+    fn rejects_overflowing_dwarf_sup_uleb128_checksum_lengths() {
+        let mut data = vec![5, 0, 0, 0]; // version, main marker, empty filename
+        data.extend_from_slice(&[0xff; 10]);
+        assert!(parse_dwarf_sup(&data, gimli::RunTimeEndian::Little).is_err());
+    }
+
     #[test]
     fn resolves_dwarf5_supplementary_reference_with_matching_debug_sup_identity() {
         let checksum = *b"SUP1";
