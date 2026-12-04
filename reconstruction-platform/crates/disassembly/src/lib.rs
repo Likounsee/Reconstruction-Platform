@@ -1781,8 +1781,8 @@ fn parse_macho_fat_slices(data: &[u8]) -> Result<Option<Vec<MachOFatSlice>>, Str
         if alignment > max_alignment {
             return Err(format!("invalid Mach-O universal slice alignment exponent: {alignment}"));
         }
-        let alignment_mask = (1usize << alignment) - 1;
-        if offset & alignment_mask != 0 {
+        let alignment_mask = (1u64 << alignment) - 1;
+        if (offset as u64) & alignment_mask != 0 {
             return Err(format!("Mach-O universal slice {index} is not correctly aligned"));
         }
         let end = offset.checked_add(size)
@@ -1915,9 +1915,15 @@ fn parse_macho_compact_unwind(
             limitations.push("Mach-O compact-unwind page entry count exceeds its limit".to_owned());
             break;
         }
+        let next_function_offset = read_pe_u32(data, index_offset + (index + 1) * INDEX_ENTRY_SIZE)
+            .unwrap_or(u32::MAX);
         let mut page_entries = Vec::with_capacity(entry_count);
         match kind {
             REGULAR_PAGE_KIND => {
+                if entry_page_offset < 8 {
+                    limitations.push("Mach-O regular compact-unwind page has an invalid entry offset".to_owned());
+                    break;
+                }
                 let Some(entries_start) = page_offset.checked_add(entry_page_offset) else { break };
                 let Some(entries_size) = entry_count.checked_mul(8) else { break };
                 if entries_start.checked_add(entries_size).is_none_or(|end| end > data.len()) {
@@ -1927,6 +1933,10 @@ fn parse_macho_compact_unwind(
                 for entry_index in 0..entry_count {
                     let current = entries_start + entry_index * 8;
                     let Some(offset) = read_pe_u32(data, current) else { break };
+                    if offset < function_offset || offset >= next_function_offset {
+                        limitations.push("Mach-O regular compact-unwind entry falls outside its index range".to_owned());
+                        continue;
+                    }
                     page_entries.push(offset);
                 }
             }
@@ -1935,6 +1945,10 @@ fn parse_macho_compact_unwind(
                     read_pe_u16(data, page_offset + 8).map(usize::from),
                     read_pe_u16(data, page_offset + 10).map(usize::from),
                 ) else { break };
+                if entry_page_offset < 12 || encodings_page_offset < 12 {
+                    limitations.push("Mach-O compressed compact-unwind page has invalid data offsets".to_owned());
+                    break;
+                }
                 let Some(entries_start) = page_offset.checked_add(entry_page_offset) else { break };
                 let Some(entries_size) = entry_count.checked_mul(4) else { break };
                 let Some(encodings_start) = page_offset.checked_add(encodings_page_offset) else { break };
@@ -1949,11 +1963,18 @@ fn parse_macho_compact_unwind(
                     let current = entries_start + entry_index * 4;
                     let Some(packed) = read_pe_u32(data, current) else { break };
                     let encoding_index = (packed >> 24) as usize;
+                    let function_offset = packed & 0x00ff_ffff;
                     if encoding_index >= common_count + encodings_count {
                         limitations.push("Mach-O compressed compact-unwind entry references a missing encoding".to_owned());
                         continue;
                     }
-                    page_entries.push(packed & 0x00ff_ffff);
+                    if function_offset < read_pe_u32(data, entry).unwrap_or(0)
+                        || function_offset >= next_function_offset
+                    {
+                        limitations.push("Mach-O compressed compact-unwind entry falls outside its index range".to_owned());
+                        continue;
+                    }
+                    page_entries.push(function_offset);
                 }
             }
             _ => {
@@ -3848,7 +3869,7 @@ mod tests {
         put_u16(&mut data, 62, 1);
         put_u32(&mut data, 64, 0x0000_0030);
         put_u32(&mut data, 68, 0x0000_0040);
-        put_u32(&mut data, 72, 0x0100_0000); // page-local encoding
+        put_u32(&mut data, 72, 0x0000_0000); // page-local encoding index zero
 
         let mut limitations = Vec::new();
         let functions = parse_macho_compact_unwind(&data, 0x5000, &mut limitations);
