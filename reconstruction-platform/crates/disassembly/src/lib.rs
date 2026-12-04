@@ -3549,7 +3549,7 @@ mod tests {
 
     #[test]
     fn extracts_dwarf_line_rows_even_when_function_candidate_budget_is_full() {
-        let bytes = build_elf_with_dwarf_line_table();
+        let bytes = build_elf_with_dwarf_line_table(false);
         let file = object::File::parse(bytes.as_slice()).expect("synthetic ELF executable");
         let mut functions = (0..MAX_FUNCTION_SYMBOLS)
             .map(|index| FunctionCandidate {
