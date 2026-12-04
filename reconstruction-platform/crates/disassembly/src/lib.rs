@@ -2455,14 +2455,15 @@ mod tests {
     }
 
     #[test]
-    fn preserves_undecodable_thumb_halfword_and_continues() {
-        let bytes = [0x00, 0xDE, 0x01, 0x20]; // undefined conditional branch, then movs
+    fn preserves_truncated_thumb_instruction_without_panicking() {
+        let bytes = [0x01, 0x20, 0xFF]; // movs r0, #1 followed by an incomplete halfword
         let (instructions, truncated, _) = decode_armv7_linear(&bytes, 0x3000, true, 8);
         assert!(!truncated);
         assert_eq!(instructions.len(), 2);
-        assert!(!instructions[0].valid);
+        assert!(instructions[0].valid);
         assert_eq!(instructions[0].size, 2);
-        assert!(instructions[1].valid);
+        assert!(!instructions[1].valid);
+        assert_eq!(instructions[1].size, 1);
         assert_eq!(instructions[1].address, 0x3002);
     }
 
