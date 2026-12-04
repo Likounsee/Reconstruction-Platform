@@ -790,7 +790,7 @@ fn resolve_arm_register_value(
                     base.checked_add(u64::try_from(offset).ok()?)
                 }
             }
-            "ldr" | "ldrb" | "ldrh" => resolve_arm_memory_word(
+            "ldr" => resolve_arm_memory_word(
                 previous, operands.get(1)?, code, code_address, instructions, thumb, depth + 1,
             ),
             "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" => continue,
@@ -823,7 +823,7 @@ fn resolve_arm_indirect_target(
             let offset = u64::try_from(parse_arm_immediate(operands.get(2)?)?).ok()?;
             if mnemonic.starts_with("sub") { base.checked_sub(offset) } else { base.checked_add(offset) }
         }
-        "ldr" | "ldrb" | "ldrh" => resolve_arm_memory_word(
+        "ldr" => resolve_arm_memory_word(
             instruction, operands.get(1)?, code, code_address, instructions, thumb, 0,
         ),
         _ => None,
