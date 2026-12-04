@@ -6374,7 +6374,7 @@ mod tests {
             }),
         ]);
         let resolved = resolve_arm_register_value_across_blocks(
-            &instructions, 0x1010, "r0", &[], 0x1000, false, 0,
+            &instructions, 0x1010, "r0", &[], false, 0,
             &mut std::collections::HashSet::new(),
         );
         assert_eq!(resolved, None);
