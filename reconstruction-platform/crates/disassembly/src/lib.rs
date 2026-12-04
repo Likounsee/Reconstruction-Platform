@@ -2541,6 +2541,7 @@ mod tests {
         let header_start = debug_line.len();
         debug_line.extend_from_slice(&[
             1,    // minimum_instruction_length
+            1,    // maximum_operations_per_instruction (DWARF v4)
             1,    // default_is_stmt
             0xfb, // line_base = -5
             14,   // line_range
