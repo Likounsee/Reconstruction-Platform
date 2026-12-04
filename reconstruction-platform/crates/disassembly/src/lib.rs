@@ -4018,6 +4018,153 @@ mod tests {
         assert_eq!(source_lines[1].address, 0x401004);
     }
 
+    fn build_elf64_with_sections(
+        sections: Vec<(&str, u32, u64, u64, Vec<u8>, u64)>,
+        entry_point: u64,
+    ) -> Vec<u8> {
+        fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u64(data: &mut [u8], offset: usize, value: u64) {
+            data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        fn align(data: &mut Vec<u8>, alignment: usize) {
+            let padding = (alignment - data.len() % alignment) % alignment;
+            data.resize(data.len() + padding, 0);
+        }
+
+        let mut shstrtab = vec![0];
+        let mut name_offsets = Vec::with_capacity(sections.len() + 1);
+        for (name, ..) in &sections {
+            name_offsets.push(shstrtab.len() as u32);
+            shstrtab.extend_from_slice(name.as_bytes());
+            shstrtab.push(0);
+        }
+        name_offsets.push(shstrtab.len() as u32);
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut all_sections = sections;
+        all_sections.push((".shstrtab", 3, 0, 0, shstrtab, 1));
+        let mut elf = vec![0u8; 0x100];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        put_u16(&mut elf, 16, 2);
+        put_u16(&mut elf, 18, 62);
+        put_u32(&mut elf, 20, 1);
+        put_u64(&mut elf, 24, entry_point);
+        put_u16(&mut elf, 52, 64);
+        put_u16(&mut elf, 58, 64);
+        put_u16(&mut elf, 60, (all_sections.len() + 1) as u16);
+        put_u16(&mut elf, 62, all_sections.len() as u16);
+
+        let mut section_headers = vec![0u8; 64];
+        for (index, (_, section_type, flags, address, data, alignment)) in all_sections.iter().enumerate() {
+            align(&mut elf, usize::try_from(*alignment).expect("fixture alignment"));
+            let offset = elf.len();
+            elf.extend_from_slice(data);
+            let mut header = vec![0u8; 64];
+            put_u32(&mut header, 0, name_offsets[index]);
+            put_u32(&mut header, 4, *section_type);
+            put_u64(&mut header, 8, *flags);
+            put_u64(&mut header, 16, *address);
+            put_u64(&mut header, 24, offset as u64);
+            put_u64(&mut header, 32, data.len() as u64);
+            put_u64(&mut header, 48, *alignment);
+            section_headers.extend_from_slice(&header);
+        }
+        align(&mut elf, 8);
+        let section_header_offset = elf.len();
+        elf.extend_from_slice(&section_headers);
+        put_u64(&mut elf, 40, section_header_offset as u64);
+        elf
+    }
+
+    fn build_split_dwarf_fixture(dwo_id: u64) -> (Vec<u8>, Vec<u8>) {
+        fn info_unit(body: &[u8]) -> Vec<u8> {
+            let mut info = vec![0; 4];
+            info.extend_from_slice(&4u16.to_le_bytes());
+            info.extend_from_slice(&0u32.to_le_bytes());
+            info.push(8);
+            info.extend_from_slice(body);
+            let length = (info.len() - 4) as u32;
+            info[0..4].copy_from_slice(&length.to_le_bytes());
+            info
+        }
+
+        // DWARF 4 GNU split-DWARF extension: the skeleton and DWO root DIEs
+        // carry the same DW_AT_GNU_dwo_id (0x2131).
+        let mut skeleton_die = vec![1];
+        skeleton_die.extend_from_slice(&dwo_id.to_le_bytes());
+        let parent_info = info_unit(&skeleton_die);
+        let parent_abbrev = vec![1, 0x11, 0, 0xb1, 0x42, 0x07, 0, 0, 0];
+
+        let mut split_die = vec![1];
+        split_die.extend_from_slice(&dwo_id.to_le_bytes());
+        split_die.extend_from_slice(&0u32.to_le_bytes()); // CU name in .debug_str.dwo
+        split_die.push(2);
+        split_die.extend_from_slice(&7u32.to_le_bytes()); // function name
+        split_die.extend_from_slice(&0x401004u64.to_le_bytes()); // DW_AT_low_pc
+        split_die.extend_from_slice(&4u32.to_le_bytes()); // DW_AT_high_pc (constant size)
+        split_die.push(0); // end of children
+        let split_info = info_unit(&split_die);
+        let split_abbrev = vec![
+            1, 0x11, 1, 0xb1, 0x42, 0x07, 0x03, 0x0e, 0, 0,
+            2, 0x2e, 0, 0x03, 0x0e, 0x11, 0x01, 0x12, 0x06, 0, 0,
+            0,
+        ];
+        let split_str = b"unit.c\0split_function\0".to_vec();
+
+        let parent = build_elf64_with_sections(
+            vec![
+                (".text", 1, 6, 0x401000, vec![0x90; 16], 16),
+                (".debug_info", 1, 0, 0, parent_info, 1),
+                (".debug_abbrev", 1, 0, 0, parent_abbrev, 1),
+            ],
+            0x401000,
+        );
+        let companion = build_elf64_with_sections(
+            vec![
+                (".debug_info.dwo", 1, 0, 0, split_info, 1),
+                (".debug_abbrev.dwo", 1, 0, 0, split_abbrev, 1),
+                (".debug_str.dwo", 1, 0, 0, split_str, 1),
+            ],
+            0,
+        );
+        (parent, companion)
+    }
+
+    #[test]
+    fn matching_dwo_companion_recovers_split_function_name_and_range() {
+        let (parent, companion) = build_split_dwarf_fixture(0x1122_3344_5566_7788);
+        let file = object::File::parse(parent.as_slice()).expect("synthetic skeleton ELF");
+        let mut functions = Vec::new();
+        let mut source_lines = Vec::new();
+        let mut limitations = Vec::new();
+
+        collect_dwarf_function_candidates(
+            &file,
+            &mut functions,
+            &mut source_lines,
+            &mut limitations,
+            Some(&companion),
+        );
+
+        assert!(
+            functions.iter().any(|candidate| {
+                candidate.name == "split_function"
+                    && candidate.address == 0x401004
+                    && candidate.declared_size == Some(4)
+                    && candidate.recovered_from == "split_dwarf_subprogram"
+            }),
+            "split function not recovered; candidates: {functions:?}; limitations: {limitations:?}"
+        );
+    }
+
     #[test]
     fn malformed_dwarf_companion_is_reported_without_aborting_main_dwarf_analysis() {
         let bytes = build_elf_with_dwarf_line_table(0);
