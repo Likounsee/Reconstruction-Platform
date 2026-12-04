@@ -1819,7 +1819,9 @@ fn dwarf_entry_name<R: gimli::Reader>(
     depth: u8,
 ) -> Option<String> {
     for attribute in [gimli::DW_AT_linkage_name, gimli::DW_AT_name] {
-        let value = entry.attr_value(attribute).ok().flatten()?;
+        let Some(value) = entry.attr_value(attribute).ok().flatten() else {
+            continue;
+        };
         if let Ok(name) = dwarf.attr_string(unit, value) {
             let name = name.to_string_lossy().into_owned();
             if !name.is_empty() {
