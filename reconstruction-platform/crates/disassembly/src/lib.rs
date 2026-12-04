@@ -770,6 +770,7 @@ fn collect_pe_iat_evidence(data: &[u8], image_base: u64) -> Vec<RelocationEviden
     let ordinal_flag = if is_pe64 { 1u64 << 63 } else { 1u64 << 31 };
     let ordinal_mask = 0xffffu64;
     let mut evidence = Vec::new();
+    let mut import_count = 0usize;
 
     for descriptor_index in 0..descriptor_count {
         let descriptor = import_offset.saturating_add(descriptor_index.saturating_mul(20));
@@ -794,7 +795,7 @@ fn collect_pe_iat_evidence(data: &[u8], image_base: u64) -> Vec<RelocationEviden
         };
         let lookup_rva = if original_thunk != 0 { original_thunk } else { first_thunk };
 
-        for index in 0..MAX_IMPORTS.saturating_sub(evidence.len()) {
+        for index in 0..MAX_IMPORTS.saturating_sub(import_count) {
             let Some(index_bytes) = index.checked_mul(thunk_size) else {
                 break;
             };
@@ -843,8 +844,9 @@ fn collect_pe_iat_evidence(data: &[u8], image_base: u64) -> Vec<RelocationEviden
                 target_address: None,
                 source: "pe_import_address_table".to_owned(),
             });
+            import_count += 1;
         }
-        if evidence.len() >= MAX_IMPORTS {
+        if import_count >= MAX_IMPORTS {
             break;
         }
     }
@@ -1707,7 +1709,7 @@ mod tests {
         data[0x440..0x448].copy_from_slice(&0x2070u64.to_le_bytes());
         data[0x460..0x46D].copy_from_slice(b"KERNEL32.dll\0");
         data[0x470..0x472].copy_from_slice(&0u16.to_le_bytes());
-        data[0x472..0x47D].copy_from_slice(b"ExitProcess\0");
+        data[0x472..0x47E].copy_from_slice(b"ExitProcess\0");
 
         let evidence = collect_pe_iat_evidence(&data, 0x1400_0000);
         assert_eq!(evidence.len(), 1);
