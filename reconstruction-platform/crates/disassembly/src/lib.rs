@@ -1616,8 +1616,12 @@ pub fn disassemble_binary_bytes(
             if remaining_instructions == 0 || functions.len() >= MAX_FUNCTIONS {
                 break;
             }
-            let candidate = candidates[candidate_index].clone();
+            let mut candidate = candidates[candidate_index].clone();
             candidate_index += 1;
+            let thumb_mode = architecture == "Arm" && candidate.address & 1 != 0;
+            if architecture == "Arm" {
+                candidate.address &= !1;
+            }
             if functions.iter().any(|function| function.address == candidate.address) {
                 continue;
             }
@@ -1646,8 +1650,8 @@ pub fn disassemble_binary_bytes(
                 "Aarch64" => decode_aarch64_recursive(code, candidate.address, remaining_instructions),
                 "Arm" => decode_armv7_linear(
                     code,
-                    candidate.address & !1,
-                    candidate.address & 1 != 0,
+                    candidate.address,
+                    thumb_mode,
                     remaining_instructions,
                 ),
                 _ => decode_x86_recursive(bitness, code, candidate.address, remaining_instructions),
