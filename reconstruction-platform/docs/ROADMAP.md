@@ -15,6 +15,7 @@
 - [ ] ARM32/Thumb, NEON, SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
 - [x] Inventaire des appels/branchements indirects x86/x64 et AArch64 dans le rapport, avec localisation des slots mémoire RIP-relative sans les confondre avec les destinations finales.
 - [x] Corrélation des slots indirects avec les relocations de sections et relocations dynamiques, avec type et symbole cible lorsque la correspondance est unique ; aucune destination n'est inventée pour un symbole importé non défini.
+- [x] Lecture bornée des tables d'import PE32/PE32+ et association des slots IAT aux DLL et noms/ordinaux importés ; les adresses de destination runtime restent inconnues.
 - [x] Récupération des plages de fonctions PE x64 depuis la table `.pdata` / `RUNTIME_FUNCTION`, en complément des symboles et appels directs.
 - [ ] Résolution fiable des entrées IAT PE, lecture bornée des tables de saut et récupération de leurs destinations à partir des données et registres de base.
 - [ ] Décodeurs MIPS et autres architectures ; validation différentielle sur corpus réels.
