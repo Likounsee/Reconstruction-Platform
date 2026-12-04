@@ -9,10 +9,12 @@
 - [x] Extraction structurée des bibliothèques importées, exports et métadonnées de build disponibles via les tables PE/ELF/Mach-O.
 - [x] Intégration de l'inspection binaire bornée dans le rapport global d'analyse d'une installation.
 - [ ] Détection multi-fichiers des versions de moteurs et des backends réellement utilisés, avec preuves croisées.
-- [ ] Analyse des architectures fat/universal Mach-O et des exécutables multi-architecture.
+- [x] Analyse indépendante des tranches d'architectures Mach-O FAT/FAT64, avec budgets globaux de désassemblage.
 - [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.
 - [x] Premier décodeur AArch64 little-endian avec parcours récursif des branches directes, appels BL, retours et CFG.
-- [x] Premier décodage linéaire borné ARMv7 A32 et Thumb/Thumb-2, avec sélection du mode Thumb depuis le bit bas des symboles ARM.\n- [ ] Parcours récursif des branches ARM/Thumb, interworking ARM/Thumb, récupération des tables de saut ARM et support NEON ARMv7.\n- [ ] SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
+- [x] Premier décodage linéaire borné ARMv7 A32 et Thumb/Thumb-2, avec sélection du mode Thumb depuis le bit bas des symboles ARM.- [x] Parcours récursif des branches ARM/Thumb, interworking ARM/Thumb et appels directs.
+- [ ] Récupération des tables de saut ARM et support NEON ARMv7.
+- [ ] SVE/SVE2 et prise en charge complète des architectures Mach-O universelles.
 - [x] Inventaire des appels/branchements indirects x86/x64 et AArch64 dans le rapport, avec localisation des slots mémoire RIP-relative sans les confondre avec les destinations finales.
 - [x] Corrélation des slots indirects avec les relocations de sections et relocations dynamiques, avec type et symbole cible lorsque la correspondance est unique ; aucune destination n'est inventée pour un symbole importé non défini.
 - [x] Lecture bornée des tables d'import PE32/PE32+ standard et différées (Delay Import Directory), association des slots IAT/Delay-IAT aux DLL et noms/ordinaux ; conversion VA/RVA contrôlée et adresses de destination runtime laissées inconnues.
@@ -24,7 +26,8 @@
 - [ ] Décodeurs MIPS et autres architectures ; validation différentielle sur corpus réels.
 - [x] Construction des premiers blocs de base et arêtes du graphe de flot de contrôle x86/x86-64 (branchements conditionnels/inconditionnels, retours et chemins de continuation).
 - [x] Parcours récursif x86/x86-64 depuis les entrées de fonctions : suivi des branches directes atteignables, arrêt aux retours et récupération de cibles d'appels directs même sans symboles.
-- [ ] Récupération complémentaire des fonctions sans point d'entrée/symboles via unwind/debug info (`.eh_frame`, DWARF, métadonnées Mach-O) et références indirectes ; la première détection/récupération de tables de saut x86/x64 est suivie séparément ci-dessus.
+- [x] Récupération initiale de fonctions sans symboles via `.eh_frame`, DWARF, PE x64 `.pdata`, Mach-O `LC_FUNCTION_STARTS` et Mach-O compact unwind ; les sources produisent des candidates et ne garantissent pas des fonctions source-level.
+- [ ] Étendre les références indirectes, les tables de saut et les métadonnées de fonctions aux architectures restantes.
 
 - [x] Workspace Rust Edition 2024 et toolchain verrouillée.
 - [x] Modèles Source/Target Footprint versionnés.
@@ -124,4 +127,6 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Extract bounded source-line mappings (address, file, line, column, discriminator and statement flag) from DWARF `.debug_line`.
 - [x] Verify DWARF line-table extraction against a synthetic ELF executable containing real DWARF v4 sections, including source-path and line/address assertions.
 - [ ] Support compressed/split DWARF and cross-unit name references.
-- [ ] Parse Mach-O compact unwind records and enumerate universal/fat Mach-O slices.
+- [x] Parse Mach-O compact-unwind regular and compressed second-level pages to recover bounded function-entry candidates.
+- [x] Parse Mach-O FAT/FAT64 architecture tables, validate slice ranges/alignment/overlap, and disassemble each supported slice independently.
+- [ ] Decode compact-unwind register encodings, personalities and LSDA semantics; support additional Mach-O endian/architecture variants and real-world universal-binary corpus validation.
