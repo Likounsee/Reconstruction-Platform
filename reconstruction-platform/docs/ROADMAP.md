@@ -130,7 +130,8 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Extract named `DW_TAG_subprogram` / `DW_TAG_inlined_subroutine` DIEs and their address ranges from bounded DWARF `.debug_info` parsing.
 - [x] Extract bounded source-line mappings (address, file, line, column, discriminator and statement flag) from DWARF `.debug_line`.
 - [x] Verify DWARF line-table extraction against synthetic ELF executables containing real DWARF v4 sections, including GNU `.zdebug_line` Zlib compression, source-path and line/address assertions.
-- [ ] Support compressed/split DWARF and cross-unit name references.
+- [x] Load bounded GNU `.zdebug_*` sections and decompress Zlib/Zstandard payloads with declared-size and total-section budgets; GNU Zlib `.zdebug_line` is covered end-to-end by an ELF fixture.
+- [ ] Add end-to-end fixtures for ELF `SHF_COMPRESSED` and Zstandard DWARF sections, then implement external split-DWARF `.dwo`/`.dwp` pairing and cross-unit references.
 - [x] Parse Mach-O compact-unwind regular and compressed second-level pages to recover bounded function-entry candidates.
 - [x] Parse Mach-O FAT/FAT64 architecture tables, validate slice ranges/alignment/overlap, and disassemble each supported slice independently.
 - [ ] Decode compact-unwind register encodings, personalities and LSDA semantics; support additional Mach-O endian/architecture variants and real-world universal-binary corpus validation.
