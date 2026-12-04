@@ -9,7 +9,7 @@ rust-version.workspace = true
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
 object = { version = "0.37", default-features = false, features = ["read", "compression"] }
 # Keep object's optional zstd decoder compatible with the workspace Rust 1.85 MSRV.
-ruzstd = "=0.8.2"
+ruzstd = "=0.8.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
