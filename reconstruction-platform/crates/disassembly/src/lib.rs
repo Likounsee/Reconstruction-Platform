@@ -2178,6 +2178,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_pe32_plus_delay_imports_and_maps_delay_iat_slots() {
+        let mut data = vec![0u8; 0x600];
+        data[0..2].copy_from_slice(b"MZ");
+        data[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        data[0x80..0x84].copy_from_slice(b"PE\\0\\0");
+        let coff = 0x84;
+        data[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        data[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        let optional = coff + 20;
+        data[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        data[optional + 60..optional + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        data[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+        // Keep a valid, empty standard import directory; the delay directory follows it.
+        data[optional + 112 + 8..optional + 112 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[optional + 112 + 12..optional + 112 + 16].copy_from_slice(&20u32.to_le_bytes());
+        data[optional + 112 + 13 * 8..optional + 112 + 13 * 8 + 4]
+            .copy_from_slice(&0x2080u32.to_le_bytes());
+        data[optional + 112 + 13 * 8 + 4..optional + 112 + 13 * 8 + 8]
+            .copy_from_slice(&64u32.to_le_bytes());
+
+        let section = optional + 0xF0;
+        data[section..section + 8].copy_from_slice(b".idata\\0\\0");
+        data[section + 8..section + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        data[section + 12..section + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        data[section + 20..section + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        // ImgDelayDescr: RVA-based fields, DLL name, IAT and INT.
+        data[0x480..0x484].copy_from_slice(&1u32.to_le_bytes());
+        data[0x484..0x488].copy_from_slice(&0x20A0u32.to_le_bytes());
+        data[0x48C..0x490].copy_from_slice(&0x20B0u32.to_le_bytes());
+        data[0x490..0x494].copy_from_slice(&0x20C0u32.to_le_bytes());
+        data[0x4A0..0x4AD].copy_from_slice(b"DELAY.dll\\0");
+        data[0x4C0..0x4C8].copy_from_slice(&0x20D0u64.to_le_bytes());
+        data[0x4D0..0x4D2].copy_from_slice(&0u16.to_le_bytes());
+        data[0x4D2..0x4D9].copy_from_slice(b"Delayed\\0");
+
+        let evidence = collect_pe_iat_evidence(&data, 0x1400_0000);
+        let delay = evidence.iter().find(|entry| entry.source == "pe_delay_import_address_table")
+            .expect("delay import evidence");
+        assert_eq!(delay.address, 0x1400_20B0);
+        assert_eq!(delay.target_symbol.as_deref(), Some("DELAY.dll!Delayed"));
+        assert_eq!(delay.target_address, None);
+    }
+
+    #[test]
     fn pe_iat_parser_rejects_truncated_or_non_pe_inputs() {
         assert!(collect_pe_iat_evidence(b"not a PE file", 0x1400_0000).is_empty());
         let mut truncated = vec![0u8; 0x100];
