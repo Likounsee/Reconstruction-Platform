@@ -1804,6 +1804,54 @@ fn parse_macho_fat_slices(data: &[u8]) -> Result<Option<Vec<MachOFatSlice>>, Str
     Ok(Some(slices))
 }
 
+fn macho_file_offset_to_vm_address(data: &[u8], file_offset: u64) -> Option<u64> {
+    const LC_SEGMENT: u32 = 0x1;
+    const LC_SEGMENT_64: u32 = 0x19;
+    let magic = read_pe_u32(data, 0)?;
+    let (header_size, is_64) = match magic {
+        0xfeed_face => (28usize, false),
+        0xfeed_facf => (32usize, true),
+        _ => return None,
+    };
+    let command_count = read_pe_u32(data, 16)? as usize;
+    let command_bytes = read_pe_u32(data, 20)? as usize;
+    let commands_end = header_size.checked_add(command_bytes)?;
+    if command_count > MAX_MACHO_LOAD_COMMANDS || commands_end > data.len() {
+        return None;
+    }
+    let mut cursor = header_size;
+    for _ in 0..command_count {
+        let command = read_pe_u32(data, cursor)?;
+        let command_size = read_pe_u32(data, cursor.checked_add(4)?)? as usize;
+        let command_end = cursor.checked_add(command_size)?;
+        if command_size < 8 || command_end > commands_end {
+            return None;
+        }
+        let (vm_address, file_start, file_size) = match command {
+            LC_SEGMENT_64 if is_64 && command_size >= 72 => (
+                read_pe_u64(data, cursor + 24)?,
+                read_pe_u64(data, cursor + 40)?,
+                read_pe_u64(data, cursor + 48)?,
+            ),
+            LC_SEGMENT if !is_64 && command_size >= 56 => (
+                u64::from(read_pe_u32(data, cursor + 24)?),
+                u64::from(read_pe_u32(data, cursor + 32)?),
+                u64::from(read_pe_u32(data, cursor + 36)?),
+            ),
+            _ => {
+                cursor = command_end;
+                continue;
+            }
+        };
+        let file_end = file_start.checked_add(file_size)?;
+        if file_offset >= file_start && file_offset < file_end {
+            return vm_address.checked_add(file_offset - file_start);
+        }
+        cursor = command_end;
+    }
+    None
+}
+
 fn parse_macho_text_segment_address(data: &[u8]) -> Option<u64> {
     const LC_SEGMENT: u32 = 0x1;
     const LC_SEGMENT_64: u32 = 0x19;
@@ -2534,7 +2582,13 @@ pub fn disassemble_binary_bytes(
     }
 
     let instruction_limit = max_instructions.clamp(1, MAX_INSTRUCTIONS);
-    let entry_point = file.entry();
+    let mut entry_point = file.entry();
+    if file.format() == object::BinaryFormat::MachO && entry_point != 0 {
+        // LC_MAIN stores a file offset, whereas disassembly operates on VM addresses.
+        if let Some(virtual_address) = macho_file_offset_to_vm_address(bytes, entry_point) {
+            entry_point = virtual_address;
+        }
+    }
     let mut code_sections = Vec::new();
     let mut oversized_code_sections = Vec::new();
     for section in file.sections() {
