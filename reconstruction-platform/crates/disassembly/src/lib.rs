@@ -1940,6 +1940,82 @@ fn a32_pc_relative_word_table(
     Some((format!("r{index_register}"), table_address))
 }
 
+fn a32_pc_relative_branch_table(
+    instruction: &DisassembledInstruction,
+) -> Option<(String, u64)> {
+    if instruction.flow != "IndirectBranch"
+        || !matches!(instruction.mnemonic.to_ascii_lowercase().as_str(), "add" | "adds")
+    {
+        return None;
+    }
+    let operands = split_arm_operands(&instruction.operands);
+    if parse_arm_register(operands.first()?) != Some(15)
+        || parse_arm_register(operands.get(1)?) != Some(15)
+    {
+        return None;
+    }
+    let index_register = parse_arm_register(operands.get(2)?)?;
+    let mut shift = operands.get(3)?.split_whitespace();
+    if !shift.next()?.eq_ignore_ascii_case("lsl")
+        || parse_arm_immediate(shift.next()?)? != 2
+        || shift.next().is_some()
+    {
+        return None;
+    }
+    Some((
+        format!("r{index_register}"),
+        instruction.address.checked_add(8)?,
+    ))
+}
+
+fn resolve_a32_pc_relative_branch_table(
+    code_sections: &[(String, u64, &[u8])],
+    table_address: u64,
+    count: usize,
+) -> Vec<JumpTableEntry> {
+    let Some((_, section_address, section_data)) = code_sections.iter().find(|(_, base, data)| {
+        table_address >= *base && table_address < base.saturating_add(data.len() as u64)
+    }) else {
+        return Vec::new();
+    };
+    let Some(table_offset) = usize::try_from(table_address - *section_address).ok() else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for index in 0..count.min(MAX_JUMP_TABLE_ENTRIES) {
+        let Some(byte_offset) = index.checked_mul(4) else { break };
+        let Some(offset) = table_offset.checked_add(byte_offset) else { break };
+        let Some(bytes) = section_data.get(offset..offset.saturating_add(4)) else { break };
+        let raw_word = u32::from_le_bytes(bytes.try_into().expect("four-byte A32 branch entry"));
+        // Accept only unconditional A32 B instructions, not BL, BLX or data.
+        if raw_word >> 28 != 0xE
+            || raw_word & 0x0e00_0000 != 0x0a00_0000
+            || raw_word & 0x0100_0000 != 0
+        {
+            break;
+        }
+        let encoded_displacement = (raw_word & 0x00ff_ffff) << 2;
+        let displacement = ((encoded_displacement as i32) << 6) >> 6;
+        let Some(entry_address) = table_address.checked_add(byte_offset as u64) else { break };
+        let Some(target_address) = entry_address
+            .checked_add(8)
+            .and_then(|pc| pc.checked_add_signed(i64::from(displacement)))
+        else {
+            break;
+        };
+        if !is_executable_address(target_address, code_sections) {
+            break;
+        }
+        entries.push(JumpTableEntry {
+            index,
+            entry_address,
+            raw_value: u64::from(raw_word),
+            target_address,
+        });
+    }
+    entries
+}
+
 fn resolve_a32_pc_relative_word_table(
     code_sections: &[(String, u64, &[u8])],
     table_address: u64,
@@ -2033,6 +2109,34 @@ fn collect_jump_table_candidates(
         for (instruction_index, instruction) in function.instructions.iter().enumerate() {
             let is_tbb = instruction.mnemonic.eq_ignore_ascii_case("tbb");
             let is_tbh = instruction.mnemonic.eq_ignore_ascii_case("tbh");
+            if let Some((index_register, table_address)) = a32_pc_relative_branch_table(instruction) {
+                let bound = arm_table_index_bound(
+                    &function.instructions,
+                    instruction_index,
+                    &index_register,
+                );
+                let entries = bound
+                    .map(|count| resolve_a32_pc_relative_branch_table(code_sections, table_address, count))
+                    .unwrap_or_default();
+                let resolution = if entries.len() >= 2 {
+                    "resolved_entries"
+                } else if bound.is_some() {
+                    "table_address_found_but_entries_unresolved"
+                } else {
+                    "missing_index_bound"
+                };
+                candidates.push(JumpTableCandidate {
+                    instruction_address: instruction.address,
+                    function: function.name.clone(),
+                    table_address: Some(table_address),
+                    index_register,
+                    base_register: Some("PC".to_owned()),
+                    entry_size: 4,
+                    entries,
+                    resolution: resolution.to_owned(),
+                });
+                continue;
+            }
             if let Some((index_register, table_address)) = a32_pc_relative_word_table(instruction) {
                 let bound = arm_table_index_bound(
                     &function.instructions,
@@ -4525,6 +4629,70 @@ mod tests {
             written_register: None,
             valid: true,
         }
+    }
+
+    #[test]
+    fn recognizes_bounded_a32_pc_relative_branch_table() {
+        let instruction = test_instruction(
+            0x1000,
+            "add",
+            "pc, pc, r2, lsl #2",
+            "IndirectBranch",
+        );
+        assert_eq!(
+            a32_pc_relative_branch_table(&instruction),
+            Some(("r2".to_owned(), 0x1008)),
+        );
+
+        let wrong_scale = test_instruction(
+            0x1000,
+            "add",
+            "pc, pc, r2, lsl #1",
+            "IndirectBranch",
+        );
+        assert_eq!(a32_pc_relative_branch_table(&wrong_scale), None);
+
+        let non_pc_base = test_instruction(
+            0x1000,
+            "add",
+            "pc, r1, r2, lsl #2",
+            "IndirectBranch",
+        );
+        assert_eq!(a32_pc_relative_branch_table(&non_pc_base), None);
+    }
+
+    #[test]
+    fn resolves_a32_pc_relative_branch_instruction_table() {
+        let mut section = vec![0u8; 0x40];
+        section[0x08..0x0c].copy_from_slice(&0xea00_0004u32.to_le_bytes()); // B 0x1020
+        section[0x0c..0x10].copy_from_slice(&0xea00_0007u32.to_le_bytes()); // B 0x1030
+        let sections = vec![(".text".to_owned(), 0x1000, section.as_slice())];
+        let entries = resolve_a32_pc_relative_branch_table(&sections, 0x1008, 2);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].entry_address, 0x1008);
+        assert_eq!(entries[0].target_address, 0x1020);
+        assert_eq!(entries[1].entry_address, 0x100c);
+        assert_eq!(entries[1].target_address, 0x1030);
+    }
+
+    #[test]
+    fn rejects_a32_branch_table_bl_entries() {
+        let mut section = vec![0u8; 0x40];
+        section[0x08..0x0c].copy_from_slice(&0xeb00_0004u32.to_le_bytes()); // BL is not a switch entry
+        let sections = vec![(".text".to_owned(), 0x1000, section.as_slice())];
+        let entries = resolve_a32_pc_relative_branch_table(&sections, 0x1008, 1);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn stops_a32_branch_table_at_non_executable_targets() {
+        let mut section = vec![0u8; 0x40];
+        section[0x08..0x0c].copy_from_slice(&0xea00_0004u32.to_le_bytes()); // B 0x1020
+        section[0x0c..0x10].copy_from_slice(&0xea00_1ffau32.to_le_bytes()); // B outside .text
+        let sections = vec![(".text".to_owned(), 0x1000, section.as_slice())];
+        let entries = resolve_a32_pc_relative_branch_table(&sections, 0x1008, 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].target_address, 0x1020);
     }
 
     #[test]

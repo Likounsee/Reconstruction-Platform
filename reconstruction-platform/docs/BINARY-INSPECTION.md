@@ -69,3 +69,8 @@ Le parcours de code ARM/Thumb reste strictement limité à la tranche de fonctio
 ## Tables de saut A32 indexées par PC
 
 Le désassembleur reconnaît le motif A32 `LDR pc, [pc, Rn, LSL #2]`. Il ne lit la table que si un `CMP` portant sur le même registre d'index est suivi à proximité d'une garde non signée (`BHI`, `BHS` ou `BCS`), ce qui fournit une borne explicite de 1 à 256 entrées. Les mots de 32 bits sont lus dans une section exécutable contenant la base `PC + 8`. Chaque cible doit appartenir à une section exécutable ; le bit bas du pointeur est conservé dans `raw_value` et retiré de `target_address` pour normaliser l'adresse tout en conservant l'information d'interworking ARM/Thumb. Les motifs sans borne, les tables hors section et les destinations invalides restent non résolus. Cette première prise en charge ne couvre pas les tables A32 relatives basées sur `ADD pc, pc, Rm, LSL #2` ni les variantes avec registres de base calculés.
+
+
+## A32 PC-relative jump tables
+
+Two bounded A32 forms are recognized: `LDR pc, [pc, Rn, LSL #2]` tables of absolute 32-bit target addresses, and `ADD pc, pc, Rm, LSL #2` tables containing A32 branch instructions. Both require a nearby `CMP` of the same index register paired with a recognized unsigned upper-bound guard (`BHI`, `BHS` or `BCS`). The `ADD` form accepts only unconditional `B` entries; `BL`, conditional branches, malformed words and destinations outside executable sections stop table recovery. The Thumb state bit is retained for absolute pointer entries. Tables without an explicit bound are not scanned.
