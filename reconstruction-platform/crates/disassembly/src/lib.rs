@@ -2425,6 +2425,44 @@ mod tests {
     }
 
     #[test]
+    fn decodes_armv7_a32_instruction() {
+        let bytes = [0x00, 0x00, 0xA0, 0xE1]; // mov r0, r0
+        let (instructions, truncated, calls) = decode_armv7_linear(&bytes, 0x1000, false, 8);
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].address, 0x1000);
+        assert_eq!(instructions[0].size, 4);
+        assert!(instructions[0].valid);
+        assert!(instructions[0].mnemonic.starts_with("mov"));
+    }
+
+    #[test]
+    fn decodes_thumb16_instruction() {
+        let bytes = [0x01, 0x20]; // movs r0, #1
+        let (instructions, truncated, calls) = decode_armv7_linear(&bytes, 0x2000, true, 8);
+        assert!(!truncated);
+        assert!(calls.is_empty());
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].address, 0x2000);
+        assert_eq!(instructions[0].size, 2);
+        assert!(instructions[0].valid);
+        assert!(instructions[0].mnemonic.starts_with("mov"));
+    }
+
+    #[test]
+    fn preserves_undecodable_thumb_halfword_and_continues() {
+        let bytes = [0x00, 0xDE, 0x01, 0x20]; // undefined conditional branch, then movs
+        let (instructions, truncated, _) = decode_armv7_linear(&bytes, 0x3000, true, 8);
+        assert!(!truncated);
+        assert_eq!(instructions.len(), 2);
+        assert!(!instructions[0].valid);
+        assert_eq!(instructions[0].size, 2);
+        assert!(instructions[1].valid);
+        assert_eq!(instructions[1].address, 0x3002);
+    }
+
+    #[test]
     fn invalid_opcodes_are_reported_without_panicking() {
         let code = [0x0F, 0x0B, 0xC3]; // ud2; ret
         let (instructions, _) = decode_x86(64, &code, 0x2000, 10);
