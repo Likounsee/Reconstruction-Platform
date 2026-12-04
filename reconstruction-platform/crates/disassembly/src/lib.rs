@@ -567,6 +567,36 @@ fn decode_x86_recursive_with_entries(
 ///
 /// Direct branches are followed in the current or explicitly exchanged ISA state.
 /// Register-indirect branches are recorded as terminal edges; their targets are not guessed.
+
+fn classify_armv7_indirect_transfer(mnemonic: &str, operands: &str) -> (bool, bool) {
+    let mnemonic = mnemonic.to_ascii_lowercase();
+    let operands = operands.to_ascii_lowercase();
+    let first_operand = operands.split(',').next().unwrap_or_default().trim();
+    let writes_pc = first_operand == "pc"
+        && matches!(
+            mnemonic.as_str(),
+            "mov" | "movs" | "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh"
+                | "add" | "adds" | "sub" | "subs" | "rsb" | "rsbs"
+                | "orr" | "orrs" | "eor" | "eors" | "bic" | "bics"
+        );
+    let register_list_transfer = matches!(mnemonic.as_str(), "pop")
+        || mnemonic.starts_with("ldm");
+    let list_contains_pc = register_list_transfer
+        && operands.split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|token| token == "pc");
+    let table_branch = mnemonic == "tbb" || mnemonic == "tbh";
+    let bx = mnemonic == "bx" || mnemonic == "bxj";
+    let is_return = (bx && matches!(first_operand, "lr" | "r14"))
+        || (writes_pc && operands.split(',').skip(1).any(|operand| {
+            matches!(operand.trim(), "lr" | "r14")
+        }))
+        || (list_contains_pc
+            && (mnemonic == "pop"
+                || (mnemonic.starts_with("ldm")
+                    && first_operand.trim_start_matches('{').starts_with("sp"))));
+    (bx || writes_pc || list_contains_pc || table_branch, is_return)
+}
+
 fn decode_armv7_recursive(
     code: &[u8],
     address: u64,
@@ -683,12 +713,15 @@ fn decode_armv7_recursive(
             || (instruction.opcode == Opcode::B
                 && instruction.condition != yaxpeax_arm::armv7::ConditionCode::AL);
         let is_branch = instruction.opcode == Opcode::B && !is_call;
-        let is_bx = instruction.opcode == Opcode::BX || instruction.opcode == Opcode::BXJ;
+        let (is_indirect_transfer, text_return) =
+            classify_armv7_indirect_transfer(&mnemonic, &operands);
         let bx_register = instruction.operands.iter().find_map(|operand| {
             if let Operand::Reg(register) = operand { Some(register.number()) } else { None }
         });
-        let is_return = is_bx && bx_register == Some(14);
-        let is_indirect_branch = is_bx && !is_return;
+        let is_return = text_return
+            || ((instruction.opcode == Opcode::BX || instruction.opcode == Opcode::BXJ)
+                && bx_register == Some(14));
+        let is_indirect_branch = is_indirect_transfer && !is_return;
 
         let flow = if is_return {
             "Return"
@@ -3165,6 +3198,31 @@ mod tests {
             "/generated/file.rs"
         );
         assert_eq!(join_dwarf_source_path(None, "main.rs"), "main.rs");
+    }
+
+
+    #[test]
+    fn classifies_armv7_register_indirect_transfers_and_returns() {
+        let cases = [
+            ("bx", "r3", true, false),
+            ("bx", "lr", true, true),
+            ("blx", "r4", false, false),
+            ("ldr", "pc, [r0]", true, false),
+            ("mov", "pc, lr", true, true),
+            ("pop", "{r4, pc}", true, true),
+            ("ldmia", "sp!, {r4, pc}", true, true),
+            ("ldmia", "r0!, {r4, pc}", true, false),
+            ("tbb", "[r0, r1]", true, false),
+            ("tbh", "[r0, r1, lsl #1]", true, false),
+            ("ldr", "r0, [r1]", false, false),
+        ];
+        for (mnemonic, operands, expected_indirect, expected_return) in cases {
+            assert_eq!(
+                classify_armv7_indirect_transfer(mnemonic, operands),
+                (expected_indirect, expected_return),
+                "{mnemonic} {operands}"
+            );
+        }
     }
 
     #[test]
