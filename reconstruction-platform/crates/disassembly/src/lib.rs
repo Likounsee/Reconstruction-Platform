@@ -1391,6 +1391,11 @@ fn resolve_jump_table_entries(
     entries
 }
 
+fn thumb_pc_relative_table_base(instruction_address: u64) -> Option<u64> {
+    // TBB/TBH read PC as instruction address + 4; unlike literal loads this is not word-aligned.
+    instruction_address.checked_add(4)
+}
+
 fn resolve_thumb_pc_relative_table(
     code_sections: &[(String, u64, &[u8])],
     table_address: u64,
@@ -1502,9 +1507,7 @@ fn collect_jump_table_candidates(
                     .last()
                     .unwrap_or_default()
                     .to_ascii_lowercase();
-                let table_address = instruction.address
-                    .checked_add(4)
-                    .map(|pc| pc & !3);
+                let table_address = thumb_pc_relative_table_base(instruction.address);
                 let bound = thumb_table_index_bound(
                     &function.instructions,
                     instruction_index,
@@ -3153,6 +3156,13 @@ mod tests {
             written_register: None,
             valid: true,
         }
+    }
+
+    #[test]
+    fn thumb_table_branch_pc_base_is_not_word_aligned() {
+        assert_eq!(thumb_pc_relative_table_base(0x5000), Some(0x5004));
+        assert_eq!(thumb_pc_relative_table_base(0x5002), Some(0x5006));
+        assert_eq!(thumb_pc_relative_table_base(u64::MAX - 2), None);
     }
 
     #[test]
