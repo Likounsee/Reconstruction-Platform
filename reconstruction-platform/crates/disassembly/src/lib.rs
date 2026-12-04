@@ -781,6 +781,11 @@ fn collect_pe_runtime_functions(
     output: &mut Vec<FunctionCandidate>,
     limitations: &mut Vec<String>,
 ) {
+    // The 12-byte RUNTIME_FUNCTION layout is specific to PE/COFF x64.
+    // ARM64 uses packed/unpacked unwind records with a different encoding.
+    if file.architecture() != object::Architecture::X86_64 {
+        return;
+    }
     let image_base = file.relative_address_base();
     if image_base == 0 {
         return;
