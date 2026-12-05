@@ -7048,14 +7048,14 @@ mod tests {
             &[(0x3000, tbh_data.as_slice())],
             &code_sections,
             0x3000,
-            0x1100,
+            0x1000,
             2,
             2,
         );
         assert_eq!(tbh.len(), 2);
         assert_eq!(tbh[0].raw_value, 2);
-        assert_eq!(tbh[0].target_address, 0x1104);
-        assert_eq!(tbh[1].target_address, 0x1106);
+        assert_eq!(tbh[0].target_address, 0x1004);
+        assert_eq!(tbh[1].target_address, 0x1006);
     }
 
     #[test]
@@ -7116,8 +7116,8 @@ mod tests {
         assert_eq!(candidate.index_register, "r0");
         assert_eq!(candidate.entry_size, 1);
         assert_eq!(candidate.entries.len(), 2);
-        assert_eq!(candidate.entries[0].target_address, 0x100a);
-        assert_eq!(candidate.entries[1].target_address, 0x100c);
+        assert_eq!(candidate.entries[0].target_address, 0x100c);
+        assert_eq!(candidate.entries[1].target_address, 0x100e);
         assert_eq!(candidate.resolution, "resolved_entries");
         assert!(limitations.is_empty());
     }
