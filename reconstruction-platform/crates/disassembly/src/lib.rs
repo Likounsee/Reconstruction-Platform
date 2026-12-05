@@ -7152,6 +7152,20 @@ mod tests {
         assert_eq!(entries[1].target_address, 0x1010);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disassembles_the_running_test_executable_as_a_real_elf_binary() {
+        // This is a real compiler-produced ELF executable, not a synthetic fixture.
+        // The analyzer reads it as data and never executes the inspected file.
+        let executable = std::env::current_exe().expect("current test executable path");
+        let report = disassemble_binary(&executable, 512)
+            .expect("static disassembly of the test executable");
+        assert!(report.format.to_ascii_lowercase().contains("elf"));
+        assert!(!report.architecture.is_empty());
+        assert!(report.decoded_instructions > 0);
+        assert!(!report.functions.is_empty());
+    }
+
     #[test]
     fn parses_macho_lc_function_starts_delta_stream() {
         fn put_u32(data: &mut [u8], offset: usize, value: u32) {

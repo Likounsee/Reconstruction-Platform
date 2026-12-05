@@ -80,3 +80,6 @@ A32 also supports indexed absolute-word tables of the form `LDR pc, [Rn, Rm, LSL
 
 
 Thumb `TBB` and `TBH` table recovery supports both `PC` and statically recovered general-purpose base registers. The table bytes may reside in executable code or bounded data/read-only-data sections; branch destinations remain relative to the instruction's architectural Thumb PC (`instruction + 4`). `TBH` accepts only its architectural `LSL #1` form, and both forms require a nearby explicit unsigned index bound.
+
+
+The Linux test suite also performs a bounded static-disassembly smoke test against its own compiler-produced ELF test executable. This complements synthetic format fixtures with a real ELF produced by the active Rust toolchain; the inspected file is only read and is never executed by the analyzer.
