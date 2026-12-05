@@ -1866,27 +1866,61 @@ fn resolve_jump_table_entries(
 }
 
 fn thumb_pc_relative_table_base(instruction_address: u64) -> Option<u64> {
-    // TBB/TBH read PC as instruction address + 4; unlike literal loads this is not word-aligned.
+    // TBB/TBH use the architectural Thumb PC value (instruction address + 4).
     instruction_address.checked_add(4)
 }
 
-fn resolve_thumb_pc_relative_table(
+fn thumb_table_branch_operands(
+    instruction: &DisassembledInstruction,
+) -> Option<(String, String)> {
+    let is_tbb = instruction.mnemonic.eq_ignore_ascii_case("tbb");
+    let is_tbh = instruction.mnemonic.eq_ignore_ascii_case("tbh");
+    if instruction.flow != "IndirectBranch" || !(is_tbb || is_tbh) {
+        return None;
+    }
+    let memory = instruction.operands.trim()
+        .strip_prefix('[')?.strip_suffix(']')?;
+    let parts = split_arm_operands(memory);
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let base = parse_arm_register(&parts[0])?;
+    let index = parse_arm_register(&parts[1])?;
+    if parts.len() == 3 {
+        let mut shift = parts[2].split_whitespace();
+        if !is_tbh
+            || !shift.next()?.eq_ignore_ascii_case("lsl")
+            || parse_arm_immediate(shift.next()?)? != 1
+            || shift.next().is_some()
+        {
+            return None;
+        }
+    }
+    let base_name = if base == 15 { "PC".to_owned() } else { format!("r{base}") };
+    Some((base_name, format!("r{index}")))
+}
+
+fn resolve_thumb_table_branch(
+    literal_sections: &[(u64, &[u8])],
     code_sections: &[(String, u64, &[u8])],
     table_address: u64,
+    branch_base: u64,
     entry_size: u32,
     count: usize,
 ) -> Vec<JumpTableEntry> {
     let mut entries = Vec::new();
-    if !matches!(entry_size, 1 | 2) {
+    if !matches!(entry_size, 1 | 2) || count == 0 || count > MAX_JUMP_TABLE_ENTRIES {
         return entries;
     }
-    let Some((_, section_address, section_data)) = code_sections.iter().find(|(_, base, data)| {
+    let Some((section_address, section_data)) = literal_sections.iter().find(|(base, data)| {
         table_address >= *base && table_address < base.saturating_add(data.len() as u64)
     }) else {
         return entries;
     };
-    let table_offset = (table_address - *section_address) as usize;
-    for index in 0..count.min(256) {
+    let Some(table_offset) = usize::try_from(table_address - *section_address).ok() else {
+        return entries;
+    };
+    for index in 0..count {
         let Some(offset) = index.checked_mul(entry_size as usize)
             .and_then(|delta| table_offset.checked_add(delta)) else { break };
         let raw = if entry_size == 1 {
@@ -1896,17 +1930,13 @@ fn resolve_thumb_pc_relative_table(
                 .map(|bytes| u64::from(u16::from_le_bytes([bytes[0], bytes[1]])))
         };
         let Some(raw_value) = raw else { break };
-        let Some(target_address) = table_address.checked_add(raw_value.saturating_mul(2)) else { break };
-        let executable = code_sections.iter().any(|(_, base, data)| {
-            target_address >= *base && target_address < base.saturating_add(data.len() as u64)
-        });
-        if !executable { continue; }
-        entries.push(JumpTableEntry {
-            index,
-            entry_address: table_address + offset as u64,
-            raw_value,
-            target_address,
-        });
+        let Some(target_address) = raw_value.checked_mul(2)
+            .and_then(|displacement| branch_base.checked_add(displacement)) else { break };
+        if !is_executable_address(target_address, code_sections) {
+            break;
+        }
+        let Some(entry_address) = table_address.checked_add(offset as u64) else { break };
+        entries.push(JumpTableEntry { index, entry_address, raw_value, target_address });
     }
     entries
 }
@@ -2247,33 +2277,57 @@ fn collect_jump_table_candidates(
                 continue;
             }
             if is_tbb || is_tbh {
-                let index_register = instruction.operands
-                    .split(|character: char| !character.is_ascii_alphanumeric())
-                    .filter(|token| !token.is_empty())
-                    .last()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let table_address = thumb_pc_relative_table_base(instruction.address);
+                let Some((base_register, index_register)) =
+                    thumb_table_branch_operands(instruction) else {
+                        continue;
+                    };
+                let branch_base = thumb_pc_relative_table_base(instruction.address);
                 let bound = arm_table_index_bound(
                     &function.instructions,
                     instruction_index,
                     &index_register,
                 );
                 let entry_size = if is_tbb { 1u32 } else { 2u32 };
-                let entries = match (table_address, bound) {
-                    (Some(table_address), Some(count)) =>
-                        resolve_thumb_pc_relative_table(code_sections, table_address, entry_size, count),
+                let instruction_map = function.instructions
+                    .iter()
+                    .cloned()
+                    .map(|instruction| (instruction.address, instruction))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let table_address = if base_register == "PC" {
+                    branch_base
+                } else {
+                    resolve_arm_register_value_across_blocks(
+                        &instruction_map,
+                        instruction.address,
+                        &base_register,
+                        literal_sections,
+                        true,
+                        0,
+                        &mut std::collections::HashSet::new(),
+                    )
+                };
+                let entries = match (table_address, branch_base, bound) {
+                    (Some(table_address), Some(branch_base), Some(count)) =>
+                        resolve_thumb_table_branch(
+                            literal_sections, code_sections, table_address, branch_base, entry_size, count,
+                        ),
                     _ => Vec::new(),
                 };
-                let resolution = if entries.len() >= 2 { "resolved_entries" }
-                    else if table_address.is_some() && bound.is_some() { "table_address_found_but_entries_unresolved" }
-                    else { "missing_pc_base_or_index_bound" };
+                let resolution = if entries.len() >= 2 {
+                    "resolved_entries"
+                } else if bound.is_none() {
+                    "missing_index_bound"
+                } else if table_address.is_none() {
+                    "runtime_base_register_unresolved"
+                } else {
+                    "table_address_found_but_entries_unresolved"
+                };
                 candidates.push(JumpTableCandidate {
                     instruction_address: instruction.address,
                     function: function.name.clone(),
                     table_address,
                     index_register,
-                    base_register: Some("PC".to_owned()),
+                    base_register: Some(base_register),
                     entry_size,
                     entries,
                     resolution: resolution.to_owned(),
@@ -6954,21 +7008,148 @@ mod tests {
         assert_eq!(instructions[0].mnemonic, "ud2");
     }
     #[test]
-    fn resolves_bounded_thumb_tbb_and_tbh_pc_relative_tables() {
-        let code = [0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        let sections = vec![(".text".to_owned(), 0x5000, code.as_slice())];
-        let tbb = resolve_thumb_pc_relative_table(&sections, 0x5000, 1, 2);
-        assert_eq!(tbb.len(), 2);
-        assert_eq!(tbb[0].entry_address, 0x5000);
-        assert_eq!(tbb[0].target_address, 0x5002);
-        assert_eq!(tbb[1].target_address, 0x5004);
+    fn parses_thumb_tbb_and_tbh_register_bases_and_index_registers() {
+        let tbb = test_instruction(0x1000, "tbb", "[r2, r0]", "IndirectBranch");
+        assert_eq!(
+            thumb_table_branch_operands(&tbb),
+            Some(("r2".to_owned(), "r0".to_owned())),
+        );
+        let tbh = test_instruction(0x1000, "tbh", "[r3, r1, lsl #1]", "IndirectBranch");
+        assert_eq!(
+            thumb_table_branch_operands(&tbh),
+            Some(("r3".to_owned(), "r1".to_owned())),
+        );
+        let invalid_shift = test_instruction(0x1000, "tbh", "[r3, r1, lsl #2]", "IndirectBranch");
+        assert_eq!(thumb_table_branch_operands(&invalid_shift), None);
+        let invalid_tbb_shift = test_instruction(0x1000, "tbb", "[r3, r1, lsl #1]", "IndirectBranch");
+        assert_eq!(thumb_table_branch_operands(&invalid_tbb_shift), None);
+    }
 
-        let halfword_code = [0x01, 0x00, 0x00, 0x00];
-        let halfword_sections = vec![(".text".to_owned(), 0x6000, halfword_code.as_slice())];
-        let tbh = resolve_thumb_pc_relative_table(&halfword_sections, 0x6000, 2, 1);
-        assert_eq!(tbh.len(), 1);
-        assert_eq!(tbh[0].raw_value, 1);
-        assert_eq!(tbh[0].target_address, 0x6002);
+    #[test]
+    fn resolves_thumb_tbb_and_tbh_tables_in_separate_readonly_data() {
+        let code = [0u8; 0x40];
+        let code_sections = vec![(".text".to_owned(), 0x1000, code.as_slice())];
+        let tbb_data = [1u8, 2u8];
+        let tbb = resolve_thumb_table_branch(
+            &[(0x2000, tbb_data.as_slice())],
+            &code_sections,
+            0x2000,
+            0x100c,
+            1,
+            2,
+        );
+        assert_eq!(tbb.len(), 2);
+        assert_eq!(tbb[0].entry_address, 0x2000);
+        assert_eq!(tbb[0].target_address, 0x100e);
+        assert_eq!(tbb[1].target_address, 0x1010);
+
+        let tbh_data = [2u8, 0u8, 3u8, 0u8];
+        let tbh = resolve_thumb_table_branch(
+            &[(0x3000, tbh_data.as_slice())],
+            &code_sections,
+            0x3000,
+            0x1100,
+            2,
+            2,
+        );
+        assert_eq!(tbh.len(), 2);
+        assert_eq!(tbh[0].raw_value, 2);
+        assert_eq!(tbh[0].target_address, 0x1104);
+        assert_eq!(tbh[1].target_address, 0x1106);
+    }
+
+    #[test]
+    fn collects_thumb_tbb_table_with_non_pc_register_base() {
+        let text = vec![0u8; 0x40];
+        let rodata = vec![1u8, 2u8];
+        let bytes = build_elf64_with_sections(
+            vec![
+                (".text", 1, 6, 0x1000, text, 4),
+                (".rodata", 1, 2, 0x2000, rodata, 1),
+            ],
+            0x1000,
+        );
+        let file = object::File::parse(bytes.as_slice()).expect("ELF fixture");
+        let code_sections = file.sections()
+            .filter(|section| section.kind() == SectionKind::Text)
+            .map(|section| (
+                section.name().unwrap_or("<unnamed>").to_owned(),
+                section.address(),
+                section.data().expect("text data"),
+            ))
+            .collect::<Vec<_>>();
+        let mut limitations = Vec::new();
+        let literal_sections =
+            collect_arm_literal_sections(&file, &code_sections, &mut limitations);
+        let mut instructions = vec![
+            test_instruction(0x1000, "cmp", "r0, #1", "Next"),
+            test_instruction(0x1002, "bhi", "0x1030", "ConditionalBranch"),
+            test_instruction(0x1004, "adr", "r1, #0x2000", "Next"),
+            test_instruction(0x1006, "tbb", "[r1, r0]", "IndirectBranch"),
+        ];
+        for instruction in &mut instructions {
+            instruction.size = 2;
+        }
+        let function = DisassembledFunction {
+            name: "thumb_switch".to_owned(),
+            section: ".text".to_owned(),
+            address: 0x1000,
+            range_end: 0x1020,
+            declared_size: Some(0x20),
+            recovered_from: "test_fixture".to_owned(),
+            instructions,
+            basic_blocks: Vec::new(),
+            references: Vec::new(),
+            truncated: false,
+        };
+        let candidates = collect_jump_table_candidates(
+            &file,
+            &[function],
+            &code_sections,
+            &literal_sections,
+        );
+        let candidate = candidates.iter()
+            .find(|candidate| candidate.instruction_address == 0x1006)
+            .expect("register-based Thumb TBB candidate");
+        assert_eq!(candidate.table_address, Some(0x2000));
+        assert_eq!(candidate.base_register.as_deref(), Some("r1"));
+        assert_eq!(candidate.index_register, "r0");
+        assert_eq!(candidate.entry_size, 1);
+        assert_eq!(candidate.entries.len(), 2);
+        assert_eq!(candidate.entries[0].target_address, 0x100a);
+        assert_eq!(candidate.entries[1].target_address, 0x100c);
+        assert_eq!(candidate.resolution, "resolved_entries");
+        assert!(limitations.is_empty());
+    }
+
+    #[test]
+    fn resolves_thumb_tbb_table_with_register_base_recovered_from_adr() {
+        let code = [0u8; 0x40];
+        let mut instructions = std::collections::BTreeMap::new();
+        let mut adr = test_instruction(0x1000, "adr", "r2, #0x2000", "Next");
+        adr.size = 2;
+        instructions.insert(adr.address, adr);
+        let table_address = resolve_arm_register_value(
+            &instructions,
+            0x1002,
+            "r2",
+            &[(0x2000, &[1u8, 2u8])],
+            true,
+            0,
+        );
+        assert_eq!(table_address, Some(0x2000));
+        let code_sections = vec![(".text".to_owned(), 0x1000, code.as_slice())];
+        let entries = resolve_thumb_table_branch(
+            &[(0x2000, &[1u8, 2u8])],
+            &code_sections,
+            table_address.unwrap(),
+            0x100c,
+            1,
+            2,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].target_address, 0x100e);
+        assert_eq!(entries[1].target_address, 0x1010);
     }
 
     #[test]

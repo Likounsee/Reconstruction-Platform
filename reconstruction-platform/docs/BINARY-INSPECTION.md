@@ -77,3 +77,6 @@ Two bounded A32 forms are recognized: `LDR pc, [pc, Rn, LSL #2]` tables of absol
 
 
 A32 also supports indexed absolute-word tables of the form `LDR pc, [Rn, Rm, LSL #2]` when the base register can be recovered statically from bounded predecessor dataflow. The table base is read from the bounded executable/data/read-only-data views, while every loaded pointer is still validated against executable sections. Runtime-dependent base registers and missing index bounds remain unresolved.
+
+
+Thumb `TBB` and `TBH` table recovery supports both `PC` and statically recovered general-purpose base registers. The table bytes may reside in executable code or bounded data/read-only-data sections; branch destinations remain relative to the instruction's architectural Thumb PC (`instruction + 4`). `TBH` accepts only its architectural `LSL #1` form, and both forms require a nearby explicit unsigned index bound.
