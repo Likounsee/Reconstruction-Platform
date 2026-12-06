@@ -2538,10 +2538,11 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         let mut nested_prefab_candidate_count = 0usize;
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
             let candidates = build_unity_nested_prefab_candidates(prefab, &graph.prefab_instances);
-            nested_prefab_candidate_count += candidates.len();
+            let candidate_count = candidates.len();
+            nested_prefab_candidate_count += candidate_count;
             exported["nested_prefab_candidates"] = serde_json::Value::Array(candidates);
             exported["nested_prefab_analysis"] = serde_json::json!({
-                "candidate_count": exported["nested_prefab_candidates"].as_array().map_or(0, Vec::len),
+                "candidate_count": candidate_count,
                 "ownership_verified": false,
                 "materialized": false
             });
