@@ -2415,9 +2415,9 @@ fn build_unity_nested_prefab_candidates(
         })
         .filter(|candidate| seen.insert((normalize(&candidate.file_path), candidate.path_id)))
         .map(|candidate| serde_json::json!({
-            "prefab_instance": {"file_path": candidate.file_path, "path_id": candidate.path_id},
-            "source_prefab": candidate.source_prefab,
-            "transform_parent": candidate.transform_parent,
+            "prefab_instance": {"file_path": &candidate.file_path, "path_id": candidate.path_id},
+            "source_prefab": &candidate.source_prefab,
+            "transform_parent": &candidate.transform_parent,
             "relationship": "same_source_asset_file_candidate",
             "ownership_verified": false,
             "materialized": false,
