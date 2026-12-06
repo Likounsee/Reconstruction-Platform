@@ -2161,6 +2161,48 @@ fn reconcile_unity_scene_transform_hierarchy(
         }
     }
 
+    // Detect cycles in the reconciled parent graph without recursion.
+    let mut globally_seen = BTreeSet::new();
+    let mut cyclic_transforms = BTreeSet::new();
+    for start in parent_edges.keys() {
+        if globally_seen.contains(start) { continue; }
+        let mut path = Vec::new();
+        let mut local = BTreeMap::<(String, i64), usize>::new();
+        let mut cursor = start.clone();
+        loop {
+            if let Some(&cycle_start) = local.get(&cursor) {
+                let cycle_nodes = path[cycle_start..].to_vec();
+                cyclic_transforms.extend(cycle_nodes.iter().cloned());
+                let cycle = cycle_nodes.iter().map(|(file, id)| {
+                    serde_json::json!({"file_path": file, "path_id": id})
+                }).collect::<Vec<_>>();
+                warnings.push(serde_json::json!({"kind": "transform_parent_cycle", "transforms": cycle}));
+                break;
+            }
+            if globally_seen.contains(&cursor) { break; }
+            local.insert(cursor.clone(), path.len());
+            path.push(cursor.clone());
+            let Some(parent) = parent_edges.get(&cursor) else { break };
+            cursor = parent.clone();
+        }
+        globally_seen.extend(path);
+    }
+
+    // Never materialize parent/child edges that participate in a cycle.
+    // Keep the serialized parent PPtrs as evidence, but omit cyclic edges from
+    // the reconstructed child lists and expose the cycle in diagnostics.
+    links.retain(|(child, _)| !cyclic_transforms.contains(child));
+    for object in game_objects.iter_mut() {
+        if let Some(children) = object["transform"]["children"].as_array_mut() {
+            children.retain(|child| {
+                let (Some(file), Some(path_id)) = (
+                    child["file_path"].as_str(), child["path_id"].as_i64()
+                ) else { return true };
+                !cyclic_transforms.contains(&key(file, path_id))
+            });
+        }
+    }
+
     for (child_key, parent_key) in &links {
         let Some(&parent_index) = unique_owners.get(parent_key) else { continue };
         let Some(&child_index) = unique_owners.get(child_key) else { continue };
@@ -2184,36 +2226,13 @@ fn reconcile_unity_scene_transform_hierarchy(
         }
     }
 
-    // Detect cycles in the reconciled parent graph without recursion.
-    let mut globally_seen = BTreeSet::new();
-    for start in parent_edges.keys() {
-        if globally_seen.contains(start) { continue; }
-        let mut path = Vec::new();
-        let mut local = BTreeMap::<(String, i64), usize>::new();
-        let mut cursor = start.clone();
-        loop {
-            if let Some(&cycle_start) = local.get(&cursor) {
-                let cycle = path[cycle_start..].iter().map(|(file, id)| {
-                    serde_json::json!({"file_path": file, "path_id": id})
-                }).collect::<Vec<_>>();
-                warnings.push(serde_json::json!({"kind": "transform_parent_cycle", "transforms": cycle}));
-                break;
-            }
-            if globally_seen.contains(&cursor) { break; }
-            local.insert(cursor.clone(), path.len());
-            path.push(cursor.clone());
-            let Some(parent) = parent_edges.get(&cursor) else { break };
-            cursor = parent.clone();
-        }
-        globally_seen.extend(path);
-    }
-
     serde_json::json!({
         "reconciled": true,
         "scene_transform_count": owners.len(),
         "unique_transform_owner_count": unique_owners.len(),
         "ambiguous_transform_owner_count": ambiguous_owners.len(),
         "parent_child_links_rebuilt": links.len(),
+        "cyclic_transform_count": cyclic_transforms.len(),
         "warnings": warnings
     })
 }
