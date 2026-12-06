@@ -4087,6 +4087,48 @@ mod tests {
     }
 
     #[test]
+    fn remaps_nested_prefab_component_pptr_to_the_composed_scene_instance() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {"objects":[
+                {
+                    "instance_object":{"file_path":"assets/character.prefab","path_id":30},
+                    "source_object":{"file_path":"assets/character.prefab","path_id":3},
+                    "class_id":23,
+                    "component_overlay":{"applied_properties":[
+                        {"property_path":"m_Target","object_reference":{"file_path":"assets/character.prefab","path_id":4}}
+                    ]}
+                },
+                {
+                    "instance_object":{"file_path":"assets/character.prefab","path_id":31},
+                    "source_object":{"file_path":"assets/character.prefab","path_id":4},
+                    "class_id":1,
+                    "object_overlay":{"applied_properties":[]}
+                }
+            ]}
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":30},"instance_object":{"file_path":"level0","path_id":300}},
+                {"intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":31},"instance_object":{"file_path":"level0","path_id":301}}
+            ]
+        });
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":200,
+            "components":[{
+                "file_path":"level0","path_id":300,
+                "references":[{"property_path":"m_Target","target_file_path":"assets/character.prefab","target_path_id":4,"target_resolved":true}]
+            }]
+        })];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["reference_overrides_applied"], 1);
+        assert_eq!(report["unresolved_reference_override_count"], 0);
+        assert_eq!(report["reference_overrides_materialized"], true);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_file_path"], "level0");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 301);
+    }
+
+    #[test]
     fn refuses_nested_prefab_scalar_overlay_when_scene_mapping_is_missing() {
         let nested_export = serde_json::json!({
             "instance_snapshot": {"objects":[{
