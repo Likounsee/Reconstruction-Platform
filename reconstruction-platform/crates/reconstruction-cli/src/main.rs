@@ -2544,6 +2544,76 @@ fn build_unity_nested_prefab_candidates(
         .collect()
 }
 
+/// Compose a nested Prefab's source-to-instance mappings through its owning Prefab.
+/// The nested instance lives inside the parent source asset; the parent instance maps
+/// that intermediate object into the concrete scene instance. Every hop must be unique.
+fn compose_unity_nested_prefab_mappings(
+    parent: &reconstruction_analysis::UnityPrefabInstanceNode,
+    nested: &reconstruction_analysis::UnityPrefabInstanceNode,
+    mappings: &[reconstruction_analysis::UnityPrefabObjectMapping],
+) -> serde_json::Value {
+    use std::collections::BTreeMap;
+
+    let key = |reference: &reconstruction_analysis::UnityAssetObjectReference| {
+        (reference.file_path.replace('\\', "/").to_ascii_lowercase(), reference.path_id)
+    };
+    let same_instance = |left: &reconstruction_analysis::UnityAssetObjectReference,
+                         right: &reconstruction_analysis::UnityAssetObjectReference| {
+        key(left) == key(right)
+    };
+    let parent_ref = reconstruction_analysis::UnityAssetObjectReference {
+        file_path: parent.file_path.clone(),
+        path_id: parent.path_id,
+    };
+    let nested_ref = reconstruction_analysis::UnityAssetObjectReference {
+        file_path: nested.file_path.clone(),
+        path_id: nested.path_id,
+    };
+
+    let mut parent_by_source = BTreeMap::<(String, i64), Vec<&reconstruction_analysis::UnityPrefabObjectMapping>>::new();
+    for mapping in mappings.iter().filter(|mapping| same_instance(&mapping.prefab_instance, &parent_ref)) {
+        parent_by_source.entry(key(&mapping.source_object)).or_default().push(mapping);
+    }
+
+    let mut composed = Vec::new();
+    let mut unresolved = Vec::new();
+    for nested_mapping in mappings.iter().filter(|mapping| same_instance(&mapping.prefab_instance, &nested_ref)) {
+        match parent_by_source.get(&key(&nested_mapping.instance_object)).map(Vec::as_slice) {
+            Some([parent_mapping]) => composed.push(serde_json::json!({
+                "source_object": nested_mapping.source_object,
+                "intermediate_instance_object": nested_mapping.instance_object,
+                "instance_object": parent_mapping.instance_object,
+                "class_id": nested_mapping.class_id.or(parent_mapping.class_id),
+                "nested_prefab_instance": nested_ref,
+                "parent_prefab_instance": parent_ref
+            })),
+            Some(_) => unresolved.push(serde_json::json!({
+                "source_object": nested_mapping.source_object,
+                "intermediate_instance_object": nested_mapping.instance_object,
+                "reason": "intermediate source object maps to multiple parent instance objects"
+            })),
+            None => unresolved.push(serde_json::json!({
+                "source_object": nested_mapping.source_object,
+                "intermediate_instance_object": nested_mapping.instance_object,
+                "reason": "intermediate source object has no mapping in the parent Prefab instance"
+            })),
+        }
+    }
+
+    let mapping_count = mappings.iter().filter(|mapping| same_instance(&mapping.prefab_instance, &nested_ref)).count();
+    let composed_count = composed.len();
+    serde_json::json!({
+        "format": "unity-nested-prefab-composed-mapping-v1",
+        "mapping_count": mapping_count,
+        "composed_count": composed_count,
+        "unresolved_count": unresolved.len(),
+        "fully_composed": mapping_count > 0 && unresolved.is_empty() && composed_count == mapping_count,
+        "mappings": composed,
+        "unresolved_mappings": unresolved,
+        "materialized": false
+    })
+}
+
 fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
     let mut scene_files = BTreeSet::new();
@@ -2618,6 +2688,9 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                         &graph.prefab_object_mappings
                     );
                     candidate["instance_export_available"] = serde_json::Value::Bool(true);
+                    candidate["composed_instance_mapping"] = compose_unity_nested_prefab_mappings(
+                        prefab, nested, &graph.prefab_object_mappings
+                    );
                 } else {
                     candidate["instance_export_available"] = serde_json::Value::Bool(false);
                 }
@@ -3516,6 +3589,67 @@ mod tests {
         );
         assert_eq!(ambiguous[0]["ownership_verified"], false);
         assert!(ambiguous[0]["ownership_path"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn composes_nested_prefab_mappings_through_the_parent_instance_without_guessing() {
+        use reconstruction_analysis::{
+            UnityAssetObjectReference as Ref,
+            UnityPrefabInstanceNode as Prefab,
+            UnityPrefabObjectMapping as Mapping,
+        };
+
+        let parent = Prefab {
+            file_path: "level0".into(), path_id: 100,
+            source_prefab: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 1 }),
+            transform_parent: None, modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: Vec::new(), removed_components: Vec::new(),
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+        };
+        let nested = Prefab {
+            file_path: "assets/character.prefab".into(), path_id: 200,
+            source_prefab: Some(Ref { file_path: "assets/weapon.prefab".into(), path_id: 7 }),
+            transform_parent: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 30 }),
+            modifications: Vec::new(), added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
+            unresolved_references: Vec::new(),
+        };
+        let mappings = vec![
+            Mapping {
+                instance_object: Ref { file_path: "level0".into(), path_id: 300 },
+                source_object: Ref { file_path: "assets/character.prefab".into(), path_id: 30 },
+                prefab_instance: Ref { file_path: "level0".into(), path_id: 100 },
+                class_id: Some(1),
+            },
+            Mapping {
+                instance_object: Ref { file_path: "assets/character.prefab".into(), path_id: 30 },
+                source_object: Ref { file_path: "assets/weapon.prefab".into(), path_id: 7 },
+                prefab_instance: Ref { file_path: "assets/character.prefab".into(), path_id: 200 },
+                class_id: Some(1),
+            },
+        ];
+
+        let composed = compose_unity_nested_prefab_mappings(&parent, &nested, &mappings);
+        assert_eq!(composed["mapping_count"], 1);
+        assert_eq!(composed["composed_count"], 1);
+        assert_eq!(composed["unresolved_count"], 0);
+        assert_eq!(composed["fully_composed"], true);
+        assert_eq!(composed["mappings"][0]["source_object"]["path_id"], 7);
+        assert_eq!(composed["mappings"][0]["intermediate_instance_object"]["path_id"], 30);
+        assert_eq!(composed["mappings"][0]["instance_object"]["path_id"], 300);
+        assert_eq!(composed["materialized"], false);
+
+        let ambiguous = vec![
+            mappings[0].clone(),
+            mappings[0].clone(),
+            mappings[1].clone(),
+        ];
+        let ambiguous_result = compose_unity_nested_prefab_mappings(&parent, &nested, &ambiguous);
+        assert_eq!(ambiguous_result["fully_composed"], false);
+        assert_eq!(ambiguous_result["composed_count"], 0);
+        assert_eq!(ambiguous_result["unresolved_count"], 1);
+        assert!(ambiguous_result["unresolved_mappings"][0]["reason"]
+            .as_str().unwrap().contains("multiple"));
     }
 
     #[test]
