@@ -2699,9 +2699,9 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                         .as_u64().unwrap_or_default() as usize;
                     nested_prefab_mapping_unresolved_count += composition["unresolved_count"]
                         .as_u64().unwrap_or_default() as usize;
-                    nested_prefab_mapping_fully_composed_count += usize::from(
-                        composition["fully_composed"] == true
-                    );
+                    if composition["fully_composed"] == true {
+                        nested_prefab_mapping_fully_composed_count += 1;
+                    }
                 } else {
                     candidate["instance_export_available"] = serde_json::Value::Bool(false);
                 }
