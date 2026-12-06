@@ -2609,8 +2609,8 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 if candidate["ownership_verified"] != true { continue; }
                 if let Some(nested) = graph.prefab_instances.iter().find(|nested| {
                     nested.path_id == path_id
-                        && nested.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
-                            &file_path.replace('\\\\', "/")
+                        && nested.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                            &file_path.replace('\\', "/")
                         )
                 }) {
                     candidate["instance_export"] = build_unity_prefab_instance_export(
