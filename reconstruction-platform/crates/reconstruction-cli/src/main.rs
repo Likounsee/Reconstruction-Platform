@@ -3303,7 +3303,7 @@ mod tests {
                 "transform": {
                     "path_id": 11,
                     "parent": {"file_path": "level0", "path_id": 10},
-                    "children": []
+                    "children": [{"file_path": "level0", "path_id": 10}]
                 }
             }),
             serde_json::json!({
@@ -3321,6 +3321,8 @@ mod tests {
         // The ambiguous parent must not receive an invented child link.
         assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
         assert!(objects[2]["transform"]["children"].as_array().unwrap().is_empty());
+        // References to ambiguous Transforms are retained rather than guessed away.
+        assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 10);
         // The original child reference is stale only when ownership is unique;
         // it was removed because Transform 11 is uniquely represented, while
         // the parent edge to ambiguous Transform 10 was deliberately not rebuilt.
