@@ -2036,7 +2036,7 @@ fn reconcile_unity_scene_transform_hierarchy(
     use std::collections::{BTreeMap, BTreeSet};
 
     let key = |file_path: &str, path_id: i64| {
-        (file_path.replace('\\\\', "/").to_ascii_lowercase(), path_id)
+        (file_path.replace('\\', "/").to_ascii_lowercase(), path_id)
     };
     // A Transform should have exactly one GameObject owner. Keep all owners
     // until uniqueness is established; silently overwriting duplicates makes
