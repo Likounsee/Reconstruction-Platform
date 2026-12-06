@@ -4124,6 +4124,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                         level["materialization"]["unresolved_target_count"].as_u64().unwrap_or_default() == 0
                             && level["materialization"]["unresolved_reference_override_count"].as_u64().unwrap_or_default() == 0
                             && level["materialization"]["unresolved_operation_count"].as_u64().unwrap_or_default() == 0
+                            && level["unapplied_override_count"].as_u64().unwrap_or_default() == 0
                     }),
                 "override_precedence":"base_to_derived_then_scene_instance"
             });
