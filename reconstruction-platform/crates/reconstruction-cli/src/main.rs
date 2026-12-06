@@ -2031,7 +2031,7 @@ fn apply_unity_transform_override(
 /// parent pointer is authoritative; child arrays are rebuilt for transforms
 /// represented in this scene while references to external files are preserved.
 fn reconcile_unity_scene_transform_hierarchy(
-    game_objects: &mut [serde_json::Value],
+    game_objects: &mut Vec<serde_json::Value>,
 ) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -2927,11 +2927,119 @@ fn materialize_unity_nested_prefab_overlays(
         }
     }
 
+    // Remove only operations whose targets map uniquely into the scene.
+    // Removing a GameObject also removes its owned Transform/components and
+    // descendants, then prunes stale child references from surviving parents.
+    let mut removed_components_materialized = 0usize;
+    let mut removed_game_objects_materialized = 0usize;
+    let mut unresolved_operations = Vec::new();
+    let map_operation_target = |target: &serde_json::Value| -> Option<(String, i64)> {
+        let target_key = key(target)?;
+        if intermediate_to_scene.contains_key(&target_key) {
+            Some(target_key)
+        } else {
+            source_to_intermediate.get(&target_key).cloned()
+        }
+    };
     let operations = &nested_export["instance_snapshot"];
+    for operation in operations["removed_components"].as_array().into_iter().flatten() {
+        if operation["resolved"] != true {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":"source operation target was not resolved"}));
+            continue;
+        }
+        let Some(intermediate) = map_operation_target(&operation["target"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":"removed component has no composed scene mapping"}));
+            continue;
+        };
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate) else {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":"removed component mapping does not reach a scene object"}));
+            continue;
+        };
+        let mut matches = Vec::new();
+        for (owner_index, object) in game_objects.iter().enumerate() {
+            for (component_index, component) in object["components"].as_array().into_iter().flatten().enumerate() {
+                if key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(scene_key) {
+                    matches.push((owner_index, component_index));
+                }
+            }
+        }
+        if matches.len() != 1 {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":if matches.is_empty() {"mapped component is absent from scene"} else {"mapped component occurs more than once in scene"}}));
+            continue;
+        }
+        let (owner_index, component_index) = matches[0];
+        if let Some(components) = game_objects[owner_index]["components"].as_array_mut() {
+            components.remove(component_index);
+            removed_components_materialized += 1;
+        }
+    }
+
+    let mut removed_game_object_keys = BTreeSet::<(String, i64)>::new();
+    let mut removed_transform_keys = BTreeSet::<(String, i64)>::new();
+    for operation in operations["removed_game_objects"].as_array().into_iter().flatten() {
+        if operation["resolved"] != true {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":"source operation target was not resolved"}));
+            continue;
+        }
+        let Some(intermediate) = map_operation_target(&operation["target"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":"removed GameObject has no composed scene mapping"}));
+            continue;
+        };
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate) else {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":"removed GameObject mapping does not reach a scene object"}));
+            continue;
+        };
+        let matches = game_objects.iter().filter(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(scene_key)
+        }).count();
+        if matches != 1 {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":if matches == 0 {"mapped GameObject is absent from scene"} else {"mapped GameObject occurs more than once in scene"}}));
+            continue;
+        }
+        removed_game_object_keys.insert(scene_key.clone());
+    }
+
+    for scene_key in removed_game_object_keys.clone() {
+        if let Some(object) = game_objects.iter().find(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(&scene_key)
+        }) {
+            if let Some(transform_key) = key(&object["transform"]) {
+                removed_transform_keys.insert(transform_key);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for object in game_objects.iter() {
+            let Some(object_key) = key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})) else { continue };
+            if removed_game_object_keys.contains(&object_key) { continue; }
+            let parent = key(&object["transform"]["parent"]);
+            if parent.as_ref().is_some_and(|parent_key| removed_transform_keys.contains(parent_key)) {
+                removed_game_object_keys.insert(object_key);
+                if let Some(transform_key) = key(&object["transform"]) {
+                    changed |= removed_transform_keys.insert(transform_key);
+                }
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    removed_game_objects_materialized = removed_game_object_keys.len();
+    if !removed_game_object_keys.is_empty() {
+        for object in game_objects.iter_mut() {
+            if let Some(children) = object["transform"]["children"].as_array_mut() {
+                children.retain(|child| key(child).is_none_or(|child| !removed_transform_keys.contains(&child)));
+            }
+        }
+        game_objects.retain(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]}))
+                .is_none_or(|object_key| !removed_game_object_keys.contains(&object_key))
+        });
+    }
+
     unsupported_operations += operations["added_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
     unsupported_operations += operations["added_components"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
-    unsupported_operations += operations["removed_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
-    unsupported_operations += operations["removed_components"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
+    unsupported_operations += unresolved_operations.len();
 
     serde_json::json!({
         "attempted": true,
@@ -2944,6 +3052,10 @@ fn materialize_unity_nested_prefab_overlays(
         "reference_overrides_applied": applied_reference_overrides,
         "unresolved_reference_override_count": unresolved_reference_overrides.len(),
         "unresolved_reference_overrides": unresolved_reference_overrides,
+        "removed_game_objects_materialized": removed_game_objects_materialized,
+        "removed_components_materialized": removed_components_materialized,
+        "unresolved_operation_count": unresolved_operations.len(),
+        "unresolved_operations": unresolved_operations,
         "unmaterialized_add_remove_operation_count": unsupported_operations,
         "scalar_overlays_materialized": unresolved_targets.is_empty() && unsupported_reference_overrides == 0,
         "reference_overrides_materialized": unresolved_reference_overrides.is_empty(),
