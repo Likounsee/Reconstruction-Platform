@@ -4641,7 +4641,9 @@ mod tests {
             file_path: "assets/character.prefab".into(), path_id: 200,
             source_prefab: Some(Ref { file_path: "assets/weapon.prefab".into(), path_id: 7 }),
             transform_parent: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 30 }),
-            modifications: Vec::new(), added_components: Vec::new(), added_game_objects: Vec::new(),
+            modifications: Vec::new(),
+            added_components: vec![Ref { file_path: "assets/character.prefab".into(), path_id: 41 }],
+            added_game_objects: vec![Ref { file_path: "assets/character.prefab".into(), path_id: 40 }],
             removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
@@ -4658,12 +4660,29 @@ mod tests {
                 prefab_instance: Ref { file_path: "assets/character.prefab".into(), path_id: 200 },
                 class_id: Some(1),
             },
+            Mapping {
+                instance_object: Ref { file_path: "level0".into(), path_id: 400 },
+                source_object: Ref { file_path: "assets/character.prefab".into(), path_id: 40 },
+                prefab_instance: Ref { file_path: "level0".into(), path_id: 100 },
+                class_id: Some(1),
+            },
+            Mapping {
+                instance_object: Ref { file_path: "level0".into(), path_id: 401 },
+                source_object: Ref { file_path: "assets/character.prefab".into(), path_id: 41 },
+                prefab_instance: Ref { file_path: "level0".into(), path_id: 100 },
+                class_id: Some(23),
+            },
         ];
 
         let composed = compose_unity_nested_prefab_mappings(&parent, &nested, &mappings);
         assert_eq!(composed["mapping_count"], 1);
-        assert_eq!(composed["composed_count"], 1);
+        assert_eq!(composed["composed_count"], 3);
         assert_eq!(composed["unresolved_count"], 0);
+        assert_eq!(composed["operation_mapping_count"], 2);
+        assert_eq!(composed["unresolved_operation_mapping_count"], 0);
+        assert_eq!(composed["mappings"][1]["mapping_kind"], "nested_added_operation");
+        assert_eq!(composed["mappings"][1]["instance_object"]["path_id"], 400);
+        assert_eq!(composed["mappings"][2]["instance_object"]["path_id"], 401);
         assert_eq!(composed["fully_composed"], true);
         assert_eq!(composed["mappings"][0]["source_object"]["path_id"], 7);
         assert_eq!(composed["mappings"][0]["intermediate_instance_object"]["path_id"], 30);
@@ -4677,7 +4696,7 @@ mod tests {
         ];
         let ambiguous_result = compose_unity_nested_prefab_mappings(&parent, &nested, &ambiguous);
         assert_eq!(ambiguous_result["fully_composed"], false);
-        assert_eq!(ambiguous_result["composed_count"], 0);
+        assert_eq!(ambiguous_result["composed_count"], 2);
         assert_eq!(ambiguous_result["unresolved_count"], 1);
         assert!(ambiguous_result["unresolved_mappings"][0]["reason"]
             .as_str().unwrap().contains("multiple"));
