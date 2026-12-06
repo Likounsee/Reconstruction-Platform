@@ -5052,6 +5052,54 @@ mod tests {
     }
 
     #[test]
+    fn applies_variant_overrides_in_base_to_derived_precedence() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":900,
+            "name":"Original","layer":0,"tag":"Untagged","active":true,
+            "components":[],
+            "transform":{"file_path":"level0","path_id":901,"local_position":[0.0,0.0,0.0],
+                "local_scale":[1.0,1.0,1.0],"local_rotation":[0.0,0.0,0.0,1.0],
+                "parent":null,"children":[]}
+        })];
+        let make_export = |asset: &str, instance_id: i64, source_id: i64, value: &str| {
+            serde_json::json!({
+                "instance_snapshot":{
+                    "objects":[{
+                        "source_object":{"file_path":asset,"path_id":source_id},
+                        "instance_object":{"file_path":asset,"path_id":instance_id},
+                        "class_id":1,
+                        "object_overlay":{"applied_properties":[{
+                            "property_path":"m_Name","value":{"String":value}
+                        }]}
+                    }]
+                }
+            })
+        };
+        let make_mapping = |asset: &str, instance_id: i64| serde_json::json!({
+            "mappings":[{
+                "intermediate_instance_object":{"file_path":asset,"path_id":instance_id},
+                "instance_object":{"file_path":"level0","path_id":900}
+            }]
+        });
+
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &make_export("Assets/Middle.prefab",70,7,"Base override"),
+            &make_mapping("Assets/Middle.prefab",70),
+            &mut scene
+        );
+        assert_eq!(base_report["object_and_transform_overlays_applied"],1);
+        assert_eq!(scene[0]["name"],"Base override");
+
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &make_export("Assets/Derived.prefab",700,70,"Derived override"),
+            &make_mapping("Assets/Derived.prefab",700),
+            &mut scene
+        );
+        assert_eq!(derived_report["object_and_transform_overlays_applied"],1);
+        assert_eq!(scene[0]["name"],"Derived override");
+    }
+
+    #[test]
     fn composes_variant_level_mappings_through_derived_variants_into_scene() {
         use reconstruction_analysis::{
             UnityAssetObjectReference as Ref,
