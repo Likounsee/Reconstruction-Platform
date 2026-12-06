@@ -4547,6 +4547,59 @@ mod tests {
     }
 
     #[test]
+    fn materializes_nested_prefab_added_game_objects_and_components_with_unique_mappings() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "added_game_objects": [{
+                    "target":{"file_path":"assets/parent.prefab","path_id":50},
+                    "resolved":true,
+                    "game_object":{
+                        "file_path":"assets/parent.prefab","path_id":50,
+                        "name":"Nested addition","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"assets/parent.prefab","path_id":51},
+                        "local_position":[1.0,2.0,3.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":null,"children":[],"components":[]
+                    }
+                }],
+                "added_components": [{
+                    "target":{"file_path":"assets/parent.prefab","path_id":61},
+                    "resolved":true,
+                    "component":{
+                        "file_path":"assets/parent.prefab","path_id":61,
+                        "owner":{"file_path":"assets/parent.prefab","path_id":50},
+                        "kind":"MeshRenderer","enabled":true,"properties":[],"references":[]
+                    }
+                }],
+                "removed_game_objects":[],
+                "removed_components":[]
+            }
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":50},"instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":51},"instance_object":{"file_path":"level0","path_id":501}},
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":61},"instance_object":{"file_path":"level0","path_id":601}}
+            ]
+        });
+        let mut scene = Vec::new();
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["added_game_objects_materialized"], 1);
+        assert_eq!(report["added_components_materialized"], 1);
+        assert_eq!(report["unresolved_operation_count"], 0);
+        assert_eq!(report["unmaterialized_add_remove_operation_count"], 0);
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 500);
+        assert_eq!(scene[0]["name"], "Nested addition");
+        assert_eq!(scene[0]["transform"]["path_id"], 501);
+        assert_eq!(scene[0]["components"][0]["path_id"], 601);
+        assert_eq!(scene[0]["components"][0]["owner"]["path_id"], 500);
+    }
+
+    #[test]
     fn refuses_nested_prefab_scalar_overlay_when_scene_mapping_is_missing() {
         let nested_export = serde_json::json!({
             "instance_snapshot": {"objects":[{
