@@ -3399,7 +3399,9 @@ mod tests {
         assert_eq!(candidates[0]["ownership_verified"], false);
         assert_eq!(candidates[0]["materialized"], false);
 
-        let without_source = build_unity_nested_prefab_candidates(&nested, &[nested]);
+        let mut no_source = nested.clone();
+        no_source.source_prefab = None;
+        let without_source = build_unity_nested_prefab_candidates(&no_source, &[no_source.clone()]);
         assert!(without_source.is_empty());
     }
 
