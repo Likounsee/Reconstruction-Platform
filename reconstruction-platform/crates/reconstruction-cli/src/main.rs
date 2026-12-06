@@ -2614,6 +2614,219 @@ fn compose_unity_nested_prefab_mappings(
     })
 }
 
+/// Apply scalar overrides from a nested Prefab snapshot to its uniquely composed
+/// scene objects. PPtr rewrites and add/remove operations are deliberately kept
+/// unresolved until their targets can be mapped without crossing instance boundaries.
+fn materialize_unity_nested_prefab_overlays(
+    nested_export: &serde_json::Value,
+    composed_mapping: &serde_json::Value,
+    game_objects: &mut [serde_json::Value],
+) -> serde_json::Value {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let key = |reference: &serde_json::Value| -> Option<(String, i64)> {
+        Some((
+            reference["file_path"].as_str()?.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(),
+            reference["path_id"].as_i64()?,
+        ))
+    };
+    let scalar = |value: &serde_json::Value| -> Option<serde_json::Value> {
+        let object = value.as_object()?;
+        ["String", "Signed", "Unsigned", "Float", "Bool"]
+            .iter()
+            .find_map(|name| object.get(*name).cloned())
+    };
+    let mut intermediate_to_scene = BTreeMap::<(String, i64), (String, i64)>::new();
+    let mut duplicate_intermediates = BTreeSet::new();
+    for mapping in composed_mapping["mappings"].as_array().into_iter().flatten() {
+        let (Some(intermediate), Some(scene)) = (
+            key(&mapping["intermediate_instance_object"]),
+            key(&mapping["instance_object"]),
+        ) else { continue };
+        if intermediate_to_scene.insert(intermediate.clone(), scene).is_some() {
+            duplicate_intermediates.insert(intermediate);
+        }
+    }
+
+    let mut applied_object_overrides = 0usize;
+    let mut applied_component_overrides = 0usize;
+    let mut unresolved_targets = Vec::new();
+    let mut unsupported_reference_overrides = 0usize;
+    let mut unsupported_operations = 0usize;
+
+    for entry in nested_export["instance_snapshot"]["objects"].as_array().into_iter().flatten() {
+        let Some(intermediate_key) = key(&entry["instance_object"]) else {
+            unresolved_targets.push(serde_json::json!({"entry": entry, "reason": "snapshot object has an invalid instance reference"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&intermediate_key) {
+            unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "reason": "intermediate object has multiple composed scene mappings"}));
+            continue;
+        }
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate_key) else {
+            unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "reason": "snapshot object has no composed scene mapping"}));
+            continue;
+        };
+        let matching_objects = game_objects.iter().enumerate().filter(|(_, object)| {
+            key(&serde_json::json!({"file_path": object["file_path"], "path_id": object["path_id"]})).as_ref() == Some(scene_key)
+        }).map(|(index, _)| index).collect::<Vec<_>>();
+        let class_id = entry["class_id"].as_i64().unwrap_or_default();
+
+        if class_id == 1 {
+            if matching_objects.len() != 1 {
+                unresolved_targets.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "scene_object": scene_key,
+                    "reason": if matching_objects.is_empty() { "composed GameObject is absent from the scene" } else { "composed GameObject has multiple scene owners" }
+                }));
+                continue;
+            }
+            let game_object = &mut game_objects[matching_objects[0]];
+            let applied = entry["object_overlay"]["applied_properties"].as_array().cloned().unwrap_or_default();
+            for property in applied {
+                let Some(path) = property["property_path"].as_str() else { continue };
+                let Some(value) = property.get("value").and_then(scalar) else {
+                    if property.get("object_reference").is_some() { unsupported_reference_overrides += 1; }
+                    continue;
+                };
+                let field = match (path, value) {
+                    ("m_Name", value) if value.is_string() => Some(("name", value)),
+                    ("m_Layer", value) if value.is_i64() || value.is_u64() => Some(("layer", value)),
+                    ("m_TagString", value) if value.is_string() => Some(("tag", value)),
+                    ("m_IsActive", value) if value.is_boolean() => Some(("active", value)),
+                    _ => None,
+                };
+                if let Some((field, value)) = field {
+                    game_object[field] = value;
+                    applied_object_overrides += 1;
+                } else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "unsupported nested GameObject scalar override"}));
+                }
+            }
+        } else if class_id == 4 {
+            let owners = game_objects.iter_mut().filter(|object| {
+                key(&serde_json::json!({
+                    "file_path": object["transform"]["file_path"].as_str().unwrap_or(object["file_path"].as_str().unwrap_or("")),
+                    "path_id": object["transform"]["path_id"]
+                })).as_ref() == Some(scene_key)
+            }).collect::<Vec<_>>();
+            if owners.len() != 1 {
+                unresolved_targets.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "scene_transform": scene_key,
+                    "reason": if owners.is_empty() { "composed Transform has no scene GameObject owner" } else { "composed Transform has multiple scene GameObject owners" }
+                }));
+                continue;
+            }
+            let owner = owners.into_iter().next().unwrap();
+            let applied = entry["object_overlay"]["applied_properties"].as_array().cloned().unwrap_or_default();
+            for property in applied {
+                let Some(path) = property["property_path"].as_str() else { continue };
+                let Some(value) = property.get("value").and_then(scalar) else {
+                    if property.get("object_reference").is_some() { unsupported_reference_overrides += 1; }
+                    continue;
+                };
+                let Some((field, axis)) = path.split_once('.') else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "unsupported nested Transform property path"}));
+                    continue;
+                };
+                let (json_field, index) = match (field, axis) {
+                    ("m_LocalPosition", "x") => ("local_position", 0),
+                    ("m_LocalPosition", "y") => ("local_position", 1),
+                    ("m_LocalPosition", "z") => ("local_position", 2),
+                    ("m_LocalScale", "x") => ("local_scale", 0),
+                    ("m_LocalScale", "y") => ("local_scale", 1),
+                    ("m_LocalScale", "z") => ("local_scale", 2),
+                    ("m_LocalRotation", "x") => ("local_rotation", 0),
+                    ("m_LocalRotation", "y") => ("local_rotation", 1),
+                    ("m_LocalRotation", "z") => ("local_rotation", 2),
+                    ("m_LocalRotation", "w") => ("local_rotation", 3),
+                    _ => {
+                        unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "unsupported nested Transform scalar override"}));
+                        continue;
+                    }
+                };
+                let Some(number) = value.as_f64() else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "nested Transform override is not numeric"}));
+                    continue;
+                };
+                if let Some(slot) = owner["transform"][json_field].as_array_mut().and_then(|values| values.get_mut(index)) {
+                    *slot = serde_json::json!(number);
+                    applied_object_overrides += 1;
+                } else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "scene Transform component is missing the target channel"}));
+                }
+            }
+        } else {
+            let mut matching_components = Vec::new();
+            for (owner_index, object) in game_objects.iter().enumerate() {
+                for (component_index, component) in object["components"].as_array().into_iter().flatten().enumerate() {
+                    if key(&serde_json::json!({"file_path": component["file_path"], "path_id": component["path_id"]})).as_ref() == Some(scene_key) {
+                        matching_components.push((owner_index, component_index));
+                    }
+                }
+            }
+            if matching_components.len() != 1 {
+                unresolved_targets.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "scene_component": scene_key,
+                    "reason": if matching_components.is_empty() { "composed component is absent from the scene" } else { "composed component appears more than once in the scene" }
+                }));
+                continue;
+            }
+            let (owner_index, component_index) = matching_components[0];
+            let applied = entry["component_overlay"]["applied_properties"].as_array().cloned().unwrap_or_default();
+            let component = &mut game_objects[owner_index]["components"][component_index];
+            for property in applied {
+                let Some(path) = property["property_path"].as_str() else { continue };
+                let Some(value) = property.get("value").and_then(scalar) else {
+                    if property.get("object_reference").is_some() { unsupported_reference_overrides += 1; }
+                    continue;
+                };
+                if let Some(properties) = component["properties"].as_array_mut() {
+                    if let Some(existing) = properties.iter_mut().find(|value| value["property_path"].as_str() == Some(path)) {
+                        existing["value"] = serde_json::to_value(match path {
+                            _ => value.clone()
+                        }).unwrap_or(value.clone());
+                    } else {
+                        properties.push(serde_json::json!({"property_path": path, "value": value}));
+                    }
+                    if path == "m_Enabled" {
+                        if let Some(enabled) = value.as_bool() { component["enabled"] = serde_json::json!(enabled); }
+                    }
+                    applied_component_overrides += 1;
+                } else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "scene component has no decoded property array"}));
+                }
+            }
+        }
+    }
+
+    let operations = &nested_export["instance_snapshot"];
+    unsupported_operations += operations["added_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
+    unsupported_operations += operations["added_components"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
+    unsupported_operations += operations["removed_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
+    unsupported_operations += operations["removed_components"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
+
+    serde_json::json!({
+        "attempted": true,
+        "scalar_overlays_applied": applied_object_overrides + applied_component_overrides,
+        "object_and_transform_overlays_applied": applied_object_overrides,
+        "component_overlays_applied": applied_component_overrides,
+        "unresolved_target_count": unresolved_targets.len(),
+        "unresolved_targets": unresolved_targets,
+        "unsupported_reference_override_count": unsupported_reference_overrides,
+        "unmaterialized_add_remove_operation_count": unsupported_operations,
+        "overlays_materialized": unresolved_targets.is_empty(),
+        "fully_materialized": false,
+        "remaining_work": [
+            "remap nested Prefab PPtr overrides through parent and nested instance mappings",
+            "materialize nested Prefab additions and removals in the scene hierarchy",
+            "recursively compose deeper nested Prefab instances and variants"
+        ]
+    })
+}
+
 fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
     let mut scene_files = BTreeSet::new();
@@ -2922,6 +3135,34 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }
         }
 
+        // Apply only nested Prefab scalar overlays whose source-to-scene mapping
+        // is complete. PPtr and add/remove operations remain explicit until their
+        // references can be translated across both instance boundaries.
+        let mut nested_prefab_materialization_reports = Vec::new();
+        let mut nested_prefab_scalar_overlay_count = 0usize;
+        for prefab in &mut prefabs {
+            let Some(candidates) = prefab["nested_prefab_candidates"].as_array_mut() else { continue };
+            for candidate in candidates {
+                if candidate["ownership_verified"] != true
+                    || candidate["composed_instance_mapping"]["fully_composed"] != true
+                    || candidate["instance_export_available"] != true
+                {
+                    continue;
+                }
+                let nested_export = candidate["instance_export"].clone();
+                let composed_mapping = candidate["composed_instance_mapping"].clone();
+                let report = materialize_unity_nested_prefab_overlays(
+                    &nested_export, &composed_mapping, &mut game_objects
+                );
+                nested_prefab_scalar_overlay_count += report["scalar_overlays_applied"].as_u64().unwrap_or_default() as usize;
+                candidate["materialization"] = report.clone();
+                nested_prefab_materialization_reports.push(serde_json::json!({
+                    "prefab_instance": candidate["prefab_instance"],
+                    "report": report
+                }));
+            }
+        }
+
         // Remove dangling hierarchy edges left by stripped objects removed from this
         // Prefab instance. References outside this scene remain untouched.
         for game_object in &mut game_objects {
@@ -3099,8 +3340,12 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "nested_prefab_mapping_composed_count": nested_prefab_mapping_composed_count,
                 "nested_prefab_mapping_unresolved_count": nested_prefab_mapping_unresolved_count,
                 "nested_prefab_mapping_fully_composed_count": nested_prefab_mapping_fully_composed_count,
+                "nested_prefab_scalar_overlay_count": nested_prefab_scalar_overlay_count,
+                "nested_prefab_materialization_reports": nested_prefab_materialization_reports,
+                "nested_prefab_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["overlays_materialized"] == true)
+                    && !nested_prefab_materialization_reports.is_empty(),
                 "nested_prefabs_materialized": false,
-                "remaining_work": ["merge fully composed nested Prefab snapshots and overrides into the scene hierarchy", "complete Unity runtime component semantics"]
+                "remaining_work": ["remap nested Prefab PPtr overrides through composed instance mappings", "merge nested Prefab additions and removals into the scene hierarchy", "recursively compose deeper nested Prefabs and variants", "complete Unity runtime component semantics"]
             }
         })
     }).collect::<Vec<_>>();
@@ -3613,6 +3858,84 @@ mod tests {
         );
         assert_eq!(ambiguous[0]["ownership_verified"], false);
         assert!(ambiguous[0]["ownership_path"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn materializes_composed_nested_prefab_scalar_overrides_into_scene_copies() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [
+                    {
+                        "instance_object": {"file_path":"assets/character.prefab","path_id":20},
+                        "class_id": 1,
+                        "object_overlay": {"applied_properties":[
+                            {"property_path":"m_Name","value":{"String":"Nested weapon"}},
+                            {"property_path":"m_IsActive","value":{"Bool":false}}
+                        ]}
+                    },
+                    {
+                        "instance_object": {"file_path":"assets/character.prefab","path_id":21},
+                        "class_id": 4,
+                        "object_overlay": {"applied_properties":[
+                            {"property_path":"m_LocalPosition.x","value":{"Float":12.5}}
+                        ]}
+                    }
+                ],
+                "added_game_objects": [],
+                "added_components": [],
+                "removed_game_objects": [],
+                "removed_components": []
+            }
+        });
+        let composed = serde_json::json!({
+            "fully_composed": true,
+            "mappings": [
+                {
+                    "intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":20},
+                    "instance_object":{"file_path":"level0","path_id":200}
+                },
+                {
+                    "intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":21},
+                    "instance_object":{"file_path":"level0","path_id":201}
+                }
+            ]
+        });
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":200,"name":"Original","active":true,
+            "transform":{"file_path":"level0","path_id":201,"local_position":[0.0,0.0,0.0],
+                "local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]},
+            "components":[]
+        })];
+
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["scalar_overlays_applied"], 3);
+        assert_eq!(report["object_and_transform_overlays_applied"], 3);
+        assert_eq!(report["unresolved_target_count"], 0);
+        assert_eq!(report["overlays_materialized"], true);
+        assert_eq!(report["fully_materialized"], false);
+        assert_eq!(scene[0]["name"], "Nested weapon");
+        assert_eq!(scene[0]["active"], false);
+        assert_eq!(scene[0]["transform"]["local_position"][0], 12.5);
+    }
+
+    #[test]
+    fn refuses_nested_prefab_scalar_overlay_when_scene_mapping_is_missing() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {"objects":[{
+                "instance_object":{"file_path":"assets/character.prefab","path_id":20},
+                "class_id":1,
+                "object_overlay":{"applied_properties":[
+                    {"property_path":"m_Name","value":{"String":"Must not apply"}}
+                ]}
+            }]}
+        });
+        let composed = serde_json::json!({"fully_composed":true,"mappings":[]});
+        let mut scene = vec![serde_json::json!({"file_path":"level0","path_id":200,"name":"Keep"})];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["scalar_overlays_applied"], 0);
+        assert_eq!(report["unresolved_target_count"], 1);
+        assert_eq!(report["overlays_materialized"], false);
+        assert_eq!(scene[0]["name"], "Keep");
     }
 
     #[test]
