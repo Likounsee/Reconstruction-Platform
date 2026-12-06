@@ -3447,6 +3447,11 @@ mod tests {
         objects[2]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":10});
         let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
         assert!(report["warnings"].as_array().unwrap().iter().any(|warning| warning["kind"] == "transform_parent_cycle"));
+        assert_eq!(report["cyclic_transform_count"], 2);
+        // The two cyclic edges are not materialized; the non-cyclic child remains attached.
+        assert_eq!(report["parent_child_links_rebuilt"], 1);
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
+        assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
     }
 
     #[test]
