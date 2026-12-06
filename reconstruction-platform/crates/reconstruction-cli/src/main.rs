@@ -4587,6 +4587,99 @@ mod tests {
     }
 
     #[test]
+    fn composes_three_level_nested_prefab_chain_to_the_concrete_scene() {
+        use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
+        use reconstruction_analysis::UnityAssetObjectReference as Ref;
+        use reconstruction_analysis::UnityGameObjectHierarchyNode as GameObject;
+        use reconstruction_analysis::UnityPrefabObjectMapping as Mapping;
+
+        let root = Prefab {
+            file_path:"level0".into(),path_id:100,
+            source_prefab:Some(Ref{file_path:"assets/character.prefab".into(),path_id:1}),
+            transform_parent:None,modifications:Vec::new(),added_components:Vec::new(),
+            added_game_objects:Vec::new(),removed_components:Vec::new(),
+            removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let middle = Prefab {
+            file_path:"assets/character.prefab".into(),path_id:200,
+            source_prefab:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:2}),
+            transform_parent:Some(Ref{file_path:"assets/character.prefab".into(),path_id:30}),
+            modifications:Vec::new(),added_components:Vec::new(),added_game_objects:Vec::new(),
+            removed_components:Vec::new(),removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let leaf = Prefab {
+            file_path:"assets/weapon.prefab".into(),path_id:300,
+            source_prefab:Some(Ref{file_path:"assets/scope.prefab".into(),path_id:5}),
+            transform_parent:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:40}),
+            modifications:Vec::new(),added_components:Vec::new(),added_game_objects:Vec::new(),
+            removed_components:Vec::new(),removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let game_objects = vec![
+            GameObject {
+                file_path:"assets/character.prefab".into(),path_id:1,
+                transform:Some(Ref{file_path:"assets/character.prefab".into(),path_id:10}),
+                components:Vec::new(),parent:None,children:Vec::new(),name:Some("Character".into()),
+                layer:None,tag:None,active:None,scene_file:None,local_position:None,
+                local_rotation:None,local_scale:None
+            },
+            GameObject {
+                file_path:"assets/character.prefab".into(),path_id:3,
+                transform:Some(Ref{file_path:"assets/character.prefab".into(),path_id:30}),
+                components:Vec::new(),parent:Some(Ref{file_path:"assets/character.prefab".into(),path_id:1}),
+                children:Vec::new(),name:Some("WeaponSocket".into()),layer:None,tag:None,
+                active:None,scene_file:None,local_position:None,local_rotation:None,local_scale:None
+            },
+            GameObject {
+                file_path:"assets/weapon.prefab".into(),path_id:2,
+                transform:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:20}),
+                components:Vec::new(),parent:None,children:Vec::new(),name:Some("Weapon".into()),
+                layer:None,tag:None,active:None,scene_file:None,local_position:None,
+                local_rotation:None,local_scale:None
+            },
+            GameObject {
+                file_path:"assets/weapon.prefab".into(),path_id:4,
+                transform:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:40}),
+                components:Vec::new(),parent:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:2}),
+                children:Vec::new(),name:Some("ScopeSocket".into()),layer:None,tag:None,
+                active:None,scene_file:None,local_position:None,local_rotation:None,local_scale:None
+            }
+        ];
+        let prefabs = vec![root.clone(),middle.clone(),leaf.clone()];
+        let candidates = build_unity_recursive_nested_prefab_candidates(&root,&prefabs,&game_objects);
+        assert_eq!(candidates.len(),2);
+        assert_eq!(candidates[0]["nesting_depth"],1);
+        assert_eq!(candidates[1]["nesting_depth"],2);
+        assert_eq!(candidates[1]["ownership_verified"],true);
+
+        let mappings = vec![
+            Mapping {
+                instance_object:Ref{file_path:"level0".into(),path_id:3000},
+                source_object:Ref{file_path:"assets/character.prefab".into(),path_id:3},
+                prefab_instance:Ref{file_path:"level0".into(),path_id:100},class_id:Some(1)
+            },
+            Mapping {
+                instance_object:Ref{file_path:"assets/character.prefab".into(),path_id:3},
+                source_object:Ref{file_path:"assets/weapon.prefab".into(),path_id:4},
+                prefab_instance:Ref{file_path:"assets/character.prefab".into(),path_id:200},class_id:Some(1)
+            },
+            Mapping {
+                instance_object:Ref{file_path:"assets/weapon.prefab".into(),path_id:4},
+                source_object:Ref{file_path:"assets/scope.prefab".into(),path_id:7},
+                prefab_instance:Ref{file_path:"assets/weapon.prefab".into(),path_id:300},class_id:Some(1)
+            }
+        ];
+        let composed = compose_unity_recursive_nested_prefab_mappings(
+            &root,&leaf,&prefabs,&game_objects,&mappings
+        );
+        assert_eq!(composed["fully_composed"],true);
+        assert_eq!(composed["chain_depth"],2);
+        assert_eq!(composed["mappings"][0]["source_object"]["path_id"],7);
+        assert_eq!(composed["mappings"][0]["intermediate_instance_object"]["path_id"],4);
+        assert_eq!(composed["mappings"][0]["instance_object"]["file_path"],"level0");
+        assert_eq!(composed["mappings"][0]["instance_object"]["path_id"],3000);
+    }
+
+    #[test]
     fn materializes_composed_nested_prefab_scalar_overrides_into_scene_copies() {
         let nested_export = serde_json::json!({
             "instance_snapshot": {
