@@ -2036,31 +2036,54 @@ fn reconcile_unity_scene_transform_hierarchy(
     use std::collections::{BTreeMap, BTreeSet};
 
     let key = |file_path: &str, path_id: i64| {
-        (file_path.replace('\\', "/").to_ascii_lowercase(), path_id)
+        (file_path.replace('\\\\', "/").to_ascii_lowercase(), path_id)
     };
-    let mut owners = BTreeMap::<(String, i64), usize>::new();
+    // A Transform should have exactly one GameObject owner. Keep all owners
+    // until uniqueness is established; silently overwriting duplicates makes
+    // the resulting hierarchy depend on input iteration order.
+    let mut owners = BTreeMap::<(String, i64), Vec<usize>>::new();
     for (index, object) in game_objects.iter().enumerate() {
         if let (Some(file), Some(path_id)) = (
             object["file_path"].as_str(), object["transform"]["path_id"].as_i64()
         ) {
-            owners.insert(key(file, path_id), index);
+            owners.entry(key(file, path_id)).or_default().push(index);
         }
     }
+    let unique_owners = owners.iter()
+        .filter_map(|(transform, indices)| {
+            (indices.len() == 1).then_some((transform.clone(), indices[0]))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let ambiguous_owners = owners.iter()
+        .filter(|(_, indices)| indices.len() > 1)
+        .collect::<Vec<_>>();
+    let mut warnings = ambiguous_owners.iter().map(|((file, path_id), indices)| {
+        serde_json::json!({
+            "kind": "ambiguous_transform_owner",
+            "transform": {"file_path": file, "path_id": path_id},
+            "game_objects": indices.iter().map(|index| {
+                serde_json::json!({
+                    "file_path": game_objects[**index]["file_path"],
+                    "path_id": game_objects[**index]["path_id"]
+                })
+            }).collect::<Vec<_>>()
+        })
+    }).collect::<Vec<_>>();
 
-    // Remove stale in-scene child edges. External references are retained.
+    // Remove stale child edges only when the referenced Transform has one
+    // unambiguous in-scene owner. Ambiguous references are preserved verbatim.
     for object in game_objects.iter_mut() {
         if let Some(children) = object["transform"]["children"].as_array_mut() {
             children.retain(|child| {
                 let (Some(file), Some(path_id)) = (
                     child["file_path"].as_str(), child["path_id"].as_i64()
                 ) else { return true };
-                !owners.contains_key(&key(file, path_id))
+                !unique_owners.contains_key(&key(file, path_id))
             });
         }
     }
 
     let mut parent_edges = BTreeMap::<(String, i64), (String, i64)>::new();
-    let mut warnings = Vec::new();
     let mut links = Vec::new();
     for child in game_objects.iter() {
         let (Some(child_file), Some(child_id), Some(parent_file), Some(parent_id)) = (
@@ -2078,19 +2101,30 @@ fn reconcile_unity_scene_transform_hierarchy(
             }));
             continue;
         }
-        if owners.contains_key(&parent_key) {
+        if owners.get(&child_key).is_some_and(|indices| indices.len() != 1) {
+            // The child Transform itself cannot be represented uniquely.
+            continue;
+        }
+        if owners.get(&parent_key).is_some_and(|indices| indices.len() > 1) {
+            warnings.push(serde_json::json!({
+                "kind": "ambiguous_parent_transform_owner",
+                "child_transform": {"file_path": child_file, "path_id": child_id},
+                "parent_transform": {"file_path": parent_file, "path_id": parent_id}
+            }));
+            continue;
+        }
+        if unique_owners.contains_key(&parent_key) {
             parent_edges.insert(child_key.clone(), parent_key.clone());
             links.push((child_key, parent_key));
         }
     }
 
     for (child_key, parent_key) in &links {
-        let Some(&parent_index) = owners.get(parent_key) else { continue };
-        let Some(child_index) = owners.get(child_key) else { continue };
-        let child_file = game_objects[*child_index]["file_path"].as_str().unwrap_or("").to_owned();
-        let child_id = game_objects[*child_index]["transform"]["path_id"].as_i64().unwrap_or_default();
-        let children = game_objects[parent_index]["transform"]["children"]
-            .as_array_mut();
+        let Some(&parent_index) = unique_owners.get(parent_key) else { continue };
+        let Some(&child_index) = unique_owners.get(child_key) else { continue };
+        let child_file = game_objects[child_index]["file_path"].as_str().unwrap_or("").to_owned();
+        let child_id = game_objects[child_index]["transform"]["path_id"].as_i64().unwrap_or_default();
+        let children = game_objects[parent_index]["transform"]["children"].as_array_mut();
         if let Some(children) = children {
             if !children.iter().any(|entry| {
                 entry["path_id"].as_i64() == Some(child_id)
@@ -2135,6 +2169,8 @@ fn reconcile_unity_scene_transform_hierarchy(
     serde_json::json!({
         "reconciled": true,
         "scene_transform_count": owners.len(),
+        "unique_transform_owner_count": unique_owners.len(),
+        "ambiguous_transform_owner_count": ambiguous_owners.len(),
         "parent_child_links_rebuilt": links.len(),
         "warnings": warnings
     })
@@ -3250,6 +3286,45 @@ mod tests {
         objects[2]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":10});
         let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
         assert!(report["warnings"].as_array().unwrap().iter().any(|warning| warning["kind"] == "transform_parent_cycle"));
+    }
+
+    #[test]
+    fn refuses_to_guess_when_a_transform_has_multiple_game_object_owners() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0", "path_id": 1,
+                "transform": {
+                    "path_id": 10, "parent": null,
+                    "children": [{"file_path": "level0", "path_id": 20}]
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 2,
+                "transform": {
+                    "path_id": 11,
+                    "parent": {"file_path": "level0", "path_id": 10},
+                    "children": []
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 3,
+                "transform": {"path_id": 10, "parent": null, "children": []}
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["unique_transform_owner_count"], 1);
+        assert_eq!(report["ambiguous_transform_owner_count"], 1);
+        let warnings = report["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|warning| warning["kind"] == "ambiguous_transform_owner"));
+        assert!(warnings.iter().any(|warning| warning["kind"] == "ambiguous_parent_transform_owner"));
+        // The ambiguous parent must not receive an invented child link.
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
+        assert!(objects[2]["transform"]["children"].as_array().unwrap().is_empty());
+        // The original child reference is stale only when ownership is unique;
+        // it was removed because Transform 20 is uniquely represented, while
+        // the parent edge to ambiguous Transform 10 was deliberately not rebuilt.
+        assert!(objects[1]["transform"]["parent"]["path_id"] == 10);
     }
 
     #[test]
