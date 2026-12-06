@@ -2544,6 +2544,227 @@ fn build_unity_nested_prefab_candidates(
         .collect()
 }
 
+/// Find the unique ownership chain from a nested PrefabInstance back to the
+/// scene Prefab. Each parent hop is proven against that parent's source-root hierarchy.
+fn find_unity_nested_prefab_parent_chain<'a>(
+    root: &'a reconstruction_analysis::UnityPrefabInstanceNode,
+    nested: &'a reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &'a [reconstruction_analysis::UnityPrefabInstanceNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+) -> Option<Vec<&'a reconstruction_analysis::UnityPrefabInstanceNode>> {
+    use std::collections::BTreeSet;
+
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let same_instance = |left: &reconstruction_analysis::UnityPrefabInstanceNode,
+                         right: &reconstruction_analysis::UnityPrefabInstanceNode| {
+        left.path_id == right.path_id && normalize(&left.file_path) == normalize(&right.file_path)
+    };
+    let mut chain = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut current = nested;
+
+    while !same_instance(current, root) {
+        let current_key = (normalize(&current.file_path), current.path_id);
+        if !visited.insert(current_key) { return None; }
+
+        let mut parents = Vec::new();
+        for possible_parent in all_prefabs {
+            if same_instance(possible_parent, current) { continue; }
+            let Some(source) = possible_parent.source_prefab.as_ref() else { continue };
+            if normalize(&source.file_path) != normalize(&current.file_path) { continue; }
+            let owns_current = build_unity_nested_prefab_candidates(
+                possible_parent, all_prefabs, game_objects
+            ).iter().any(|candidate| {
+                candidate["ownership_verified"] == true
+                    && candidate["prefab_instance"]["path_id"].as_i64() == Some(current.path_id)
+                    && candidate["prefab_instance"]["file_path"].as_str()
+                        .is_some_and(|path| normalize(path) == normalize(&current.file_path))
+            });
+            if owns_current { parents.push(possible_parent); }
+        }
+
+        if parents.len() != 1 { return None; }
+        let parent = parents[0];
+        chain.push(parent);
+        if same_instance(parent, root) { return Some(chain); }
+        current = parent;
+    }
+    Some(chain)
+}
+
+/// Compose every hop from a nested PrefabInstance through all owning Prefabs
+/// until the concrete scene instance. Any missing or ambiguous hop blocks materialization.
+fn compose_unity_recursive_nested_prefab_mappings(
+    root: &reconstruction_analysis::UnityPrefabInstanceNode,
+    nested: &reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+    mappings: &[reconstruction_analysis::UnityPrefabObjectMapping],
+) -> serde_json::Value {
+    use std::collections::BTreeMap;
+
+    let Some(chain) = find_unity_nested_prefab_parent_chain(
+        root, nested, all_prefabs, game_objects
+    ) else {
+        return serde_json::json!({
+            "format":"unity-nested-prefab-recursive-mapping-v1",
+            "mapping_count":0,"composed_count":0,"unresolved_count":1,
+            "fully_composed":false,"mappings":[],
+            "unresolved_mappings":[{
+                "reason":"nested Prefab ownership chain to the scene Prefab root is missing, ambiguous, or cyclic"
+            }],
+            "materialized":false
+        });
+    };
+    let Some(immediate_parent) = chain.first() else {
+        return serde_json::json!({
+            "format":"unity-nested-prefab-recursive-mapping-v1",
+            "mapping_count":0,"composed_count":0,"unresolved_count":1,
+            "fully_composed":false,"mappings":[],
+            "unresolved_mappings":[{"reason":"nested Prefab has no owning parent instance"}],
+            "materialized":false
+        });
+    };
+
+    let mut result = compose_unity_nested_prefab_mappings(immediate_parent, nested, mappings);
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let key = |reference: &serde_json::Value| -> Option<(String, i64)> {
+        Some((normalize(reference["file_path"].as_str()?), reference["path_id"].as_i64()?))
+    };
+    let mut unresolved = result["unresolved_mappings"].as_array().cloned().unwrap_or_default();
+    let mut composed = result["mappings"].as_array().cloned().unwrap_or_default();
+
+    // The first composition has already crossed the immediate parent. Walk
+    // remaining ancestors, mapping each intermediate object to its next owner.
+    for ancestor in chain.iter().skip(1) {
+        let ancestor_key = (
+            normalize(&ancestor.file_path),
+            ancestor.path_id
+        );
+        let mut by_source = BTreeMap::<(String, i64), Vec<&reconstruction_analysis::UnityPrefabObjectMapping>>::new();
+        for mapping in mappings.iter().filter(|mapping| {
+            normalize(&mapping.prefab_instance.file_path) == ancestor_key.0
+                && mapping.prefab_instance.path_id == ancestor_key.1
+        }) {
+            by_source.entry((
+                normalize(&mapping.source_object.file_path),
+                mapping.source_object.path_id
+            )).or_default().push(mapping);
+        }
+
+        for entry in &mut composed {
+            let Some(current_key) = key(&entry["instance_object"]) else {
+                unresolved.push(serde_json::json!({
+                    "source_object":entry["source_object"],
+                    "reason":"intermediate composed object reference is invalid"
+                }));
+                entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
+                continue;
+            };
+            match by_source.get(&current_key).map(Vec::as_slice) {
+                Some([mapping]) => {
+                    entry["instance_object"] = serde_json::json!({
+                        "file_path":mapping.instance_object.file_path,
+                        "path_id":mapping.instance_object.path_id
+                    });
+                    entry["class_id"] = serde_json::json!(
+                        entry["class_id"].as_i64().or(mapping.class_id.map(i64::from))
+                    );
+                }
+                Some(_) => {
+                    unresolved.push(serde_json::json!({
+                        "source_object":entry["source_object"],
+                        "intermediate_instance_object":entry["instance_object"],
+                        "reason":"ancestor mapping is ambiguous"
+                    }));
+                    entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
+                }
+                None => {
+                    unresolved.push(serde_json::json!({
+                        "source_object":entry["source_object"],
+                        "intermediate_instance_object":entry["instance_object"],
+                        "reason":"ancestor mapping is missing"
+                    }));
+                    entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
+                }
+            }
+        }
+    }
+
+    let mapping_count = result["mapping_count"].as_u64().unwrap_or_default();
+    let valid_count = composed.iter().filter(|entry| entry["recursive_mapping_valid"] != false).count();
+    let chain_depth = chain.len();
+    result["format"] = serde_json::json!("unity-nested-prefab-recursive-mapping-v1");
+    result["composed_count"] = serde_json::json!(valid_count);
+    result["unresolved_count"] = serde_json::json!(unresolved.len());
+    result["fully_composed"] = serde_json::json!(
+        mapping_count > 0 && unresolved.is_empty() && valid_count == composed.len()
+    );
+    result["chain_depth"] = serde_json::json!(chain_depth);
+    result["parent_chain"] = serde_json::Value::Array(chain.iter().map(|parent| {
+        serde_json::json!({"file_path":parent.file_path,"path_id":parent.path_id})
+    }).collect());
+    result["mappings"] = serde_json::Value::Array(composed);
+    result["unresolved_mappings"] = serde_json::Value::Array(unresolved);
+    result
+}
+
+/// Discover every descendant PrefabInstance below a scene Prefab in deterministic
+/// breadth-first order. A node is expanded only after its ownership is proven.
+fn build_unity_recursive_nested_prefab_candidates(
+    root: &reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+) -> Vec<serde_json::Value> {
+    use std::collections::BTreeSet;
+
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let instance_key = |prefab: &reconstruction_analysis::UnityPrefabInstanceNode| {
+        (normalize(&prefab.file_path), prefab.path_id)
+    };
+    let mut queue = vec![(root, 1usize)];
+    let mut visited = BTreeSet::from([instance_key(root)]);
+    let mut candidates_out = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < queue.len() {
+        let (parent, depth) = queue[cursor];
+        cursor += 1;
+        for mut candidate in build_unity_nested_prefab_candidates(parent, all_prefabs, game_objects) {
+            candidate["parent_prefab_instance"] = serde_json::json!({
+                "file_path":parent.file_path,"path_id":parent.path_id
+            });
+            candidate["nesting_depth"] = serde_json::json!(depth);
+            if candidate["ownership_verified"] == true {
+                if let (Some(file_path), Some(path_id)) = (
+                    candidate["prefab_instance"]["file_path"].as_str(),
+                    candidate["prefab_instance"]["path_id"].as_i64()
+                ) {
+                    if let Some(child) = all_prefabs.iter().find(|prefab| {
+                        prefab.path_id == path_id && normalize(&prefab.file_path) == normalize(file_path)
+                    }) {
+                        if visited.insert(instance_key(child)) {
+                            queue.push((child, depth + 1));
+                        } else {
+                            candidate["ownership_verified"] = serde_json::Value::Bool(false);
+                            candidate["reason"] = serde_json::json!(
+                                "nested Prefab ownership traversal encountered a cycle or duplicate instance"
+                            );
+                        }
+                    } else {
+                        candidate["ownership_verified"] = serde_json::Value::Bool(false);
+                        candidate["reason"] = serde_json::json!(
+                            "nested PrefabInstance is absent from the indexed asset graph"
+                        );
+                    }
+                }
+            }
+            candidates_out.push(candidate);
+        }
+    }
+    candidates_out
+}
+
 /// Compose a nested Prefab's source-to-instance mappings through its owning Prefab.
 /// The nested instance lives inside the parent source asset; the parent instance maps
 /// that intermediate object into the concrete scene instance. Every hop must be unique.
@@ -3368,7 +3589,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         let mut nested_prefab_mapping_unresolved_count = 0usize;
         let mut nested_prefab_mapping_fully_composed_count = 0usize;
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
-            let mut candidates = build_unity_nested_prefab_candidates(
+            let mut candidates = build_unity_recursive_nested_prefab_candidates(
                 prefab, &graph.prefab_instances, &graph.game_objects
             );
             // For every proven nested owner, attach the same isolated instance
@@ -3392,8 +3613,9 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                         &graph.prefab_object_mappings
                     );
                     candidate["instance_export_available"] = serde_json::Value::Bool(true);
-                    candidate["composed_instance_mapping"] = compose_unity_nested_prefab_mappings(
-                        prefab, nested, &graph.prefab_object_mappings
+                    candidate["composed_instance_mapping"] = compose_unity_recursive_nested_prefab_mappings(
+                        prefab, nested, &graph.prefab_instances, &graph.game_objects,
+                        &graph.prefab_object_mappings
                     );
                     let composition = &candidate["composed_instance_mapping"];
                     nested_prefab_mapping_composed_count += composition["composed_count"]
