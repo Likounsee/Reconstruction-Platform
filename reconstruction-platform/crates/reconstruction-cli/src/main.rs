@@ -4702,6 +4702,62 @@ mod tests {
     }
 
     #[test]
+    fn analyzes_prefab_variant_inheritance_and_detects_cycles_and_ambiguity() {
+        use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
+        use reconstruction_analysis::UnityAssetObjectReference as Ref;
+        use reconstruction_analysis::UnityPrefabModification as Modification;
+
+        let variant = |file: &str, id: i64, base: &str, base_id: i64| Prefab {
+            file_path:file.into(),path_id:id,
+            source_prefab:Some(Ref{file_path:base.into(),path_id:base_id}),
+            transform_parent:None,
+            modifications:vec![Modification {
+                target:Some(Ref{file_path:base.into(),path_id:base_id + 10}),
+                property_path:Some("m_Name".into()),value:None,object_reference:None
+            }],
+            added_components:Vec::new(),added_game_objects:Vec::new(),
+            removed_components:Vec::new(),removed_game_objects:Vec::new(),
+            unresolved_references:Vec::new()
+        };
+        let scene_instance = Prefab {
+            file_path:"level0".into(),path_id:1,
+            source_prefab:Some(Ref{file_path:"Assets/Derived.prefab".into(),path_id:100}),
+            transform_parent:None,modifications:Vec::new(),added_components:Vec::new(),
+            added_game_objects:Vec::new(),removed_components:Vec::new(),
+            removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let derived = variant("Assets/Derived.prefab",200,"Assets/Middle.prefab",300);
+        let middle = variant("Assets/Middle.prefab",300,"Assets/Base.prefab",400);
+        let chain = analyze_unity_prefab_variant_inheritance(
+            &scene_instance,&[derived.clone(),middle.clone()]
+        );
+        assert_eq!(chain["is_variant"],true);
+        assert_eq!(chain["inheritance_depth"],2);
+        assert_eq!(chain["chain"][0]["variant_asset"]["file_path"],"Assets/Middle.prefab");
+        assert_eq!(chain["chain"][1]["variant_asset"]["file_path"],"Assets/Derived.prefab");
+        assert_eq!(chain["overrides_materialized"],false);
+
+        let cyclic_derived = variant("Assets/Derived.prefab",200,"Assets/Middle.prefab",300);
+        let cyclic_middle = variant("Assets/Middle.prefab",300,"Assets/Derived.prefab",200);
+        let cyclic = analyze_unity_prefab_variant_inheritance(
+            &scene_instance,&[cyclic_derived,cyclic_middle]
+        );
+        assert_eq!(cyclic["is_variant"],true);
+        assert_eq!(cyclic["inheritance_chain_resolved"],false);
+        assert!(cyclic["unresolved"][0]["reason"].as_str().unwrap().contains("cycle"));
+
+        let ambiguous = analyze_unity_prefab_variant_inheritance(
+            &scene_instance,&[
+                derived.clone(),
+                variant("Assets/Derived.prefab",201,"Assets/Base.prefab",400)
+            ]
+        );
+        assert_eq!(ambiguous["is_variant"],false);
+        assert_eq!(ambiguous["inheritance_chain_resolved"],false);
+        assert!(ambiguous["unresolved"][0]["reason"].as_str().unwrap().contains("ambiguous"));
+    }
+
+    #[test]
     fn composes_three_level_nested_prefab_chain_to_the_concrete_scene() {
         use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
         use reconstruction_analysis::UnityAssetObjectReference as Ref;
