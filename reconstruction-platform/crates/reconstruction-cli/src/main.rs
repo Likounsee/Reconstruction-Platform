@@ -2594,7 +2594,34 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             .collect::<Vec<_>>();
         let mut nested_prefab_candidate_count = 0usize;
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
-            let candidates = build_unity_nested_prefab_candidates(prefab, &graph.prefab_instances, &graph.game_objects);
+            let mut candidates = build_unity_nested_prefab_candidates(
+                prefab, &graph.prefab_instances, &graph.game_objects
+            );
+            // For every proven nested owner, attach the same isolated instance
+            // snapshot used by top-level Prefabs. This exposes its overrides,
+            // added/removed objects and unresolved operations without claiming
+            // that the nested hierarchy has already been flattened into the scene.
+            for candidate in &mut candidates {
+                let reference = &candidate["prefab_instance"];
+                let (Some(file_path), Some(path_id)) = (
+                    reference["file_path"].as_str(), reference["path_id"].as_i64()
+                ) else { continue };
+                if candidate["ownership_verified"] != true { continue; }
+                if let Some(nested) = graph.prefab_instances.iter().find(|nested| {
+                    nested.path_id == path_id
+                        && nested.file_path.replace('\\\\', "/").eq_ignore_ascii_case(
+                            &file_path.replace('\\\\', "/")
+                        )
+                }) {
+                    candidate["instance_export"] = build_unity_prefab_instance_export(
+                        nested, &graph.components, &graph.game_objects, &graph.objects,
+                        &graph.prefab_object_mappings
+                    );
+                    candidate["instance_export_available"] = serde_json::Value::Bool(true);
+                } else {
+                    candidate["instance_export_available"] = serde_json::Value::Bool(false);
+                }
+            }
             let candidate_count = candidates.len();
             nested_prefab_candidate_count += candidate_count;
             exported["nested_prefab_candidates"] = serde_json::Value::Array(candidates);
