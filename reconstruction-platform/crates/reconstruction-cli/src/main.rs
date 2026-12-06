@@ -4242,6 +4242,55 @@ mod tests {
     }
 
     #[test]
+    fn removes_uniquely_mapped_nested_prefab_game_object_subtree_and_component() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "target":{"file_path":"assets/parent.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components": [{
+                    "target":{"file_path":"assets/parent.prefab","path_id":31},
+                    "resolved":true
+                }],
+                "added_game_objects": [],
+                "added_components": []
+            }
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":31},"instance_object":{"file_path":"level0","path_id":301}}
+            ]
+        });
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":100,
+                "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[{"file_path":"level0","path_id":201}]},
+                "components":[]
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":200,
+                "transform":{"file_path":"level0","path_id":201,"parent":{"file_path":"level0","path_id":101},"children":[]},
+                "components":[{"file_path":"level0","path_id":301}]
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":300,
+                "transform":{"file_path":"level0","path_id":302,"parent":null,"children":[]},
+                "components":[{"file_path":"level0","path_id":303}]
+            })
+        ];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["removed_game_objects_materialized"], 2);
+        assert_eq!(report["removed_components_materialized"], 1);
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 300);
+        assert_eq!(scene[0]["components"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn refuses_nested_prefab_scalar_overlay_when_scene_mapping_is_missing() {
         let nested_export = serde_json::json!({
             "instance_snapshot": {"objects":[{
