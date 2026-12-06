@@ -3069,8 +3069,223 @@ fn materialize_unity_nested_prefab_overlays(
         });
     }
 
-    unsupported_operations += operations["added_game_objects"].as_array().map_or(0, |values| values.len());
-    unsupported_operations += operations["added_components"].as_array().map_or(0, |values| values.len());
+    let mut added_game_objects_materialized = 0usize;
+    let mut added_components_materialized = 0usize;
+    for operation in operations["added_game_objects"].as_array().into_iter().flatten() {
+        if operation["resolved"] != true {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"source added GameObject is unresolved"}));
+            continue;
+        }
+        let Some(intermediate) = map_operation_target(&operation["target"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has no composed scene mapping"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&intermediate) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has an ambiguous scene mapping"}));
+            continue;
+        }
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate).cloned() else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject mapping does not reach a scene object"}));
+            continue;
+        };
+        let existing = game_objects.iter().filter(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(&scene_key)
+        }).count();
+        if existing == 1 {
+            added_game_objects_materialized += 1;
+            continue;
+        }
+        if existing > 1 {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"mapped added GameObject already occurs more than once in scene"}));
+            continue;
+        }
+        let source = &operation["game_object"];
+        let Some(source_transform) = key(&source["transform"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has no valid Transform reference"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&source_transform) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject Transform mapping is ambiguous"}));
+            continue;
+        }
+        let Some(scene_transform) = intermediate_to_scene.get(&source_transform) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject Transform has no composed scene mapping"}));
+            continue;
+        };
+        let source_file = operation["target"]["file_path"].as_str().unwrap_or_default()
+            .replace('\\', "/").to_ascii_lowercase();
+        let remap_reference = |reference: &serde_json::Value| -> Option<serde_json::Value> {
+            if reference.is_null() { return Some(serde_json::Value::Null); }
+            let target = key(reference)?;
+            if duplicate_intermediates.contains(&target) { return None; }
+            if let Some(mapped) = intermediate_to_scene.get(&target) {
+                return Some(serde_json::json!({"file_path":mapped.0,"path_id":mapped.1}));
+            }
+            if target.0 == source_file { None } else { Some(reference.clone()) }
+        };
+        let parent = match remap_reference(&source["parent"]) {
+            Some(value) => value,
+            None => {
+                unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject parent has no unique scene mapping"}));
+                continue;
+            }
+        };
+        let mut children = Vec::new();
+        let mut children_valid = true;
+        for child in source["children"].as_array().into_iter().flatten() {
+            if let Some(value) = remap_reference(child) { children.push(value); }
+            else { children_valid = false; break; }
+        }
+        if !children_valid {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"one or more added GameObject child Transforms have no unique scene mapping"}));
+            continue;
+        }
+        let mut components = Vec::new();
+        let mut components_valid = true;
+        for source_component in source["components"].as_array().into_iter().flatten() {
+            let Some(component_key) = key(source_component) else { components_valid = false; break };
+            if duplicate_intermediates.contains(&component_key) {
+                components_valid = false;
+                break;
+            }
+            let Some(scene_component_key) = intermediate_to_scene.get(&component_key) else {
+                components_valid = false;
+                break;
+            };
+            let mut component = source_component.clone();
+            component["file_path"] = serde_json::json!(scene_component_key.0);
+            component["path_id"] = serde_json::json!(scene_component_key.1);
+            component["owner"] = serde_json::json!({"file_path":scene_key.0,"path_id":scene_key.1});
+            if let Some(references) = component["references"].as_array_mut() {
+                for edge in references {
+                    let target = serde_json::json!({
+                        "file_path":edge["target_file_path"],
+                        "path_id":edge["target_path_id"]
+                    });
+                    if let Some(mapped) = remap_reference(&target) {
+                        if !mapped.is_null() {
+                            edge["target_file_path"] = mapped["file_path"].clone();
+                            edge["target_path_id"] = mapped["path_id"].clone();
+                            edge["target_resolved"] = serde_json::json!(true);
+                        }
+                    } else {
+                        components_valid = false;
+                        break;
+                    }
+                }
+            }
+            if !components_valid { break; }
+            components.push(component);
+        }
+        if !components_valid {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has a component or component reference without a unique scene mapping"}));
+            continue;
+        }
+        game_objects.push(serde_json::json!({
+            "file_path":scene_key.0,
+            "path_id":scene_key.1,
+            "name":source["name"],
+            "active":source["active"],
+            "layer":source["layer"],
+            "tag":source["tag"],
+            "transform":{
+                "file_path":scene_transform.0,
+                "path_id":scene_transform.1,
+                "local_position":source["local_position"],
+                "local_rotation":source["local_rotation"],
+                "local_scale":source["local_scale"],
+                "parent":parent,
+                "children":children
+            },
+            "components":components,
+            "mesh_links":[],
+            "material_slots":[],
+            "skinning":[]
+        }));
+        added_game_objects_materialized += 1;
+    }
+
+    for operation in operations["added_components"].as_array().into_iter().flatten() {
+        if operation["resolved"] != true {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"source added component is unresolved"}));
+            continue;
+        }
+        let Some(intermediate) = map_operation_target(&operation["target"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component has no composed scene mapping"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&intermediate) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component has an ambiguous scene mapping"}));
+            continue;
+        }
+        let Some(scene_component_key) = intermediate_to_scene.get(&intermediate).cloned() else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component mapping does not reach a scene object"}));
+            continue;
+        };
+        let existing = game_objects.iter().flat_map(|object| object["components"].as_array().into_iter().flatten())
+            .filter(|component| key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(&scene_component_key))
+            .count();
+        if existing == 1 {
+            added_components_materialized += 1;
+            continue;
+        }
+        if existing > 1 {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"mapped added component already occurs more than once in scene"}));
+            continue;
+        }
+        let source = &operation["component"];
+        let Some(owner_intermediate) = key(&source["owner"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner reference is invalid"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&owner_intermediate) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner mapping is ambiguous"}));
+            continue;
+        }
+        let Some(owner_scene) = intermediate_to_scene.get(&owner_intermediate) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner has no composed scene mapping"}));
+            continue;
+        };
+        let Some(owner_index) = game_objects.iter().position(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(owner_scene)
+        }) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner is absent from scene"}));
+            continue;
+        };
+        let source_file = operation["target"]["file_path"].as_str().unwrap_or_default()
+            .replace('\\', "/").to_ascii_lowercase();
+        let mut component = source.clone();
+        component["file_path"] = serde_json::json!(scene_component_key.0);
+        component["path_id"] = serde_json::json!(scene_component_key.1);
+        component["owner"] = serde_json::json!({"file_path":owner_scene.0,"path_id":owner_scene.1});
+        let mut references_valid = true;
+        if let Some(references) = component["references"].as_array_mut() {
+            for edge in references {
+                let target = key(&serde_json::json!({"file_path":edge["target_file_path"],"path_id":edge["target_path_id"]}));
+                let Some(target) = target else { references_valid = false; break };
+                if duplicate_intermediates.contains(&target) { references_valid = false; break; }
+                if let Some(mapped) = intermediate_to_scene.get(&target) {
+                    edge["target_file_path"] = serde_json::json!(mapped.0);
+                    edge["target_path_id"] = serde_json::json!(mapped.1);
+                    edge["target_resolved"] = serde_json::json!(true);
+                } else if target.0 == source_file {
+                    references_valid = false;
+                    break;
+                }
+            }
+        }
+        if !references_valid {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component contains a reference without a unique scene mapping"}));
+            continue;
+        }
+        if let Some(components) = game_objects[owner_index]["components"].as_array_mut() {
+            components.push(component);
+            added_components_materialized += 1;
+        } else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"scene owner has no component collection"}));
+        }
+    }
+
     unsupported_operations += unresolved_operations.len();
 
     serde_json::json!({
@@ -3086,6 +3301,8 @@ fn materialize_unity_nested_prefab_overlays(
         "unresolved_reference_overrides": unresolved_reference_overrides,
         "removed_game_objects_materialized": removed_game_objects_materialized,
         "removed_components_materialized": removed_components_materialized,
+        "added_game_objects_materialized": added_game_objects_materialized,
+        "added_components_materialized": added_components_materialized,
         "unresolved_operation_count": unresolved_operations.len(),
         "unresolved_operations": unresolved_operations,
         "unmaterialized_add_remove_operation_count": unsupported_operations,
