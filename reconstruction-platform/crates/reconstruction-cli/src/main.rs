@@ -3838,6 +3838,10 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     .map(|entry| entry["report"]["removed_game_objects_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
                 "nested_prefab_removed_component_count": nested_prefab_materialization_reports.iter()
                     .map(|entry| entry["report"]["removed_components_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_added_game_object_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["added_game_objects_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_added_component_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["added_components_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
                 "nested_prefab_unresolved_operation_count": nested_prefab_materialization_reports.iter()
                     .map(|entry| entry["report"]["unresolved_operation_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
                 "nested_prefab_unmaterialized_add_remove_operation_count": nested_prefab_materialization_reports.iter()
