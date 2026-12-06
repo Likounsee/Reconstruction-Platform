@@ -2462,14 +2462,55 @@ fn build_unity_gltf_skin_for_renderer(
 fn build_unity_nested_prefab_candidates(
     prefab: &reconstruction_analysis::UnityPrefabInstanceNode,
     all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
 ) -> Vec<serde_json::Value> {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    let Some(source) = prefab.source_prefab.as_ref() else {
-        return Vec::new();
+    let normalize = |path: &str| {
+        path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase()
     };
-    let normalize = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
+    let Some(source) = prefab.source_prefab.as_ref() else { return Vec::new() };
     let source_file = normalize(&source.file_path);
+    let root_key = (source_file.clone(), source.path_id);
+
+    // Keep ownership conservative: a Transform must have exactly one owner,
+    // and that owner must reach the source Prefab root through GameObject parents.
+    let mut objects_by_key = BTreeMap::new();
+    let mut transform_owners = BTreeMap::<(String, i64), Vec<(String, i64)>>::new();
+    for object in game_objects.iter().filter(|object| normalize(&object.file_path) == source_file) {
+        let object_key = (normalize(&object.file_path), object.path_id);
+        objects_by_key.entry(object_key.clone()).or_insert(object);
+        if let Some(transform) = object.transform.as_ref() {
+            transform_owners.entry((normalize(&transform.file_path), transform.path_id))
+                .or_default().push(object_key);
+        }
+    }
+
+    let resolve_owner_path = |parent_transform: &reconstruction_analysis::UnityAssetObjectReference|
+        -> Option<Vec<serde_json::Value>> {
+        let parent_key = (normalize(&parent_transform.file_path), parent_transform.path_id);
+        let owners = transform_owners.get(&parent_key)?;
+        if owners.len() != 1 { return None; }
+        let mut cursor = owners[0].clone();
+        let mut visited = BTreeSet::new();
+        let mut path = Vec::new();
+        loop {
+            if !visited.insert(cursor.clone()) { return None; }
+            let object = objects_by_key.get(&cursor)?;
+            path.push(serde_json::json!({
+                "file_path": object.file_path,
+                "path_id": object.path_id,
+                "name": object.name
+            }));
+            if cursor == root_key {
+                path.reverse();
+                return Some(path);
+            }
+            let parent = object.parent.as_ref()?;
+            cursor = (normalize(&parent.file_path), parent.path_id);
+        }
+    };
+
     let mut seen = BTreeSet::new();
     all_prefabs.iter()
         .filter(|candidate| {
@@ -2478,15 +2519,28 @@ fn build_unity_nested_prefab_candidates(
                 && normalize(&candidate.file_path) == source_file
         })
         .filter(|candidate| seen.insert((normalize(&candidate.file_path), candidate.path_id)))
-        .map(|candidate| serde_json::json!({
-            "prefab_instance": {"file_path": &candidate.file_path, "path_id": candidate.path_id},
-            "source_prefab": &candidate.source_prefab,
-            "transform_parent": &candidate.transform_parent,
-            "relationship": "same_source_asset_file_candidate",
-            "ownership_verified": false,
-            "materialized": false,
-            "reason": "The nested PrefabInstance is serialized in the source asset file, but its owning prefab root has not been proven"
-        }))
+        .map(|candidate| {
+            let ownership_path = candidate.transform_parent.as_ref().and_then(resolve_owner_path);
+            let ownership_verified = ownership_path.is_some();
+            serde_json::json!({
+                "prefab_instance": {"file_path": &candidate.file_path, "path_id": candidate.path_id},
+                "source_prefab": &candidate.source_prefab,
+                "transform_parent": &candidate.transform_parent,
+                "relationship": if ownership_verified {
+                    "nested_under_source_prefab_hierarchy"
+                } else {
+                    "same_source_asset_file_candidate"
+                },
+                "ownership_verified": ownership_verified,
+                "ownership_path": ownership_path.unwrap_or_default(),
+                "materialized": false,
+                "reason": if ownership_verified {
+                    "The parent Transform resolves uniquely through the source Prefab GameObject hierarchy"
+                } else {
+                    "The candidate is in the source asset file, but its parent Transform cannot be proven to belong to the source Prefab root hierarchy"
+                }
+            })
+        })
         .collect()
 }
 
@@ -2540,13 +2594,19 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             .collect::<Vec<_>>();
         let mut nested_prefab_candidate_count = 0usize;
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
-            let candidates = build_unity_nested_prefab_candidates(prefab, &graph.prefab_instances);
+            let candidates = build_unity_nested_prefab_candidates(prefab, &graph.prefab_instances, &graph.game_objects);
             let candidate_count = candidates.len();
             nested_prefab_candidate_count += candidate_count;
             exported["nested_prefab_candidates"] = serde_json::Value::Array(candidates);
+            let verified_count = exported["nested_prefab_candidates"].as_array()
+                .into_iter().flatten()
+                .filter(|candidate| candidate["ownership_verified"] == true)
+                .count();
             exported["nested_prefab_analysis"] = serde_json::json!({
                 "candidate_count": candidate_count,
-                "ownership_verified": false,
+                "ownership_verified_count": verified_count,
+                "ownership_unverified_count": candidate_count.saturating_sub(verified_count),
+                "ownership_verified": verified_count == candidate_count && candidate_count > 0,
                 "materialized": false
             });
         }
@@ -3355,58 +3415,69 @@ mod tests {
     }
 
     #[test]
-    fn reports_nested_prefab_candidates_without_claiming_ownership() {
+    fn verifies_nested_prefab_ownership_only_through_the_source_root_hierarchy() {
         use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
         use reconstruction_analysis::UnityAssetObjectReference as Ref;
+        use reconstruction_analysis::UnityGameObjectHierarchyNode as GameObject;
 
         let outer = Prefab {
-            file_path: "level0".into(),
-            path_id: 100,
+            file_path: "level0".into(), path_id: 100,
             source_prefab: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 1 }),
-            transform_parent: None,
-            modifications: Vec::new(),
-            added_components: Vec::new(),
-            added_game_objects: Vec::new(),
-            removed_components: Vec::new(),
-            removed_game_objects: Vec::new(),
-            unresolved_references: Vec::new(),
+            transform_parent: None, modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: Vec::new(), removed_components: Vec::new(),
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
         };
         let nested = Prefab {
-            file_path: "assets/character.prefab".into(),
-            path_id: 200,
+            file_path: "assets/character.prefab".into(), path_id: 200,
             source_prefab: Some(Ref { file_path: "assets/weapon.prefab".into(), path_id: 2 }),
-            transform_parent: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 3 }),
-            modifications: Vec::new(),
-            added_components: Vec::new(),
-            added_game_objects: Vec::new(),
-            removed_components: Vec::new(),
-            removed_game_objects: Vec::new(),
+            transform_parent: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 30 }),
+            modifications: Vec::new(), added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
         let unrelated = Prefab {
-            file_path: "assets/environment.prefab".into(),
-            path_id: 300,
-            source_prefab: None,
-            transform_parent: None,
-            modifications: Vec::new(),
-            added_components: Vec::new(),
-            added_game_objects: Vec::new(),
-            removed_components: Vec::new(),
-            removed_game_objects: Vec::new(),
+            file_path: "assets/environment.prefab".into(), path_id: 300,
+            source_prefab: None, transform_parent: None, modifications: Vec::new(),
+            added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
             unresolved_references: Vec::new(),
         };
+        let root = GameObject {
+            file_path: "assets/character.prefab".into(), path_id: 1,
+            transform: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 10 }),
+            components: Vec::new(), parent: None, children: Vec::new(),
+            name: Some("Character".into()), layer: None, tag: None, active: None,
+            scene_file: None, local_position: None, local_rotation: None, local_scale: None,
+        };
+        let socket = GameObject {
+            file_path: "assets/character.prefab".into(), path_id: 3,
+            transform: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 30 }),
+            components: Vec::new(),
+            parent: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 1 }),
+            children: Vec::new(), name: Some("WeaponSocket".into()),
+            layer: None, tag: None, active: None, scene_file: None,
+            local_position: None, local_rotation: None, local_scale: None,
+        };
 
-        let candidates = build_unity_nested_prefab_candidates(&outer, &[outer.clone(), nested.clone(), unrelated]);
+        let candidates = build_unity_nested_prefab_candidates(
+            &outer, &[outer.clone(), nested.clone(), unrelated], &[root.clone(), socket.clone()]
+        );
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0]["prefab_instance"]["path_id"], 200);
-        assert_eq!(candidates[0]["relationship"], "same_source_asset_file_candidate");
-        assert_eq!(candidates[0]["ownership_verified"], false);
+        assert_eq!(candidates[0]["relationship"], "nested_under_source_prefab_hierarchy");
+        assert_eq!(candidates[0]["ownership_verified"], true);
+        assert_eq!(candidates[0]["ownership_path"].as_array().unwrap().len(), 2);
+        assert_eq!(candidates[0]["ownership_path"][0]["path_id"], 1);
+        assert_eq!(candidates[0]["ownership_path"][1]["path_id"], 3);
         assert_eq!(candidates[0]["materialized"], false);
 
-        let mut no_source = nested.clone();
-        no_source.source_prefab = None;
-        let without_source = build_unity_nested_prefab_candidates(&no_source, &[no_source.clone()]);
-        assert!(without_source.is_empty());
+        let mut missing_parent = nested.clone();
+        missing_parent.transform_parent = None;
+        let unverified = build_unity_nested_prefab_candidates(
+            &outer, &[missing_parent], &[root, socket]
+        );
+        assert_eq!(unverified[0]["ownership_verified"], false);
+        assert_eq!(unverified[0]["relationship"], "same_source_asset_file_candidate");
     }
 
     #[test]
