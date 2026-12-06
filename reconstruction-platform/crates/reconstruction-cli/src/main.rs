@@ -2063,8 +2063,8 @@ fn reconcile_unity_scene_transform_hierarchy(
             "transform": {"file_path": file, "path_id": path_id},
             "game_objects": indices.iter().map(|index| {
                 serde_json::json!({
-                    "file_path": game_objects[**index]["file_path"],
-                    "path_id": game_objects[**index]["path_id"]
+                    "file_path": game_objects[*index]["file_path"],
+                    "path_id": game_objects[*index]["path_id"]
                 })
             }).collect::<Vec<_>>()
         })
@@ -3295,7 +3295,7 @@ mod tests {
                 "file_path": "level0", "path_id": 1,
                 "transform": {
                     "path_id": 10, "parent": null,
-                    "children": [{"file_path": "level0", "path_id": 20}]
+                    "children": [{"file_path": "level0", "path_id": 11}]
                 }
             }),
             serde_json::json!({
