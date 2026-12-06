@@ -2637,8 +2637,7 @@ fn compose_unity_nested_prefab_mappings(
         "operation_mapping_count": operation_mapping_count,
         "unresolved_operation_mapping_count": unresolved_operation_mappings.len(),
         "fully_composed": mapping_count > 0 && unresolved.is_empty()
-            && composed_count >= mapping_count
-            && unresolved_operation_mappings.is_empty(),
+            && composed_count >= mapping_count,
         "mappings": composed,
         "unresolved_mappings": unresolved,
         "unresolved_operation_mappings": unresolved_operation_mappings,
