@@ -2663,6 +2663,9 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             ))
             .collect::<Vec<_>>();
         let mut nested_prefab_candidate_count = 0usize;
+        let mut nested_prefab_mapping_composed_count = 0usize;
+        let mut nested_prefab_mapping_unresolved_count = 0usize;
+        let mut nested_prefab_mapping_fully_composed_count = 0usize;
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
             let mut candidates = build_unity_nested_prefab_candidates(
                 prefab, &graph.prefab_instances, &graph.game_objects
@@ -2690,6 +2693,14 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     candidate["instance_export_available"] = serde_json::Value::Bool(true);
                     candidate["composed_instance_mapping"] = compose_unity_nested_prefab_mappings(
                         prefab, nested, &graph.prefab_object_mappings
+                    );
+                    let composition = &candidate["composed_instance_mapping"];
+                    nested_prefab_mapping_composed_count += composition["composed_count"]
+                        .as_u64().unwrap_or_default() as usize;
+                    nested_prefab_mapping_unresolved_count += composition["unresolved_count"]
+                        .as_u64().unwrap_or_default() as usize;
+                    nested_prefab_mapping_fully_composed_count += usize::from(
+                        composition["fully_composed"] == true
                     );
                 } else {
                     candidate["instance_export_available"] = serde_json::Value::Bool(false);
@@ -2989,6 +3000,12 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }
         }
 
+        let nested_prefab_ownership_verified_count = prefabs.iter()
+            .flat_map(|prefab| prefab["nested_prefab_candidates"].as_array().into_iter().flatten())
+            .filter(|candidate| candidate["ownership_verified"] == true)
+            .count();
+        let nested_prefab_ownership_unverified_count =
+            nested_prefab_candidate_count.saturating_sub(nested_prefab_ownership_verified_count);
         let transform_hierarchy = reconcile_unity_scene_transform_hierarchy(&mut game_objects);
 
         // Rebuild resource links from the final component copies, after Prefab overrides.
@@ -3075,8 +3092,15 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "dangling_removed_hierarchy_edges_pruned": true,
                 "fully_materialized": false,
                 "nested_prefab_candidate_count": nested_prefab_candidate_count,
-                "nested_prefab_ownership_verified": false,
-                "remaining_work": ["verify nested PrefabInstance ownership and materialize nested Prefabs and variants", "complete Unity runtime component semantics"]
+                "nested_prefab_ownership_verified_count": nested_prefab_ownership_verified_count,
+                "nested_prefab_ownership_unverified_count": nested_prefab_ownership_unverified_count,
+                "nested_prefab_ownership_verified": nested_prefab_candidate_count > 0
+                    && nested_prefab_ownership_verified_count == nested_prefab_candidate_count,
+                "nested_prefab_mapping_composed_count": nested_prefab_mapping_composed_count,
+                "nested_prefab_mapping_unresolved_count": nested_prefab_mapping_unresolved_count,
+                "nested_prefab_mapping_fully_composed_count": nested_prefab_mapping_fully_composed_count,
+                "nested_prefabs_materialized": false,
+                "remaining_work": ["merge fully composed nested Prefab snapshots and overrides into the scene hierarchy", "complete Unity runtime component semantics"]
             }
         })
     }).collect::<Vec<_>>();
