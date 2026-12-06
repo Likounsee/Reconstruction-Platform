@@ -2648,6 +2648,16 @@ fn materialize_unity_nested_prefab_overlays(
         }
     }
 
+    let mut source_to_intermediate = BTreeMap::<(String, i64), (String, i64)>::new();
+    let mut duplicate_sources = BTreeSet::new();
+    for entry in nested_export["instance_snapshot"]["objects"].as_array().into_iter().flatten() {
+        let (Some(source), Some(intermediate)) = (
+            key(&entry["source_object"]), key(&entry["instance_object"])
+        ) else { continue };
+        if source_to_intermediate.insert(source.clone(), intermediate).is_some() {
+            duplicate_sources.insert(source);
+        }
+    }
     let mut applied_object_overrides = 0usize;
     let mut applied_component_overrides = 0usize;
     let mut unresolved_targets = Vec::new();
@@ -2801,6 +2811,125 @@ fn materialize_unity_nested_prefab_overlays(
         }
     }
 
+    // Remap nested PPtrs through the child source -> intermediate -> scene
+    // chain. References outside the nested source graph are intentionally retained.
+    let mut applied_reference_overrides = 0usize;
+    let mut unresolved_reference_overrides = Vec::new();
+    for entry in nested_export["instance_snapshot"]["objects"].as_array().into_iter().flatten() {
+        let Some(intermediate_key) = key(&entry["instance_object"]) else { continue };
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate_key) else { continue };
+        let class_id = entry["class_id"].as_i64().unwrap_or_default();
+        let properties = if class_id == 1 || class_id == 4 {
+            entry["object_overlay"]["applied_properties"].as_array()
+        } else {
+            entry["component_overlay"]["applied_properties"].as_array()
+        };
+        let Some(properties) = properties else { continue };
+        for property in properties {
+            let Some(reference) = property.get("object_reference") else { continue };
+            let Some(source_target) = key(reference) else {
+                unresolved_reference_overrides.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "property_path": property["property_path"],
+                    "reason": "nested PPtr has an invalid target reference"
+                }));
+                continue;
+            };
+            let intermediate_target = if intermediate_to_scene.contains_key(&source_target) {
+                Some(source_target.clone())
+            } else if duplicate_sources.contains(&source_target) {
+                unresolved_reference_overrides.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "property_path": property["property_path"],
+                    "target": reference,
+                    "reason": "nested PPtr source target has multiple instance mappings"
+                }));
+                None
+            } else {
+                source_to_intermediate.get(&source_target).cloned()
+            };
+            let Some(intermediate_target) = intermediate_target else {
+                // A reference outside this nested Prefab is an asset dependency,
+                // not an object to clone into the scene.
+                continue;
+            };
+            let Some(scene_target) = intermediate_to_scene.get(&intermediate_target) else {
+                unresolved_reference_overrides.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "property_path": property["property_path"],
+                    "target": reference,
+                    "reason": "nested PPtr target has no composed scene mapping"
+                }));
+                continue;
+            };
+            let target_ref = serde_json::json!({
+                "file_path": scene_target.0,
+                "path_id": scene_target.1
+            });
+            let Some(path) = property["property_path"].as_str() else { continue };
+            if class_id == 1 {
+                let Some(owner_index) = game_objects.iter().position(|object| {
+                    key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(scene_key)
+                }) else {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"mapped GameObject disappeared before PPtr application"}));
+                    continue;
+                };
+                if let Some(index) = path.strip_prefix("m_Component.Array.data[").and_then(|v| v.split_once(']')).filter(|(_,suffix)| *suffix == ".component").and_then(|(v,_)| v.parse::<usize>().ok()) {
+                    if let Some(slot) = game_objects[owner_index]["components"].as_array_mut().and_then(|values| values.get_mut(index)) {
+                        *slot = target_ref;
+                        applied_reference_overrides += 1;
+                    } else {
+                        unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"GameObject component reference slot is absent"}));
+                    }
+                } else {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"unsupported nested GameObject PPtr property"}));
+                }
+            } else if class_id == 4 {
+                let owners = game_objects.iter_mut().filter(|object| {
+                    key(&serde_json::json!({
+                        "file_path":object["transform"]["file_path"].as_str().unwrap_or(object["file_path"].as_str().unwrap_or("")),
+                        "path_id":object["transform"]["path_id"]
+                    })).as_ref() == Some(scene_key)
+                }).collect::<Vec<_>>();
+                if owners.len() != 1 {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"mapped Transform does not have exactly one scene owner"}));
+                    continue;
+                }
+                let owner = owners.into_iter().next().unwrap();
+                if path == "m_Father" {
+                    owner["transform"]["parent"] = target_ref;
+                    applied_reference_overrides += 1;
+                } else if let Some(index) = path.strip_prefix("m_Children.Array.data[").and_then(|v| v.strip_suffix(']')).and_then(|v| v.parse::<usize>().ok()) {
+                    if let Some(slot) = owner["transform"]["children"].as_array_mut().and_then(|values| values.get_mut(index)) {
+                        *slot = target_ref;
+                        applied_reference_overrides += 1;
+                    } else {
+                        unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"Transform child reference slot is absent"}));
+                    }
+                } else {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"unsupported nested Transform PPtr property"}));
+                }
+            } else {
+                let matches = game_objects.iter_mut().flat_map(|object| object["components"].as_array_mut().into_iter().flatten())
+                    .filter(|component| key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(scene_key))
+                    .collect::<Vec<_>>();
+                if matches.len() != 1 {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"mapped component does not occur exactly once in the scene"}));
+                    continue;
+                }
+                let component = matches.into_iter().next().unwrap();
+                if let Some(edge) = component["references"].as_array_mut().and_then(|values| values.iter_mut().find(|edge| edge["property_path"].as_str() == Some(path))) {
+                    edge["target_file_path"] = serde_json::json!(scene_target.0);
+                    edge["target_path_id"] = serde_json::json!(scene_target.1);
+                    edge["target_resolved"] = serde_json::json!(true);
+                    applied_reference_overrides += 1;
+                } else {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"component PPtr edge is absent from the scene copy"}));
+                }
+            }
+        }
+    }
+
     let operations = &nested_export["instance_snapshot"];
     unsupported_operations += operations["added_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
     unsupported_operations += operations["added_components"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
@@ -2815,8 +2944,12 @@ fn materialize_unity_nested_prefab_overlays(
         "unresolved_target_count": unresolved_targets.len(),
         "unresolved_targets": unresolved_targets,
         "unsupported_reference_override_count": unsupported_reference_overrides,
+        "reference_overrides_applied": applied_reference_overrides,
+        "unresolved_reference_override_count": unresolved_reference_overrides.len(),
+        "unresolved_reference_overrides": unresolved_reference_overrides,
         "unmaterialized_add_remove_operation_count": unsupported_operations,
         "scalar_overlays_materialized": unresolved_targets.is_empty() && unsupported_reference_overrides == 0,
+        "reference_overrides_materialized": unresolved_reference_overrides.is_empty(),
         "fully_materialized": false,
         "remaining_work": [
             "remap nested Prefab PPtr overrides through parent and nested instance mappings",
