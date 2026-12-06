@@ -3037,8 +3037,8 @@ fn materialize_unity_nested_prefab_overlays(
         });
     }
 
-    unsupported_operations += operations["added_game_objects"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
-    unsupported_operations += operations["added_components"].as_array().map_or(0, |values| values.iter().filter(|value| value["resolved"] == true).count());
+    unsupported_operations += operations["added_game_objects"].as_array().map_or(0, |values| values.len());
+    unsupported_operations += operations["added_components"].as_array().map_or(0, |values| values.len());
     unsupported_operations += unresolved_operations.len();
 
     serde_json::json!({
@@ -3061,8 +3061,7 @@ fn materialize_unity_nested_prefab_overlays(
         "reference_overrides_materialized": unresolved_reference_overrides.is_empty(),
         "fully_materialized": false,
         "remaining_work": [
-            "remap nested Prefab PPtr overrides through parent and nested instance mappings",
-            "materialize nested Prefab additions and removals in the scene hierarchy",
+            "materialize nested Prefab added GameObjects and components through unique scene mappings",
             "recursively compose deeper nested Prefab instances and variants"
         ]
     })
@@ -3586,6 +3585,14 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     .map(|entry| entry["report"]["reference_overrides_applied"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
                 "nested_prefab_unresolved_reference_override_count": nested_prefab_materialization_reports.iter()
                     .map(|entry| entry["report"]["unresolved_reference_override_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_removed_game_object_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["removed_game_objects_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_removed_component_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["removed_components_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_unresolved_operation_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["unresolved_operation_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_unmaterialized_add_remove_operation_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["unmaterialized_add_remove_operation_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
                 "nested_prefab_materialization_reports": nested_prefab_materialization_reports,
                 "nested_prefab_scalar_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["scalar_overlays_materialized"] == true)
                     && !nested_prefab_materialization_reports.is_empty(),
