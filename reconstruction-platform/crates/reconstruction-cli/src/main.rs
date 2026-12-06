@@ -3996,6 +3996,129 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 })
             }).collect::<Vec<_>>();
 
+        // Materialize variant inheritance from base to most-derived before applying
+        // scene-instance overrides. This preserves Unity's override precedence:
+        // base -> intermediate variant -> derived variant -> scene instance.
+        let mut variant_materialization_reports = Vec::new();
+        let mut variant_level_count = 0usize;
+        let mut variant_composed_mapping_count = 0usize;
+        for (scene_prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
+            let inheritance = exported["variant_inheritance"].clone();
+            if inheritance["is_variant"] != true {
+                continue;
+            }
+            if inheritance["inheritance_chain_resolved"] != true {
+                let report = serde_json::json!({
+                    "scene_prefab_instance":{"file_path":scene_prefab.file_path,"path_id":scene_prefab.path_id},
+                    "attempted":false,
+                    "reason":"variant inheritance chain is cyclic, ambiguous, or incomplete",
+                    "inheritance":inheritance
+                });
+                exported["variant_materialization"] = report.clone();
+                variant_materialization_reports.push(report);
+                continue;
+            }
+            let chain = inheritance["chain"].as_array().cloned().unwrap_or_default();
+            let mut level_reports = Vec::new();
+            for (level_index, level) in chain.iter().enumerate() {
+                let Some(root_file) = level["root_prefab_instance"]["file_path"].as_str() else {
+                    level_reports.push(serde_json::json!({
+                        "level_index":level_index,
+                        "attempted":false,
+                        "reason":"variant root PrefabInstance file path is missing"
+                    }));
+                    continue;
+                };
+                let Some(root_id) = level["root_prefab_instance"]["path_id"].as_i64() else {
+                    level_reports.push(serde_json::json!({
+                        "level_index":level_index,
+                        "attempted":false,
+                        "reason":"variant root PrefabInstance PathID is missing"
+                    }));
+                    continue;
+                };
+                let Some(variant_node) = graph.prefab_instances.iter().find(|candidate| {
+                    candidate.path_id == root_id
+                        && candidate.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                            &root_file.replace('\\', "/")
+                        )
+                }) else {
+                    level_reports.push(serde_json::json!({
+                        "level_index":level_index,
+                        "root_prefab_instance":{"file_path":root_file,"path_id":root_id},
+                        "attempted":false,
+                        "reason":"variant root PrefabInstance is absent from the asset graph"
+                    }));
+                    continue;
+                };
+
+                let composed_mapping = compose_unity_prefab_variant_scene_mapping(
+                    scene_prefab,
+                    &chain,
+                    level_index,
+                    &graph.prefab_instances,
+                    &graph.prefab_object_mappings
+                );
+                variant_composed_mapping_count += composed_mapping["composed_count"]
+                    .as_u64().unwrap_or_default() as usize;
+                if composed_mapping["fully_composed"] != true {
+                    level_reports.push(serde_json::json!({
+                        "level_index":level_index,
+                        "variant_asset":level["variant_asset"],
+                        "composed_mapping":composed_mapping,
+                        "attempted":false,
+                        "reason":"variant object mappings do not resolve uniquely into the concrete scene"
+                    }));
+                    continue;
+                }
+
+                let variant_export = build_unity_prefab_instance_export(
+                    variant_node,
+                    &graph.components,
+                    &graph.game_objects,
+                    &graph.objects,
+                    &graph.prefab_object_mappings
+                );
+                let materialization = materialize_unity_nested_prefab_overlays(
+                    &variant_export,
+                    &composed_mapping,
+                    &mut game_objects
+                );
+                variant_level_count += 1;
+                level_reports.push(serde_json::json!({
+                    "level_index":level_index,
+                    "variant_asset":level["variant_asset"],
+                    "root_prefab_instance":{"file_path":root_file,"path_id":root_id},
+                    "composed_mapping":composed_mapping,
+                    "materialization":materialization,
+                    "applied_before_scene_instance_overrides":true
+                }));
+            }
+            let attempted_count = level_reports.iter()
+                .filter(|report| report["attempted"] != false && report.get("materialization").is_some())
+                .count();
+            let unresolved_level_count = level_reports.len().saturating_sub(attempted_count);
+            let report = serde_json::json!({
+                "attempted":attempted_count > 0,
+                "inheritance_depth":chain.len(),
+                "materialized_level_count":attempted_count,
+                "unresolved_level_count":unresolved_level_count,
+                "levels":level_reports,
+                "fully_materialized":attempted_count == chain.len()
+                    && level_reports.iter().all(|level| {
+                        level["materialization"]["unresolved_target_count"].as_u64().unwrap_or_default() == 0
+                            && level["materialization"]["unresolved_reference_override_count"].as_u64().unwrap_or_default() == 0
+                            && level["materialization"]["unresolved_operation_count"].as_u64().unwrap_or_default() == 0
+                    }),
+                "override_precedence":"base_to_derived_then_scene_instance"
+            });
+            exported["variant_materialization"] = report.clone();
+            variant_materialization_reports.push(serde_json::json!({
+                "scene_prefab_instance":{"file_path":scene_prefab.file_path,"path_id":scene_prefab.path_id},
+                "report":report
+            }));
+        }
+
         // Apply each PrefabInstance's local object/component overlays to the scene copy.
         // Shared source assets and the analysis graph remain immutable.
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter()) {
@@ -4114,6 +4237,8 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         // is complete. PPtr and add/remove operations remain explicit until their
         // references can be translated across both instance boundaries.
         let mut nested_prefab_materialization_reports = Vec::new();
+        let variant_materialized_level_count = variant_level_count;
+        let variant_composed_object_mapping_count = variant_composed_mapping_count;
         let mut nested_prefab_scalar_overlay_count = 0usize;
         for prefab in &mut prefabs {
             let Some(candidates) = prefab["nested_prefab_candidates"].as_array_mut() else { continue };
@@ -4333,6 +4458,9 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "nested_prefab_unmaterialized_add_remove_operation_count": nested_prefab_materialization_reports.iter()
                     .map(|entry| entry["report"]["unmaterialized_add_remove_operation_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
                 "nested_prefab_materialization_reports": nested_prefab_materialization_reports,
+            "variant_materialization_reports": variant_materialization_reports,
+            "variant_materialized_level_count": variant_materialized_level_count,
+            "variant_composed_object_mapping_count": variant_composed_object_mapping_count,
                 "nested_prefab_scalar_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["scalar_overlays_materialized"] == true)
                     && !nested_prefab_materialization_reports.is_empty(),
                 "nested_prefabs_materialized": false,
