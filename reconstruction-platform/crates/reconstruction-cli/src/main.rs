@@ -1558,6 +1558,13 @@ fn compose_unity_prefab_variant_scene_mapping(
     let mut unresolved = Vec::new();
     let mut seen_intermediate = BTreeSet::new();
 
+    let mut intermediate_mapping_counts = std::collections::BTreeMap::<(String, i64), usize>::new();
+    for mapping in &level_mappings {
+        *intermediate_mapping_counts.entry((
+            normalize(&mapping.instance_object.file_path),
+            mapping.instance_object.path_id
+        )).or_default() += 1;
+    }
     let mut source_objects = level_mappings.iter()
         .map(|mapping| mapping.instance_object.clone())
         .collect::<Vec<_>>();
@@ -1570,6 +1577,13 @@ fn compose_unity_prefab_variant_scene_mapping(
 
     for intermediate in source_objects {
         let intermediate_key = (normalize(&intermediate.file_path), intermediate.path_id);
+        if intermediate_mapping_counts.get(&intermediate_key).copied().unwrap_or_default() > 1 {
+            unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "reason":"variant asset object has multiple source-object mappings"
+            }));
+            continue;
+        }
         if !seen_intermediate.insert(intermediate_key) {
             unresolved.push(serde_json::json!({
                 "intermediate_instance_object":intermediate,
@@ -4091,6 +4105,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     "root_prefab_instance":{"file_path":root_file,"path_id":root_id},
                     "composed_mapping":composed_mapping,
                     "materialization":materialization,
+                    "unapplied_override_count":variant_export["unapplied_overrides"].as_array().map_or(0, Vec::len),
                     "applied_before_scene_instance_overrides":true
                 }));
             }
@@ -4233,9 +4248,9 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }
         }
 
-        // Apply only nested Prefab scalar overlays whose source-to-scene mapping
-        // is complete. PPtr and add/remove operations remain explicit until their
-        // references can be translated across both instance boundaries.
+        // Apply nested Prefab overlays and operations only after ownership and
+        // source-to-scene mappings have been proven unique. Unresolved references
+        // and add/remove operations remain visible in the per-candidate reports.
         let mut nested_prefab_materialization_reports = Vec::new();
         let variant_materialized_level_count = variant_level_count;
         let variant_composed_object_mapping_count = variant_composed_mapping_count;
@@ -4464,7 +4479,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "nested_prefab_scalar_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["scalar_overlays_materialized"] == true)
                     && !nested_prefab_materialization_reports.is_empty(),
                 "nested_prefabs_materialized": false,
-                "remaining_work": ["remap nested Prefab PPtr overrides through composed instance mappings", "merge nested Prefab additions and removals into the scene hierarchy", "materialize Prefab Variant inheritance overrides and hierarchy operations", "complete Unity runtime component semantics"]
+                "remaining_work": ["finalize hierarchy conflict semantics for nested and variant add/remove operations", "validate variant and nested-Prefab reconstruction against real Unity exports", "complete Unity runtime component semantics"]
             }
         })
     }).collect::<Vec<_>>();
