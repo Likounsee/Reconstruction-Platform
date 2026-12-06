@@ -3482,15 +3482,13 @@ mod tests {
         let warnings = report["warnings"].as_array().unwrap();
         assert!(warnings.iter().any(|warning| warning["kind"] == "ambiguous_transform_owner"));
         assert!(warnings.iter().any(|warning| warning["kind"] == "ambiguous_parent_transform_owner"));
-        // The ambiguous parent must not receive an invented child link.
-        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
+        // No new parent/child edge is invented while the parent owner is ambiguous.
+        assert_eq!(report["parent_child_links_rebuilt"], 0);
+        // Existing references are retained because the data is ambiguous, not proven stale.
+        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 11);
         assert!(objects[2]["transform"]["children"].as_array().unwrap().is_empty());
-        // References to ambiguous Transforms are retained rather than guessed away.
         assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 10);
-        // The original child reference is stale only when ownership is unique;
-        // it was removed because Transform 11 is uniquely represented, while
-        // the parent edge to ambiguous Transform 10 was deliberately not rebuilt.
-        assert!(objects[1]["transform"]["parent"]["path_id"] == 10);
+        assert_eq!(objects[1]["transform"]["parent"]["path_id"], 10);
     }
 
     #[test]
