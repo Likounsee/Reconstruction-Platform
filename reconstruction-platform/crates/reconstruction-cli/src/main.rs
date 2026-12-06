@@ -3505,6 +3505,17 @@ mod tests {
         );
         assert_eq!(unverified[0]["ownership_verified"], false);
         assert_eq!(unverified[0]["relationship"], "same_source_asset_file_candidate");
+
+        // A shared Transform must never be attributed to whichever GameObject
+        // happened to be encountered first.
+        let mut duplicate_socket = socket.clone();
+        duplicate_socket.path_id = 4;
+        duplicate_socket.name = Some("DuplicateOwner".into());
+        let ambiguous = build_unity_nested_prefab_candidates(
+            &outer, &[nested], &[root, socket, duplicate_socket]
+        );
+        assert_eq!(ambiguous[0]["ownership_verified"], false);
+        assert!(ambiguous[0]["ownership_path"].as_array().unwrap().is_empty());
     }
 
     #[test]
