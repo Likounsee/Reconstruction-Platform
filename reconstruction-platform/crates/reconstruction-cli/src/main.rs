@@ -4186,7 +4186,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "nested_prefab_scalar_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["scalar_overlays_materialized"] == true)
                     && !nested_prefab_materialization_reports.is_empty(),
                 "nested_prefabs_materialized": false,
-                "remaining_work": ["remap nested Prefab PPtr overrides through composed instance mappings", "merge nested Prefab additions and removals into the scene hierarchy", "recursively compose deeper nested Prefabs and variants", "complete Unity runtime component semantics"]
+                "remaining_work": ["remap nested Prefab PPtr overrides through composed instance mappings", "merge nested Prefab additions and removals into the scene hierarchy", "materialize Prefab Variant inheritance overrides and hierarchy operations", "complete Unity runtime component semantics"]
             }
         })
     }).collect::<Vec<_>>();
