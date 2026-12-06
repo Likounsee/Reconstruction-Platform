@@ -77,7 +77,8 @@
 - [x] Composition des mappings imbriqués à travers l'instance parent : chaînage source enfant → objet intermédiaire du Prefab parent → objet d'instance de scène, avec rejet explicite des correspondances absentes ou multiples.
 - [x] Première matérialisation des overlays scalaires des Prefabs imbriqués : GameObject, Transform et propriétés de composants sont appliqués aux copies de scène uniquement via des mappings composés uniques.
 - [x] Remappage des PPtr imbriqués lorsque la cible appartient au graphe du Prefab enfant : résolution source enfant → instance intermédiaire → objet de scène, avec rejet des mappings absents ou ambigus ; les références vers des assets externes sont conservées.
-- [ ] Matérialisation des ajouts/suppressions imbriqués et reconstruction complète des hiérarchies profondes/variantes.
+- [x] Matérialisation des suppressions imbriquées lorsque les mappings sont uniques : retrait des composants, GameObjects, Transform et descendants concernés, puis élagage des références enfants obsolètes ; les cibles absentes/ambiguës restent signalées.
+- [ ] Matérialisation des ajouts imbriqués (GameObjects/composants) et reconstruction complète des hiérarchies profondes/variantes.
 - [ ] Fusion complète des snapshots imbriqués dans la hiérarchie de scène : remappage des PPtr, ajouts/suppressions et rattachements après validation des mappings ; récursion des Prefabs imbriqués profonds et variantes.
 - [ ] Matérialisation complète de la hiérarchie Prefab : rattachement déterministe de tous les objets ajoutés à leurs parents, propagation des modifications de hiérarchie dans les deux sens, Prefabs imbriqués et variantes, validation sur des jeux Unity réels.
 - [x] Validation des PPtr d'overrides et des références Prefab : chaque cible résolue est reliée à l'objet indexé ; les cibles absentes restent explicitement marquées non résolues et ne sont jamais déclarées valides par défaut.
