@@ -2600,6 +2600,33 @@ fn compose_unity_nested_prefab_mappings(
         }
     }
 
+    let mut unresolved_operation_mappings = Vec::new();
+    let mut operation_mapping_count = 0usize;
+    for reference in nested.added_game_objects.iter().chain(nested.added_components.iter()) {
+        match parent_by_source.get(&key(reference)).map(Vec::as_slice) {
+            Some([parent_mapping]) => {
+                operation_mapping_count += 1;
+                composed.push(serde_json::json!({
+                    "source_object": reference,
+                    "intermediate_instance_object": reference,
+                    "instance_object": parent_mapping.instance_object,
+                    "class_id": parent_mapping.class_id,
+                    "nested_prefab_instance": nested_ref,
+                    "parent_prefab_instance": parent_ref,
+                    "mapping_kind": "nested_added_operation"
+                }));
+            }
+            Some(_) => unresolved_operation_mappings.push(serde_json::json!({
+                "target": reference,
+                "reason": "added nested object maps to multiple parent instance objects"
+            })),
+            None => unresolved_operation_mappings.push(serde_json::json!({
+                "target": reference,
+                "reason": "added nested object has no unique parent instance mapping"
+            })),
+        }
+    }
+
     let mapping_count = mappings.iter().filter(|mapping| same_instance(&mapping.prefab_instance, &nested_ref)).count();
     let composed_count = composed.len();
     serde_json::json!({
@@ -2607,9 +2634,14 @@ fn compose_unity_nested_prefab_mappings(
         "mapping_count": mapping_count,
         "composed_count": composed_count,
         "unresolved_count": unresolved.len(),
-        "fully_composed": mapping_count > 0 && unresolved.is_empty() && composed_count == mapping_count,
+        "operation_mapping_count": operation_mapping_count,
+        "unresolved_operation_mapping_count": unresolved_operation_mappings.len(),
+        "fully_composed": mapping_count > 0 && unresolved.is_empty()
+            && composed_count >= mapping_count
+            && unresolved_operation_mappings.is_empty(),
         "mappings": composed,
         "unresolved_mappings": unresolved,
+        "unresolved_operation_mappings": unresolved_operation_mappings,
         "materialized": false
     })
 }
