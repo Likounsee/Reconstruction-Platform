@@ -3918,6 +3918,42 @@ mod tests {
     }
 
     #[test]
+    fn materializes_nested_component_scalar_overrides_without_replacing_reference_edges() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {"objects":[{
+                "instance_object":{"file_path":"assets/character.prefab","path_id":30},
+                "class_id":23,
+                "component_overlay":{"applied_properties":[
+                    {"property_path":"m_Enabled","value":{"Bool":false}},
+                    {"property_path":"m_Opacity","value":{"Float":0.25}}
+                ]}
+            }]}
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[{
+                "intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":30},
+                "instance_object":{"file_path":"level0","path_id":300}
+            }]
+        });
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":200,
+            "components":[{
+                "file_path":"level0","path_id":300,"enabled":true,
+                "properties":[{"property_path":"m_Opacity","value":{"Float":1.0}}],
+                "references":[{"property_path":"m_Mesh","target_file_path":"assets/shared.assets","target_path_id":77,"target_resolved":true}]
+            }]
+        })];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["component_overlays_applied"], 2);
+        assert_eq!(report["scalar_overlays_materialized"], true);
+        assert_eq!(scene[0]["components"][0]["enabled"], false);
+        assert_eq!(scene[0]["components"][0]["properties"][0]["value"]["Float"], 0.25);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 77);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], true);
+    }
+
+    #[test]
     fn refuses_nested_prefab_scalar_overlay_when_scene_mapping_is_missing() {
         let nested_export = serde_json::json!({
             "instance_snapshot": {"objects":[{
