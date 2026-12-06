@@ -3322,7 +3322,7 @@ mod tests {
         assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
         assert!(objects[2]["transform"]["children"].as_array().unwrap().is_empty());
         // The original child reference is stale only when ownership is unique;
-        // it was removed because Transform 20 is uniquely represented, while
+        // it was removed because Transform 11 is uniquely represented, while
         // the parent edge to ambiguous Transform 10 was deliberately not rebuilt.
         assert!(objects[1]["transform"]["parent"]["path_id"] == 10);
     }
