@@ -2070,15 +2070,46 @@ fn reconcile_unity_scene_transform_hierarchy(
         })
     }).collect::<Vec<_>>();
 
-    // Remove stale child edges only when the referenced Transform has one
-    // unambiguous in-scene owner. Ambiguous references are preserved verbatim.
+    // Record authoritative parent data only when the serialized field exists.
+    // Missing parent data is not equivalent to a root Transform: preserve its
+    // existing child edges rather than deleting information we cannot verify.
+    let mut known_parents = BTreeMap::<(String, i64), Option<(String, i64)>>::new();
+    for (transform_key, &owner_index) in &unique_owners {
+        let transform = &game_objects[owner_index]["transform"];
+        let Some(transform_object) = transform.as_object() else { continue };
+        let Some(parent_value) = transform_object.get("parent") else { continue };
+        let parent_key = if parent_value.is_null() {
+            None
+        } else if let (Some(file), Some(path_id)) = (
+            parent_value["file_path"].as_str(), parent_value["path_id"].as_i64()
+        ) {
+            Some(key(file, path_id))
+        } else {
+            // Malformed parent metadata is unknown, not a root declaration.
+            continue;
+        };
+        known_parents.insert(transform_key.clone(), parent_key);
+    }
+
+    // Remove a child edge only when the child's known parent explicitly
+    // contradicts the GameObject whose child list currently contains it.
     for object in game_objects.iter_mut() {
+        let parent_key = object["transform"]["path_id"].as_i64()
+            .and_then(|path_id| object["transform"]["file_path"].as_str()
+                .map(|file| key(file, path_id)));
         if let Some(children) = object["transform"]["children"].as_array_mut() {
             children.retain(|child| {
                 let (Some(file), Some(path_id)) = (
                     child["file_path"].as_str(), child["path_id"].as_i64()
                 ) else { return true };
-                !unique_owners.contains_key(&key(file, path_id))
+                let child_key = key(file, path_id);
+                match (parent_key.as_ref(), known_parents.get(&child_key)) {
+                    (Some(current_parent), Some(expected_parent)) => {
+                        expected_parent.as_ref() == Some(current_parent)
+                    }
+                    // Unknown child ownership/parent data must remain visible.
+                    _ => true,
+                }
             });
         }
     }
@@ -2101,8 +2132,13 @@ fn reconcile_unity_scene_transform_hierarchy(
             }));
             continue;
         }
-        if owners.get(&child_key).is_some_and(|indices| indices.len() != 1) {
-            // The child Transform itself cannot be represented uniquely.
+        if !unique_owners.contains_key(&child_key) {
+            if owners.contains_key(&child_key) {
+                warnings.push(serde_json::json!({
+                    "kind": "ambiguous_child_transform_owner",
+                    "transform": {"file_path": child_file, "path_id": child_id}
+                }));
+            }
             continue;
         }
         if owners.get(&parent_key).is_some_and(|indices| indices.len() > 1) {
@@ -2116,6 +2152,12 @@ fn reconcile_unity_scene_transform_hierarchy(
         if unique_owners.contains_key(&parent_key) {
             parent_edges.insert(child_key.clone(), parent_key.clone());
             links.push((child_key, parent_key));
+        } else {
+            warnings.push(serde_json::json!({
+                "kind": "unresolved_parent_transform",
+                "child_transform": {"file_path": child_file, "path_id": child_id},
+                "parent_transform": {"file_path": parent_file, "path_id": parent_id}
+            }));
         }
     }
 
@@ -2129,7 +2171,7 @@ fn reconcile_unity_scene_transform_hierarchy(
             if !children.iter().any(|entry| {
                 entry["path_id"].as_i64() == Some(child_id)
                     && entry["file_path"].as_str().is_some_and(|file| {
-                        key(file, child_id).0 == key(&child_file, child_id).0
+                        key(file, child_id).0 == child_key.0
                     })
             }) {
                 children.push(serde_json::json!({"file_path": child_file, "path_id": child_id}));
@@ -3386,6 +3428,28 @@ mod tests {
         objects[2]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":10});
         let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
         assert!(report["warnings"].as_array().unwrap().iter().any(|warning| warning["kind"] == "transform_parent_cycle"));
+    }
+
+    #[test]
+    fn preserves_child_edges_when_the_child_parent_metadata_is_missing() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0", "path_id": 1,
+                "transform": {
+                    "path_id": 10, "parent": null,
+                    "children": [{"file_path": "level0", "path_id": 20}]
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 2,
+                "transform": {"path_id": 20, "children": []}
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["parent_child_links_rebuilt"], 0);
+        assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 1);
+        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 20);
     }
 
     #[test]
