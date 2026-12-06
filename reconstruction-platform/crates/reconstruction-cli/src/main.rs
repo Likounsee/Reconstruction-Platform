@@ -1506,6 +1506,117 @@ fn unity_external_stream_metadata(
 /// interchange manifest. Unknown component payloads and unresolved PPtrs are retained.
 /// Build a per-instance copy of the affected component properties. Source graph
 /// nodes are never mutated: each PrefabInstance receives its own overlay payload.
+/// Analyze a PrefabInstance's source asset for Unity Prefab Variant inheritance.
+/// A root PrefabInstance inside a .prefab asset (no Transform parent) is treated
+/// as a variant link only when that asset has exactly one such root candidate.
+/// This is intentionally analysis-only: variant overrides are not flattened here.
+fn analyze_unity_prefab_variant_inheritance(
+    instance: &reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+) -> serde_json::Value {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let is_prefab_asset = |path: &str| normalize(path).ends_with(".prefab");
+    let mut current = instance.source_prefab.clone();
+    let mut visited = BTreeSet::new();
+    let mut chain = Vec::<serde_json::Value>::new();
+    let mut unresolved = Vec::<serde_json::Value>::new();
+
+    while let Some(source_asset) = current {
+        if !is_prefab_asset(&source_asset.file_path) {
+            break;
+        }
+        let asset_key = normalize(&source_asset.file_path);
+        if !visited.insert(asset_key.clone()) {
+            unresolved.push(serde_json::json!({
+                "asset":source_asset,
+                "reason":"Prefab Variant inheritance cycle detected"
+            }));
+            break;
+        }
+
+        let roots = all_prefabs.iter().filter(|candidate| {
+            normalize(&candidate.file_path) == asset_key
+                && is_prefab_asset(&candidate.file_path)
+                && candidate.transform_parent.is_none()
+                && candidate.source_prefab.is_some()
+        }).collect::<Vec<_>>();
+
+        if roots.is_empty() {
+            break;
+        }
+        if roots.len() != 1 {
+            unresolved.push(serde_json::json!({
+                "asset":source_asset,
+                "candidate_count":roots.len(),
+                "reason":"multiple root PrefabInstances make variant classification ambiguous"
+            }));
+            break;
+        }
+
+        let root = roots[0];
+        let mut override_keys = BTreeMap::<(String, i64, String), usize>::new();
+        let mut duplicate_overrides = Vec::new();
+        for (index, modification) in root.modifications.iter().enumerate() {
+            let Some(target) = &modification.target else { continue };
+            let Some(property_path) = &modification.property_path else { continue };
+            let key = (
+                normalize(&target.file_path),
+                target.path_id,
+                property_path.clone()
+            );
+            if let Some(previous) = override_keys.insert(key, index) {
+                duplicate_overrides.push(serde_json::json!({
+                    "previous_index":previous,
+                    "overridden_index":index,
+                    "target":target,
+                    "property_path":property_path,
+                    "reason":"same variant level contains repeated overrides; serialized order is retained"
+                }));
+            }
+        }
+
+        chain.push(serde_json::json!({
+            "variant_asset":source_asset,
+            "root_prefab_instance":{
+                "file_path":root.file_path,
+                "path_id":root.path_id
+            },
+            "base_prefab":root.source_prefab,
+            "modification_count":root.modifications.len(),
+            "added_game_object_count":root.added_game_objects.len(),
+            "added_component_count":root.added_components.len(),
+            "removed_game_object_count":root.removed_game_objects.len(),
+            "removed_component_count":root.removed_components.len(),
+            "duplicate_override_keys":duplicate_overrides
+        }));
+        current = root.source_prefab.clone();
+    }
+
+    let is_variant = !chain.is_empty();
+    let depth = chain.len();
+    chain.reverse(); // base -> derived order
+    serde_json::json!({
+        "format":"unity-prefab-variant-inheritance-v1",
+        "classification":if is_variant {"variant_chain"} else {"regular_prefab_or_unclassified"},
+        "is_variant":is_variant,
+        "inheritance_depth":depth,
+        "base_prefab":chain.first().and_then(|entry|entry["base_prefab"].as_object())
+            .map(|_| chain.first().unwrap()["base_prefab"].clone()),
+        "chain":chain,
+        "unresolved":unresolved,
+        "inheritance_chain_resolved":unresolved.is_empty(),
+        "overrides_materialized":false,
+        "remaining_work":[
+            "map each variant level's target PPtrs through stripped-object mappings",
+            "merge base, intermediate and derived overrides with per-property precedence",
+            "apply variant additions/removals and hierarchy changes to concrete scene copies",
+            "validate variant classification against real Unity exports and nested-prefab edge cases"
+        ]
+    })
+}
+
 fn build_unity_prefab_instance_export(
     prefab: &reconstruction_analysis::UnityPrefabInstanceNode,
     components: &[reconstruction_analysis::UnityComponentNode],
@@ -3584,6 +3695,10 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 &graph.prefab_object_mappings
             ))
             .collect::<Vec<_>>();
+        for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
+            exported["variant_inheritance"] =
+                analyze_unity_prefab_variant_inheritance(prefab, &graph.prefab_instances);
+        }
         let mut nested_prefab_candidate_count = 0usize;
         let mut nested_prefab_mapping_composed_count = 0usize;
         let mut nested_prefab_mapping_unresolved_count = 0usize;
