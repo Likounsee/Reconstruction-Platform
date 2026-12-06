@@ -2095,8 +2095,11 @@ fn reconcile_unity_scene_transform_hierarchy(
     // contradicts the GameObject whose child list currently contains it.
     for object in game_objects.iter_mut() {
         let parent_key = object["transform"]["path_id"].as_i64()
-            .and_then(|path_id| object["transform"]["file_path"].as_str()
-                .map(|file| key(file, path_id)));
+            .and_then(|path_id| {
+                object["transform"]["file_path"].as_str()
+                    .or_else(|| object["file_path"].as_str())
+                    .map(|file| key(file, path_id))
+            });
         if let Some(children) = object["transform"]["children"].as_array_mut() {
             children.retain(|child| {
                 let (Some(file), Some(path_id)) = (
