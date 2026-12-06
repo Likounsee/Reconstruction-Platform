@@ -3501,7 +3501,7 @@ mod tests {
         let mut missing_parent = nested.clone();
         missing_parent.transform_parent = None;
         let unverified = build_unity_nested_prefab_candidates(
-            &outer, &[missing_parent], &[root, socket]
+            &outer, &[missing_parent], &[root.clone(), socket.clone()]
         );
         assert_eq!(unverified[0]["ownership_verified"], false);
         assert_eq!(unverified[0]["relationship"], "same_source_asset_file_candidate");
