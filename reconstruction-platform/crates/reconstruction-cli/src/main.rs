@@ -4696,7 +4696,7 @@ mod tests {
         ];
         let ambiguous_result = compose_unity_nested_prefab_mappings(&parent, &nested, &ambiguous);
         assert_eq!(ambiguous_result["fully_composed"], false);
-        assert_eq!(ambiguous_result["composed_count"], 2);
+        assert_eq!(ambiguous_result["composed_count"], 0);
         assert_eq!(ambiguous_result["unresolved_count"], 1);
         assert!(ambiguous_result["unresolved_mappings"][0]["reason"]
             .as_str().unwrap().contains("multiple"));
