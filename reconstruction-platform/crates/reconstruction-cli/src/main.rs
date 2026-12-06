@@ -2696,7 +2696,6 @@ fn materialize_unity_nested_prefab_overlays(
             for property in applied {
                 let Some(path) = property["property_path"].as_str() else { continue };
                 let Some(value) = property.get("value").and_then(scalar) else {
-                    if property.get("object_reference").is_some() { unsupported_reference_overrides += 1; }
                     continue;
                 };
                 let field = match (path, value) {
@@ -2733,7 +2732,6 @@ fn materialize_unity_nested_prefab_overlays(
             for property in applied {
                 let Some(path) = property["property_path"].as_str() else { continue };
                 let Some(value) = property.get("value").and_then(scalar) else {
-                    if property.get("object_reference").is_some() { unsupported_reference_overrides += 1; }
                     continue;
                 };
                 let Some((field, axis)) = path.split_once('.') else {
@@ -2790,7 +2788,6 @@ fn materialize_unity_nested_prefab_overlays(
             for property in applied {
                 let Some(path) = property["property_path"].as_str() else { continue };
                 let Some(value) = property.get("value").and_then(scalar) else {
-                    if property.get("object_reference").is_some() { unsupported_reference_overrides += 1; }
                     continue;
                 };
                 if let Some(properties) = component["properties"].as_array_mut() {
@@ -3473,6 +3470,10 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "nested_prefab_mapping_unresolved_count": nested_prefab_mapping_unresolved_count,
                 "nested_prefab_mapping_fully_composed_count": nested_prefab_mapping_fully_composed_count,
                 "nested_prefab_scalar_overlay_count": nested_prefab_scalar_overlay_count,
+                "nested_prefab_reference_override_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["reference_overrides_applied"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_unresolved_reference_override_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["unresolved_reference_override_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
                 "nested_prefab_materialization_reports": nested_prefab_materialization_reports,
                 "nested_prefab_scalar_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["scalar_overlays_materialized"] == true)
                     && !nested_prefab_materialization_reports.is_empty(),
