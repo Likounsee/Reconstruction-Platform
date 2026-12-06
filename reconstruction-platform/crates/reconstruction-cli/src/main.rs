@@ -2620,7 +2620,7 @@ fn compose_unity_nested_prefab_mappings(
 fn materialize_unity_nested_prefab_overlays(
     nested_export: &serde_json::Value,
     composed_mapping: &serde_json::Value,
-    game_objects: &mut [serde_json::Value],
+    game_objects: &mut Vec<serde_json::Value>,
 ) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
 
