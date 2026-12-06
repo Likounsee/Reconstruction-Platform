@@ -1510,6 +1510,156 @@ fn unity_external_stream_metadata(
 /// A root PrefabInstance inside a .prefab asset (no Transform parent) is treated
 /// as a variant link only when that asset has exactly one such root candidate.
 /// This is intentionally analysis-only: variant overrides are not flattened here.
+/// Compose one Prefab Variant level's object identities through every
+/// derived variant and finally into the concrete scene PrefabInstance.
+/// The returned intermediate key is always the object in this variant asset,
+/// matching the instance_snapshot emitted by build_unity_prefab_instance_export.
+fn compose_unity_prefab_variant_scene_mapping(
+    scene_instance: &reconstruction_analysis::UnityPrefabInstanceNode,
+    inheritance_chain: &[serde_json::Value],
+    level_index: usize,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+    prefab_mappings: &[reconstruction_analysis::UnityPrefabObjectMapping],
+) -> serde_json::Value {
+    use std::collections::BTreeSet;
+
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let same_ref = |left: &reconstruction_analysis::UnityAssetObjectReference,
+                    right: &reconstruction_analysis::UnityAssetObjectReference| {
+        left.path_id == right.path_id && normalize(&left.file_path) == normalize(&right.file_path)
+    };
+    let root_ref = |entry: &serde_json::Value| -> Option<reconstruction_analysis::UnityAssetObjectReference> {
+        Some(reconstruction_analysis::UnityAssetObjectReference {
+            file_path: entry["root_prefab_instance"]["file_path"].as_str()?.to_owned(),
+            path_id: entry["root_prefab_instance"]["path_id"].as_i64()?,
+        })
+    };
+    let Some(level) = inheritance_chain.get(level_index) else {
+        return serde_json::json!({"fully_composed":false,"mappings":[],"unresolved_mappings":[{"reason":"variant chain level is missing"}]});
+    };
+    let Some(level_root) = root_ref(level) else {
+        return serde_json::json!({"fully_composed":false,"mappings":[],"unresolved_mappings":[{"reason":"variant root PrefabInstance reference is incomplete"}]});
+    };
+    let Some(level_node) = all_prefabs.iter().find(|candidate| {
+        same_ref(
+            &reconstruction_analysis::UnityAssetObjectReference {
+                file_path: candidate.file_path.clone(), path_id: candidate.path_id
+            },
+            &level_root
+        )
+    }) else {
+        return serde_json::json!({"fully_composed":false,"mappings":[],"unresolved_mappings":[{"root_prefab_instance":level_root,"reason":"variant root PrefabInstance is absent from the asset graph"}]});
+    };
+
+    let level_mappings = prefab_mappings.iter().filter(|mapping| {
+        same_ref(&mapping.prefab_instance, &level_root)
+    }).collect::<Vec<_>>();
+    let mut mappings = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut seen_intermediate = BTreeSet::new();
+
+    let mut source_objects = level_mappings.iter()
+        .map(|mapping| mapping.instance_object.clone())
+        .collect::<Vec<_>>();
+    source_objects.extend(level_node.added_game_objects.iter().cloned());
+    source_objects.extend(level_node.added_components.iter().cloned());
+    source_objects.sort_by(|left, right| {
+        (normalize(&left.file_path), left.path_id).cmp(&(normalize(&right.file_path), right.path_id))
+    });
+    source_objects.dedup_by(|left, right| same_ref(left, right));
+
+    for intermediate in source_objects {
+        let intermediate_key = (normalize(&intermediate.file_path), intermediate.path_id);
+        if !seen_intermediate.insert(intermediate_key) {
+            unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "reason":"variant asset object has duplicate intermediate mappings"
+            }));
+            continue;
+        }
+        let mut current = intermediate.clone();
+        let mut failed = None;
+
+        // Walk from this variant level toward the most-derived variant asset.
+        for next_level in inheritance_chain.iter().skip(level_index + 1) {
+            let Some(next_root) = root_ref(next_level) else {
+                failed = Some("derived variant root reference is incomplete");
+                break;
+            };
+            let candidates = prefab_mappings.iter().filter(|mapping| {
+                same_ref(&mapping.prefab_instance, &next_root)
+                    && same_ref(&mapping.source_object, &current)
+            }).collect::<Vec<_>>();
+            match candidates.as_slice() {
+                [mapping] => current = mapping.instance_object.clone(),
+                [] => {
+                    failed = Some("object has no mapping through a derived variant level");
+                    break;
+                }
+                _ => {
+                    failed = Some("object has multiple mappings through a derived variant level");
+                    break;
+                }
+            }
+        }
+
+        if let Some(reason) = failed {
+            unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "last_resolved_object":current,
+                "reason":reason
+            }));
+            continue;
+        }
+
+        let scene_candidates = prefab_mappings.iter().filter(|mapping| {
+            same_ref(
+                &mapping.prefab_instance,
+                &reconstruction_analysis::UnityAssetObjectReference {
+                    file_path:scene_instance.file_path.clone(),
+                    path_id:scene_instance.path_id
+                }
+            ) && same_ref(&mapping.source_object, &current)
+        }).collect::<Vec<_>>();
+        match scene_candidates.as_slice() {
+            [mapping] => mappings.push(serde_json::json!({
+                "source_object":intermediate,
+                "intermediate_instance_object":intermediate,
+                "instance_object":mapping.instance_object,
+                "class_id":level_mappings.iter().find(|candidate| same_ref(&candidate.instance_object,&intermediate))
+                    .and_then(|candidate| candidate.class_id)
+                    .or(mapping.class_id),
+                "variant_level":level_index
+            })),
+            [] => unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "last_resolved_object":current,
+                "reason":"derived variant object has no mapping into the concrete scene instance"
+            })),
+            _ => unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "last_resolved_object":current,
+                "reason":"derived variant object maps to multiple concrete scene objects"
+            }))
+        }
+    }
+
+    let mapping_count = level_mappings.len();
+    let composed_count = mappings.len();
+    serde_json::json!({
+        "format":"unity-prefab-variant-composed-mapping-v1",
+        "variant_root_prefab_instance":level_root,
+        "mapping_count":mapping_count,
+        "composed_count":composed_count,
+        "unresolved_count":unresolved.len(),
+        "fully_composed":!mappings.is_empty() && unresolved.is_empty()
+            && composed_count >= mapping_count,
+        "mappings":mappings,
+        "unresolved_mappings":unresolved,
+        "materialized":false
+    })
+}
+
 fn analyze_unity_prefab_variant_inheritance(
     instance: &reconstruction_analysis::UnityPrefabInstanceNode,
     all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
