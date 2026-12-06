@@ -2784,12 +2784,11 @@ fn materialize_unity_nested_prefab_overlays(
                     continue;
                 };
                 if let Some(properties) = component["properties"].as_array_mut() {
+                    let encoded_value = property["value"].clone();
                     if let Some(existing) = properties.iter_mut().find(|value| value["property_path"].as_str() == Some(path)) {
-                        existing["value"] = serde_json::to_value(match path {
-                            _ => value.clone()
-                        }).unwrap_or(value.clone());
+                        existing["value"] = encoded_value.clone();
                     } else {
-                        properties.push(serde_json::json!({"property_path": path, "value": value}));
+                        properties.push(serde_json::json!({"property_path": path, "value": encoded_value}));
                     }
                     if path == "m_Enabled" {
                         if let Some(enabled) = value.as_bool() { component["enabled"] = serde_json::json!(enabled); }
@@ -2817,7 +2816,7 @@ fn materialize_unity_nested_prefab_overlays(
         "unresolved_targets": unresolved_targets,
         "unsupported_reference_override_count": unsupported_reference_overrides,
         "unmaterialized_add_remove_operation_count": unsupported_operations,
-        "overlays_materialized": unresolved_targets.is_empty(),
+        "scalar_overlays_materialized": unresolved_targets.is_empty() && unsupported_reference_overrides == 0,
         "fully_materialized": false,
         "remaining_work": [
             "remap nested Prefab PPtr overrides through parent and nested instance mappings",
@@ -3342,7 +3341,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "nested_prefab_mapping_fully_composed_count": nested_prefab_mapping_fully_composed_count,
                 "nested_prefab_scalar_overlay_count": nested_prefab_scalar_overlay_count,
                 "nested_prefab_materialization_reports": nested_prefab_materialization_reports,
-                "nested_prefab_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["overlays_materialized"] == true)
+                "nested_prefab_scalar_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["scalar_overlays_materialized"] == true)
                     && !nested_prefab_materialization_reports.is_empty(),
                 "nested_prefabs_materialized": false,
                 "remaining_work": ["remap nested Prefab PPtr overrides through composed instance mappings", "merge nested Prefab additions and removals into the scene hierarchy", "recursively compose deeper nested Prefabs and variants", "complete Unity runtime component semantics"]
@@ -3911,7 +3910,7 @@ mod tests {
         assert_eq!(report["scalar_overlays_applied"], 3);
         assert_eq!(report["object_and_transform_overlays_applied"], 3);
         assert_eq!(report["unresolved_target_count"], 0);
-        assert_eq!(report["overlays_materialized"], true);
+        assert_eq!(report["scalar_overlays_materialized"], true);
         assert_eq!(report["fully_materialized"], false);
         assert_eq!(scene[0]["name"], "Nested weapon");
         assert_eq!(scene[0]["active"], false);
@@ -3934,7 +3933,7 @@ mod tests {
         let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
         assert_eq!(report["scalar_overlays_applied"], 0);
         assert_eq!(report["unresolved_target_count"], 1);
-        assert_eq!(report["overlays_materialized"], false);
+        assert_eq!(report["scalar_overlays_materialized"], false);
         assert_eq!(scene[0]["name"], "Keep");
     }
 
