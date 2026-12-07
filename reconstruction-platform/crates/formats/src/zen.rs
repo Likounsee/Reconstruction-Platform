@@ -134,6 +134,7 @@ pub struct ZenPackageSummaryReport {
     pub dependency_bundle_headers: Vec<ZenDependencyBundleHeader>,
     pub dependency_entry_count: u32,
     pub dependency_entries_raw: Vec<i32>,
+    pub imported_package_names: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -159,6 +160,85 @@ fn table_count(start: usize, end: usize, width: usize, label: &str) -> Result<u3
     let count = bytes / width;
     if count > MAX_TABLE_ENTRIES as usize { return Err(invalid(format!("{label} count exceeds the safety limit"))); }
     Ok(count as u32)
+}
+
+fn decode_imported_package_names(bytes: &[u8], start: usize, end: usize) -> Result<Vec<String>, FormatError> {
+    if end < start || end > bytes.len() {
+        return Err(invalid("imported package-name range is outside the package header"));
+    }
+    if start == end {
+        return Ok(Vec::new());
+    }
+    let mut c = Cursor::new(&bytes[start..end]);
+    let count = c.u32()? as usize;
+    if count > MAX_ZEN_NAME_COUNT {
+        return Err(invalid(format!("imported package-name count {count} exceeds the safety limit")));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let string_bytes = c.u32()? as usize;
+    if string_bytes > MAX_ZEN_NAME_BYTES {
+        return Err(invalid("imported package-name strings exceed the safety limit"));
+    }
+    let _hash_version = c.u64()?;
+    let hash_bytes = count.checked_mul(8).ok_or_else(|| invalid("imported package-name hash table size overflows"))?;
+    let lengths_bytes = count.checked_mul(2).ok_or_else(|| invalid("imported package-name length table size overflows"))?;
+    if c.pos.checked_add(hash_bytes).and_then(|v| v.checked_add(lengths_bytes))
+        .is_none_or(|limit| limit > c.bytes.len()) {
+        return Err(invalid("imported package-name hash or length table exceeds its bounded section"));
+    }
+    c.take(hash_bytes)?;
+    let mut lengths = Vec::with_capacity(count);
+    let mut expected_string_bytes = 0_usize;
+    for _ in 0..count {
+        let raw = i16::from_be_bytes(c.take(2)?.try_into().map_err(|_| invalid("invalid imported package-name length"))?);
+        let (units, utf16) = if raw < 0 {
+            ((i32::from(raw) - i32::from(i16::MIN)) as usize, true)
+        } else {
+            (raw as usize, false)
+        };
+        let byte_len = units.checked_mul(if utf16 { 2 } else { 1 })
+            .ok_or_else(|| invalid("imported package-name length overflows"))?;
+        expected_string_bytes = expected_string_bytes.checked_add(byte_len)
+            .ok_or_else(|| invalid("imported package-name byte total overflows"))?;
+        lengths.push((units, utf16));
+    }
+    if expected_string_bytes != string_bytes {
+        return Err(invalid(format!("imported package-name batch declares {string_bytes} string bytes but lengths require {expected_string_bytes}")));
+    }
+    let string_data = c.take(string_bytes)?;
+    let mut string_pos = 0_usize;
+    let mut names = Vec::with_capacity(count);
+    for (units, utf16) in lengths {
+        let byte_len = units * if utf16 { 2 } else { 1 };
+        let raw = string_data.get(string_pos..string_pos + byte_len)
+            .ok_or_else(|| invalid("imported package-name string is truncated"))?;
+        string_pos += byte_len;
+        let name = if utf16 {
+            let words = raw.chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16(&words).map_err(|_| invalid("imported package-name contains invalid UTF-16"))?
+        } else {
+            String::from_utf8(raw.to_vec()).map_err(|_| invalid("imported package-name contains invalid UTF-8"))?
+        };
+        names.push(name);
+    }
+    let number_bytes = count.checked_mul(4).ok_or_else(|| invalid("imported package-name number table size overflows"))?;
+    if c.pos.checked_add(number_bytes).is_none_or(|limit| limit > c.bytes.len()) {
+        return Err(invalid("imported package-name number table exceeds its bounded section"));
+    }
+    for name in &mut names {
+        let number = c.i32()?;
+        if number < 0 {
+            return Err(invalid("imported package-name number is negative"));
+        }
+        if number > 0 {
+            name.push_str(&format!("_{}", number - 1));
+        }
+    }
+    Ok(names)
 }
 
 /// Inspect an already extracted Zen package chunk. The version argument is the
@@ -508,11 +588,16 @@ pub fn inspect_unreal_zen_package_summary(
             (header_count, headers, entry_count, raw)
         } else { (0, Vec::new(), 0, Vec::new()) };
 
+    let imported_package_names = if let Some(offset) = imported_package_names_offset {
+        decode_imported_package_names(&bytes, offset as usize, header_size as usize)?
+    } else {
+        Vec::new()
+    };
+
     let mut warnings = Vec::new();
     if name_map.is_empty() { warnings.push("Package name map is empty or not available for this legacy format".into()); }
     if package_name.is_none() && !name_map.is_empty() { warnings.push("Package summary name could not be resolved in the package name map".into()); }
     if versioning_info.as_ref().is_some_and(|info| info.zen_version > 3) { warnings.push("Zen package version is newer than the currently known enum values; raw value was preserved".into()); }
-    if container_header_version >= 5 { warnings.push("UE 5.6 cell import/export map offsets follow versioning information and are not decoded by this summary-only pass".into()); }
     if container_header_version < 3 { warnings.push("Legacy graph-data records are not decoded; only the summary and package maps are inspected".into()); }
 
     Ok(ZenPackageSummaryReport {
@@ -533,7 +618,7 @@ pub fn inspect_unreal_zen_package_summary(
         imported_package_names_offset, summary_size: summary_size as u32, import_count, imports_raw,
         export_count, exports, export_bundle_entry_count, export_bundle_entries,
         dependency_bundle_header_count, dependency_bundle_headers, dependency_entry_count,
-        dependency_entries_raw, warnings,
+        dependency_entries_raw, imported_package_names, warnings,
     })
 }
 
@@ -551,6 +636,48 @@ mod tests {
     fn put_u32(b: &mut Vec<u8>, v: u32) { b.extend_from_slice(&v.to_le_bytes()); }
     fn put_i32(b: &mut Vec<u8>, v: i32) { b.extend_from_slice(&v.to_le_bytes()); }
     fn put_u64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
+
+    #[test]
+    fn parses_imported_package_name_batch_and_number_suffixes() {
+        let mut b = Vec::new();
+        put_u32(&mut b, 0); put_u32(&mut b, 116); put_u64(&mut b, 0);
+        put_u32(&mut b, 0); put_u32(&mut b, 0);
+        put_i32(&mut b, 56); put_i32(&mut b, 64); put_i32(&mut b, 64);
+        put_i32(&mut b, 64); put_i32(&mut b, 64); put_i32(&mut b, 64); put_i32(&mut b, 64);
+        put_u32(&mut b, 0);
+        b.resize(56, 0);
+        put_u64(&mut b, 0xAABBCCDD);
+        assert_eq!(b.len(), 64);
+        put_u32(&mut b, 2); put_u32(&mut b, 8); put_u64(&mut b, 0xC1640000);
+        b.extend_from_slice(&[0; 16]);
+        b.extend_from_slice(&4_i16.to_be_bytes());
+        b.extend_from_slice(&4_i16.to_be_bytes());
+        b.extend_from_slice(b"CoreGame");
+        put_i32(&mut b, 0); put_i32(&mut b, 2);
+        assert_eq!(b.len(), 116);
+        let path = temp_file(&b);
+        let report = inspect_unreal_zen_package_summary(&path, 3).unwrap();
+        assert_eq!(report.imported_package_names, vec!["Core", "Game_1"]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_negative_imported_package_name_number() {
+        let mut b = Vec::new();
+        put_u32(&mut b, 0); put_u32(&mut b, 97); put_u64(&mut b, 0);
+        put_u32(&mut b, 0); put_u32(&mut b, 0);
+        put_i32(&mut b, 56); put_i32(&mut b, 64); put_i32(&mut b, 64);
+        put_i32(&mut b, 64); put_i32(&mut b, 64); put_i32(&mut b, 64); put_i32(&mut b, 64);
+        put_u32(&mut b, 0);
+        b.resize(56, 0); put_u64(&mut b, 0);
+        put_u32(&mut b, 1); put_u32(&mut b, 1); put_u64(&mut b, 0);
+        b.extend_from_slice(&[0; 8]); b.extend_from_slice(&1_i16.to_be_bytes());
+        b.extend_from_slice(b"X"); put_i32(&mut b, -1);
+        assert_eq!(b.len(), 97);
+        let path = temp_file(&b);
+        assert!(inspect_unreal_zen_package_summary(&path, 3).is_err());
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn parses_ue5_zen_summary_and_relationship_tables() {

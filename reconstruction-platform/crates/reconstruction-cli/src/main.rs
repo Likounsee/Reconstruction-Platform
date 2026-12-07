@@ -404,6 +404,7 @@ fn analyze_unreal_iostore(
                         "imported_public_export_hashes": summary.imported_public_export_hashes,
                         "package_name": summary.package_name,
                         "name_map_count": summary.name_map.len(),
+                        "imported_package_names": summary.imported_package_names,
                         "cell_import_count": summary.cell_imports_raw.len(),
                         "cell_export_count": summary.cell_exports.len(),
                         "cell_exports": summary.cell_exports,
@@ -449,7 +450,7 @@ fn analyze_unreal_iostore(
                 "ContainerHeader versions 3–5 only",
                 "optional segment package chunks are inventoried but not extracted",
                 "encrypted containers and Oodle compression are unsupported",
-                "Zen versioning info, global/local name maps, mapped-name resolution and UObject property serialization are not yet decoded",
+                "Global ScriptObjects and their global name map are not yet decoded; UObject property serialization remains unsupported",
                 "the public-key signature over the TOC is not verified",
             ],
         });
