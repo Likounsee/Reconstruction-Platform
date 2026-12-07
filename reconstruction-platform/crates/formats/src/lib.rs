@@ -1812,7 +1812,7 @@ mod tests {
         assert_eq!(footer.index_sha1, "ab".repeat(20));
         assert_eq!(footer.bytes_after_common_prefix, 160);
         assert_eq!(footer.index_encrypted, Some(true));
-        assert_eq!(footer.compression_methods, ["Zlib", "Gzip", "Oodle", "LZ4", "Zstd"]);
+        assert_eq!(footer.compression_methods, vec!["Zlib".to_owned(), "Gzip".to_owned(), "Oodle".to_owned(), "LZ4".to_owned(), "Zstd".to_owned()]);
         assert_eq!(footer.compression_index_width, None);
         assert!(footer.index_range_valid);
     }
@@ -2091,6 +2091,7 @@ mod tests {
 
     #[test]
     fn resolves_unreal_pak_v8_compression_method_names_and_rejects_bad_slots() {
+        use sha1::Digest as _;
         let mut bytes = unreal_pak_index_fixture(8, true);
         let path = temp_file("unreal-pak-v8-method", &bytes);
         let index = inspect_unreal_pak_index(&path).unwrap();
