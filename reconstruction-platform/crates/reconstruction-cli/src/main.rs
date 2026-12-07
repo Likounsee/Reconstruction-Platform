@@ -946,6 +946,7 @@ fn analyze_unreal_iostore(
             related_container_reports.push(report);
         }
         let mut global_script_objects_data: Vec<(u64, String)> = Vec::new();
+        let mut global_script_objects_bytes_extracted = 0_u64;
         let mut global_script_objects_report = serde_json::json!({
             "available": false,
             "reason": "global.utoc was not found beside the selected container"
@@ -968,7 +969,9 @@ fn analyze_unreal_iostore(
                         match extract_unreal_iostore_chunk_from_report(
                             &global_toc, script_chunks[0], &script_path, &options
                         ) {
-                            Ok(extracted) => match inspect_unreal_script_objects(&script_path) {
+                            Ok(extracted) => {
+                                global_script_objects_bytes_extracted = extracted.bytes_extracted;
+                                match inspect_unreal_script_objects(&script_path) {
                                 Ok(script_objects) => {
                                     global_script_objects_data = script_objects.script_objects.iter()
                                         .map(|object| (object.global_index_raw, object.object_name.clone()))
@@ -992,6 +995,7 @@ fn analyze_unreal_iostore(
                                         "file": "global-script-objects.bin",
                                         "error": error.to_string()
                                     });
+                                }
                                 }
                             },
                             Err(error) => {
@@ -1046,12 +1050,14 @@ fn analyze_unreal_iostore(
         let aggregate_file_count = header.packages.len()
             .checked_add(related_package_ids.len())
             .and_then(|count| count.checked_add(header.optional_segment_packages.len()))
+            .and_then(|count| count.checked_add(usize::from(global_script_objects_bytes_extracted > 0)))
             .ok_or("IoStore aggregate file count overflows")?;
         if aggregate_file_count > options.max_files {
             return Err(format!("primary, related and optional package count {aggregate_file_count} exceeds file limit {}", options.max_files).into());
         }
         let mut planned = Vec::with_capacity(header.packages.len());
         let mut total_bytes = header_location.length.checked_add(related_total_bytes)
+            .and_then(|bytes| bytes.checked_add(global_script_objects_bytes_extracted))
             .ok_or("IoStore aggregate extraction byte total overflows")?;
         if total_bytes > options.max_total_bytes {
             return Err("primary and related IoStore containers exceed the aggregate extraction byte limit".into());
@@ -1339,6 +1345,7 @@ fn analyze_unreal_iostore(
                 "soft_package_reference_count": header.soft_package_ids.len(),
             },
             "global_script_objects": global_script_objects_report,
+            "global_script_objects_bytes_extracted": global_script_objects_bytes_extracted,
             "related_containers": related_container_reports,
             "related_container_count": related_container_count,
             "base_packages_extracted": package_reports.len(),
