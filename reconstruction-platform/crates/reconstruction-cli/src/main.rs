@@ -353,29 +353,36 @@ fn analyze_unreal_iostore(
                         .map(|(index, _)| index).collect();
                     if script_chunks.len() == 1 {
                         let script_path = output_dir.join("global-script-objects.bin");
-                        let extracted = extract_unreal_iostore_chunk_from_report(
+                        match extract_unreal_iostore_chunk_from_report(
                             &global_toc, script_chunks[0], &script_path, &options
-                        )?;
-                        match inspect_unreal_script_objects(&script_path) {
-                            Ok(script_objects) => {
-                                global_script_objects_report = serde_json::json!({
-                                    "available": true,
-                                    "source_toc": global_toc_path.file_name().unwrap_or_default().to_string_lossy(),
-                                    "chunk_index": script_chunks[0],
-                                    "file": "global-script-objects.bin",
-                                    "bytes_extracted": extracted.bytes_extracted,
-                                    "blocks_read": extracted.blocks_read,
-                                    "name_count": script_objects.global_name_map.len(),
-                                    "script_object_count": script_objects.script_objects.len(),
-                                    "script_objects": script_objects.script_objects,
-                                    "warnings": script_objects.warnings,
-                                });
-                            }
+                        ) {
+                            Ok(extracted) => match inspect_unreal_script_objects(&script_path) {
+                                Ok(script_objects) => {
+                                    global_script_objects_report = serde_json::json!({
+                                        "available": true,
+                                        "source_toc": global_toc_path.file_name().unwrap_or_default().to_string_lossy(),
+                                        "chunk_index": script_chunks[0],
+                                        "file": "global-script-objects.bin",
+                                        "bytes_extracted": extracted.bytes_extracted,
+                                        "blocks_read": extracted.blocks_read,
+                                        "name_count": script_objects.global_name_map.len(),
+                                        "script_object_count": script_objects.script_objects.len(),
+                                        "script_objects": script_objects.script_objects,
+                                        "warnings": script_objects.warnings,
+                                    });
+                                }
+                                Err(error) => {
+                                    global_script_objects_report = serde_json::json!({
+                                        "available": false,
+                                        "file": "global-script-objects.bin",
+                                        "error": error.to_string()
+                                    });
+                                }
+                            },
                             Err(error) => {
                                 global_script_objects_report = serde_json::json!({
                                     "available": false,
-                                    "file": "global-script-objects.bin",
-                                    "error": error.to_string()
+                                    "reason": format!("ScriptObjects chunk extraction failed: {error}")
                                 });
                             }
                         }

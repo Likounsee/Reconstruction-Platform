@@ -4,9 +4,6 @@
 mod container_header;
 pub use container_header::{inspect_unreal_iostore_container_header, IoStoreContainerHeaderReport, IoStoreLocalizedPackage, IoStorePackageRedirect, IoStorePackageStoreEntry};
 
-mod script_objects;
-pub use script_objects::{inspect_unreal_script_objects, ZenScriptObject, ZenScriptObjectsReport};
-
 mod zen;
 pub use zen::{inspect_unreal_zen_package_summary, ZenCustomVersion, ZenDependencyBundleHeader, ZenExportBundleEntry, ZenPackageExport, ZenPackageSummaryReport, ZenPackageVersioningInfo, ZenCellExport};
 
