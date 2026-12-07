@@ -3659,6 +3659,19 @@ fn materialize_unity_nested_prefab_overlays(
         }
     }
 
+    // A composed mapping proves identity, not current existence: an earlier
+    // variant level may already have removed the mapped target. Added objects
+    // must not revive dangling internal PPtrs merely by carrying a valid map.
+    let scene_contains_reference = |target: &(String, i64)| -> bool {
+        game_objects.iter().any(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(target)
+                || key(&object["transform"]).as_ref() == Some(target)
+                || object["components"].as_array().into_iter().flatten().any(|component| {
+                    key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(target)
+                })
+        })
+    };
+
     let mut added_game_objects_materialized = 0usize;
     let mut added_components_materialized = 0usize;
     for operation in operations["added_game_objects"].as_array().into_iter().flatten() {
@@ -3794,6 +3807,15 @@ fn materialize_unity_nested_prefab_overlays(
                     });
                     if let Some(mapped) = remap_reference(&target) {
                         if !mapped.is_null() {
+                            if let Some(mapped_key) = key(&mapped) {
+                                if !scene_contains_reference(&mapped_key) {
+                                    components_valid = false;
+                                    break;
+                                }
+                            } else {
+                                components_valid = false;
+                                break;
+                            }
                             edge["target_file_path"] = mapped["file_path"].clone();
                             edge["target_path_id"] = mapped["path_id"].clone();
                             edge["target_resolved"] = serde_json::json!(true);
@@ -3903,6 +3925,10 @@ fn materialize_unity_nested_prefab_overlays(
                 let Some(target) = target else { references_valid = false; break };
                 if duplicate_intermediates.contains(&target) { references_valid = false; break; }
                 if let Some(mapped) = intermediate_to_scene.get(&target) {
+                    if !scene_contains_reference(mapped) {
+                        references_valid = false;
+                        break;
+                    }
                     edge["target_file_path"] = serde_json::json!(mapped.0);
                     edge["target_path_id"] = serde_json::json!(mapped.1);
                     edge["target_resolved"] = serde_json::json!(true);
@@ -6061,6 +6087,76 @@ mod tests {
         assert!(scene[0]["components"].as_array().unwrap().is_empty());
         assert_eq!(derived_report["removed_components_materialized"],1);
         assert_eq!(derived_report["fully_materialized"],true);
+    }
+
+    #[test]
+    fn refuses_added_component_reference_to_target_removed_by_an_earlier_variant() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Owner",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let removed_target = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[{
+                    "resolved":true,"target":{"file_path":"Assets/Base.prefab","path_id":10}
+                }],
+                "removed_components":[],"added_game_objects":[],"added_components":[]
+            }
+        });
+        let removal_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},
+             "instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        scene.push(serde_json::json!({
+            "file_path":"level0","path_id":200,"name":"Will be removed",
+            "transform":{"file_path":"level0","path_id":201,"parent":null,"children":[]},
+            "components":[]
+        }));
+        let removal = materialize_unity_nested_prefab_overlays(
+            &removed_target,&removal_mapping,&mut scene
+        );
+        assert_eq!(removal["removed_game_objects_materialized"],1);
+        assert_eq!(scene.len(),1);
+
+        let derived_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],"removed_components":[],
+                "added_game_objects":[],
+                "added_components":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":30},
+                    "component":{
+                        "file_path":"Assets/Derived.prefab","path_id":30,
+                        "owner":{"file_path":"Assets/Derived.prefab","path_id":1},
+                        "kind":"MonoBehaviour","enabled":true,"properties":[],
+                        "references":[{
+                            "property_path":"m_Target",
+                            "target_file_path":"Assets/Derived.prefab",
+                            "target_path_id":10,"target_resolved":true
+                        }]
+                    }
+                }]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":1},
+             "instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":30},
+             "instance_object":{"file_path":"level0","path_id":300}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":10},
+             "instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let report = materialize_unity_nested_prefab_overlays(
+            &derived_addition,&derived_mapping,&mut scene
+        );
+        assert!(scene[0]["components"].as_array().unwrap().is_empty());
+        assert_eq!(report["added_components_materialized"],0);
+        assert_eq!(report["fully_materialized"],false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|entry| {
+            entry["operation"] == "add_component"
+                && entry["reason"] == "added component contains a reference without a unique scene mapping"
+        }));
     }
 
     #[test]
