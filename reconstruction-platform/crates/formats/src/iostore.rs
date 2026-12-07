@@ -380,10 +380,20 @@ pub fn extract_unreal_iostore_chunk(
     output_path: impl AsRef<Path>,
     options: &crate::ExtractionOptions,
 ) -> Result<IoStoreChunkExtractionReport, FormatError> {
+    let report = inspect_unreal_iostore_toc(toc_path.as_ref())?;
+    extract_unreal_iostore_chunk_from_report(&report, chunk_index, output_path, options)
+}
+
+/// Extract a chunk using an already parsed TOC. Reuse this for batch extraction so the
+/// potentially large TOC and its metadata are parsed only once.
+pub fn extract_unreal_iostore_chunk_from_report(
+    report: &IoStoreTocReport,
+    chunk_index: usize,
+    output_path: impl AsRef<Path>,
+    options: &crate::ExtractionOptions,
+) -> Result<IoStoreChunkExtractionReport, FormatError> {
     const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
-    let toc_path=toc_path.as_ref();
     let output_path=output_path.as_ref();
-    let report=inspect_unreal_iostore_toc(toc_path)?;
     if report.encrypted {
         return Err(invalid("encrypted IoStore containers are not decrypted; extraction is refused"));
     }

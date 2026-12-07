@@ -3,7 +3,7 @@ use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BIN
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
 use std::{collections::{HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -340,7 +340,7 @@ fn analyze_unreal_iostore(
         if header_location.length > options.max_file_bytes {
             return Err(format!("ContainerHeader chunk exceeds per-file limit: {} bytes", header_location.length).into());
         }
-        extract_unreal_iostore_chunk(toc_path, header_chunk_index, &header_path, &options)?;
+        extract_unreal_iostore_chunk_from_report(&toc, header_chunk_index, &header_path, &options)?;
         let header = inspect_unreal_iostore_container_header(&header_path)?;
         if header.container_id != toc.container_id {
             return Err(format!("ContainerHeader container ID {:#018x} does not match TOC ID {:#018x}", header.container_id, toc.container_id).into());
@@ -385,7 +385,7 @@ fn analyze_unreal_iostore(
         for (package_id, chunk_index, imported_ids) in planned {
             let filename = format!("package-{package_id:016x}.zen");
             let package_path = packages_dir.join(&filename);
-            let extracted = extract_unreal_iostore_chunk(toc_path, chunk_index, &package_path, &options)?;
+            let extracted = extract_unreal_iostore_chunk_from_report(&toc, chunk_index, &package_path, &options)?;
             let zen = match inspect_unreal_zen_package_summary(&package_path, header.version) {
                 Ok(summary) => {
                     let unresolved_imports: Vec<String> = imported_ids.iter()

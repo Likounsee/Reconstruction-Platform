@@ -8,7 +8,7 @@ mod zen;
 pub use zen::{inspect_unreal_zen_package_summary, ZenDependencyBundleHeader, ZenExportBundleEntry, ZenPackageExport, ZenPackageSummaryReport};
 
 mod iostore;
-pub use iostore::{extract_unreal_iostore_chunk, IoStoreChunkExtractionReport, inspect_unreal_iostore_toc, IoStoreChunkId, IoStoreChunkLocation, IoStoreCompressionBlock, IoStoreDirectoryEntry, IoStoreDirectoryIndex, IoStoreFileEntry, IoStoreIndexedFile, IoStorePartition, IoStoreTocReport};
+pub use iostore::{extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, IoStoreChunkExtractionReport, inspect_unreal_iostore_toc, IoStoreChunkId, IoStoreChunkLocation, IoStoreCompressionBlock, IoStoreDirectoryEntry, IoStoreDirectoryIndex, IoStoreFileEntry, IoStoreIndexedFile, IoStorePartition, IoStoreTocReport};
 
 mod unity_serialized;
 pub use unity_serialized::{inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, MetadataEndianness, UnityExternalReference, UnityScriptTypeReference, UnitySerializedFileError, UnitySerializedFileHeader, UnitySerializedFileObjects, UnitySerializedObject, UnitySerializedType, UnitySharedTypeTree, UnityTypeTreeNode};
