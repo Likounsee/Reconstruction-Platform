@@ -1245,7 +1245,7 @@ fn analyze_unreal_iostore(
                 "optional segment package chunks are inventoried but not extracted",
                 "encrypted containers and Oodle compression are unsupported",
                 "related-container analysis is explicit: only supplied TOCs are indexed, and their packages are dependency targets rather than recursively analyzed source packages",
-                "global ScriptObjects are parsed only when a sibling global.utoc (or the selected TOC itself) contains exactly one unencrypted type-5 chunk; four known native Verse VM intrinsics are resolved by exact CityHash identity, while unknown ScriptCell hashes and cross-container references remain unresolved",
+                "global ScriptObjects are parsed only when a sibling global.utoc (or the selected TOC itself) contains exactly one unencrypted type-5 chunk; four known native Verse VM intrinsics are resolved by exact CityHash identity, while unknown ScriptCell hashes remain unresolved; cross-container package targets require explicit --related-container inputs, and related targets are not included in the global load-order graph",
                 "UObject property serialization, unversioned property mappings and bulk-data payload semantics are not yet decoded",
                 "the public-key signature over the TOC is not verified",
             ],
