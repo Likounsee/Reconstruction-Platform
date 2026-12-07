@@ -878,7 +878,10 @@ fn index_related_iostore_container(
                 });
                 parsed_count += 1;
             }
-            Err(_) => unparsed.push(format!("{:016x}", package.package_id)),
+            Err(error) => unparsed.push(serde_json::json!({
+                "package_id": format!("{:016x}", package.package_id),
+                "error": error.to_string(),
+            })),
         }
     }
     Ok((links, serde_json::json!({
