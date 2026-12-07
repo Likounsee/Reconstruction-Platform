@@ -3666,11 +3666,17 @@ fn materialize_unity_nested_prefab_overlays(
         game_objects: &[serde_json::Value],
         target: &(String, i64),
     ) -> bool {
+        let reference_key = |reference: &serde_json::Value| -> Option<(String, i64)> {
+            Some((
+                reference["file_path"].as_str()?.replace('\\\\', "/").trim_start_matches("./").to_ascii_lowercase(),
+                reference["path_id"].as_i64()?,
+            ))
+        };
         game_objects.iter().any(|object| {
-            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(target)
-                || key(&object["transform"]).as_ref() == Some(target)
+            reference_key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(target)
+                || reference_key(&object["transform"]).as_ref() == Some(target)
                 || object["components"].as_array().into_iter().flatten().any(|component| {
-                    key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(target)
+                    reference_key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(target)
                 })
         })
     }
