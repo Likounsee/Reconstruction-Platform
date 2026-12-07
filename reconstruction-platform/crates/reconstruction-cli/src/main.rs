@@ -997,8 +997,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 let mut record = StreamExport {
-                    file_path: &resource.file_path,                    path_id: resource.path_id,                    kind: resource.kind,
-                    source_stream: Some(stream_path_value.to_owned()),
+                    file_path: &resource.file_path,                    path_id: resource.path_id,                    kind: resource.kind,                    source_stream: Some(stream_path_value.to_owned()),
                     offset: Some(offset_value),
                     size: Some(size_value),
                     exported_file: None,
@@ -1997,8 +1996,7 @@ fn build_unity_prefab_instance_export(
                 }));
             }            continue;
         };        let state = &mut overlay["instance_state"];
-        let applied = if is_transform {
-            apply_unity_transform_override(state, property_path, value)
+        let applied = if is_transform {            apply_unity_transform_override(state, property_path, value)
         } else {
             apply_unity_game_object_override(state, property_path, value)
         };
@@ -2997,8 +2995,7 @@ fn compose_unity_recursive_nested_prefab_mappings(
                     unresolved.push(serde_json::json!({
                         "source_object":entry["source_object"],                        "intermediate_instance_object":entry["instance_object"],
                         "reason":"ancestor mapping is missing"
-                    }));
-                    entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
+                    }));                    entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
                 }
             }
         }
@@ -3997,8 +3994,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
             exported["variant_inheritance"] =
                 analyze_unity_prefab_variant_inheritance(prefab, &graph.prefab_instances);
-        }
-        let mut nested_prefab_candidate_count = 0usize;
+        }        let mut nested_prefab_candidate_count = 0usize;
         let mut nested_prefab_mapping_composed_count = 0usize;
         let mut nested_prefab_mapping_unresolved_count = 0usize;
         let mut nested_prefab_mapping_fully_composed_count = 0usize;
@@ -4997,8 +4993,7 @@ mod tests {
         let renderer_a = serde_json::json!({"kind":"SkinnedMeshRenderer","path_id":100,"references":[
             {"property_path":"m_Bones.Array.data[0]","target_file_path":"scene-a","target_path_id":10,"target_resolved":true}
         ]});
-        let renderer_b = serde_json::json!({"kind":"SkinnedMeshRenderer","path_id":200,"references":[
-            {"property_path":"m_Bones.Array.data[0]","target_file_path":"scene-b","target_path_id":20,"target_resolved":true}
+        let renderer_b = serde_json::json!({"kind":"SkinnedMeshRenderer","path_id":200,"references":[            {"property_path":"m_Bones.Array.data[0]","target_file_path":"scene-b","target_path_id":20,"target_resolved":true}
         ]});
         let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]];
         let skin_a = build_unity_gltf_skin_for_renderer(&renderer_a, &objects, &bind_poses).unwrap();
@@ -5228,6 +5223,83 @@ mod tests {
         );
         assert_eq!(derived_report["object_and_transform_overlays_applied"],1);
         assert_eq!(scene[0]["name"],"Derived override");
+    }
+
+    #[test]
+    fn derived_variant_hierarchy_override_replaces_base_parent_and_rebuilds_child_edges() {
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":900,"name":"Child","components":[],
+                "transform":{"file_path":"level0","path_id":901,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":910,"name":"BaseParent","components":[],
+                "transform":{"file_path":"level0","path_id":911,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":920,"name":"DerivedParent","components":[],
+                "transform":{"file_path":"level0","path_id":921,"parent":null,"children":[]}
+            })
+        ];
+        let make_export = |asset: &str, child_id: i64, parent_id: i64, parent_source_id: i64| {
+            serde_json::json!({
+                "instance_snapshot":{
+                    "objects":[
+                        {
+                            "source_object":{"file_path":asset,"path_id":7},
+                            "instance_object":{"file_path":asset,"path_id":child_id},
+                            "class_id":4,
+                            "object_overlay":{"applied_properties":[{
+                                "property_path":"m_Father",
+                                "object_reference":{"file_path":asset,"path_id":parent_source_id}
+                            }]}
+                        },
+                        {
+                            "source_object":{"file_path":asset,"path_id":parent_source_id},
+                            "instance_object":{"file_path":asset,"path_id":parent_id},
+                            "class_id":4,
+                            "object_overlay":{"applied_properties":[]}
+                        }
+                    ]
+                }
+            })
+        };
+        let make_mapping = |asset: &str, child_id: i64, parent_id: i64, parent_scene_transform: i64| {
+            serde_json::json!({
+                "mappings":[
+                    {
+                        "intermediate_instance_object":{"file_path":asset,"path_id":child_id},
+                        "instance_object":{"file_path":"level0","path_id":901}
+                    },
+                    {
+                        "intermediate_instance_object":{"file_path":asset,"path_id":parent_id},
+                        "instance_object":{"file_path":"level0","path_id":parent_scene_transform}
+                    }
+                ]
+            })
+        };
+
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &make_export("Assets/Base.prefab",70,80,8),
+            &make_mapping("Assets/Base.prefab",70,80,911),
+            &mut scene
+        );
+        assert_eq!(base_report["reference_overrides_materialized"],1);
+        assert_eq!(scene[0]["transform"]["parent"]["path_id"],911);
+
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &make_export("Assets/Derived.prefab",700,800,80),
+            &make_mapping("Assets/Derived.prefab",700,800,921),
+            &mut scene
+        );
+        assert_eq!(derived_report["reference_overrides_materialized"],1);
+        assert_eq!(scene[0]["transform"]["parent"]["path_id"],921);
+
+        let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut scene);
+        assert_eq!(scene[0]["transform"]["parent"]["path_id"],921);
+        assert_eq!(scene[1]["transform"]["children"].as_array().unwrap().len(),0);
+        assert_eq!(scene[2]["transform"]["children"][0]["path_id"],901);
+        assert_eq!(hierarchy["cycle_count"],0);
     }
 
     #[test]
@@ -5997,8 +6069,7 @@ mod tests {
                 "transform": {
                     "path_id": 11,
                     "parent": {"file_path": "level0", "path_id": 10},
-                    "children": [{"file_path": "level0", "path_id": 10}]
-                }
+                    "children": [{"file_path": "level0", "path_id": 10}]                }
             }),
             serde_json::json!({
                 "file_path": "level0", "path_id": 3,
