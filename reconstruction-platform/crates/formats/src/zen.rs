@@ -12,6 +12,8 @@ const EXPORT_BUNDLE_ENTRY_SIZE: usize = 8;
 const DEPENDENCY_BUNDLE_HEADER_SIZE: usize = 20;
 const DEPENDENCY_ENTRY_SIZE: usize = 4;
 const MAX_CUSTOM_VERSIONS: usize = 65_536;
+const MAX_ZEN_NAME_COUNT: usize = 1_000_000;
+const MAX_ZEN_NAME_BYTES: usize = 64 * 1024 * 1024;
 
 fn invalid(reason: impl Into<String>) -> FormatError {
     FormatError::InvalidHeader { format: "Unreal Zen package", reason: reason.into() }
@@ -45,6 +47,7 @@ pub struct ZenPackageExport {
     pub object_flags: u32,
     pub filter_flags: u8,
     pub absolute_serial_offset: u64,
+    pub object_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,11 +83,28 @@ pub struct ZenPackageVersioningInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenCellExport {
+    pub cooked_serial_offset: u64,
+    pub cooked_serial_layout_size: u64,
+    pub cooked_serial_size: u64,
+    pub cpp_class_info_raw: u64,
+    pub public_export_hash: u64,
+    pub absolute_serial_offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZenPackageSummaryReport {
     pub container_header_version: u32,
     pub has_versioning_info: bool,
     pub versioning_info: Option<ZenPackageVersioningInfo>,
     pub imported_public_export_hashes: Vec<u64>,
+    pub name_map: Vec<String>,
+    pub name_map_hash_version: Option<u64>,
+    pub package_name: Option<String>,
+    pub cell_import_map_offset: Option<u32>,
+    pub cell_export_map_offset: Option<u32>,
+    pub cell_imports_raw: Vec<u64>,
+    pub cell_exports: Vec<ZenCellExport>,
     pub header_size: u32,
     pub name_raw: u64,
     pub source_name_raw: Option<u64>,
@@ -115,6 +135,16 @@ pub struct ZenPackageSummaryReport {
     pub dependency_entry_count: u32,
     pub dependency_entries_raw: Vec<i32>,
     pub warnings: Vec<String>,
+}
+
+fn resolve_mapped_name(raw: u64, names: &[String]) -> Option<String> {
+    let index_and_type = raw as u32;
+    let index = (index_and_type & 0x3fff_ffff) as usize;
+    let kind = index_and_type >> 30;
+    let number = (raw >> 32) as u32;
+    if kind != 0 { return None; }
+    let base = names.get(index)?;
+    if number == 0 { Some(base.clone()) } else { Some(format!("{base}_{}", number - 1)) }
 }
 
 fn checked_offset(value: i32, label: &str, data_len: usize) -> Result<usize, FormatError> {
@@ -218,8 +248,73 @@ pub fn inspect_unreal_zen_package_summary(
     } else {
         None
     };
+    let (cell_import_map_offset_raw, cell_export_map_offset_raw) = if container_header_version >= 5 {
+        (Some(c.i32()?), Some(c.i32()?))
+    } else {
+        (None, None)
+    };
+    let (name_map, name_map_hash_version) = if container_header_version > 0 {
+        let count = c.u32()? as usize;
+        if count > MAX_ZEN_NAME_COUNT {
+            return Err(invalid(format!("Zen name-map count {count} exceeds the safety limit")));
+        }
+        if count == 0 {
+            (Vec::new(), None)
+        } else {
+            let string_bytes = c.u32()? as usize;
+            if string_bytes > MAX_ZEN_NAME_BYTES {
+                return Err(invalid("Zen name-map string data exceeds the safety limit"));
+            }
+            let hash_version = c.u64()?;
+            let hash_bytes = count.checked_mul(8).ok_or_else(|| invalid("name hash table size overflows"))?;
+            let lengths_bytes = count.checked_mul(2).ok_or_else(|| invalid("name length table size overflows"))?;
+            if c.pos.checked_add(hash_bytes).and_then(|v| v.checked_add(lengths_bytes))
+                .is_none_or(|end| end > header_size as usize) {
+                return Err(invalid("Zen name-map hash or length table exceeds the declared header"));
+            }
+            c.take(hash_bytes)?;
+            let mut lengths = Vec::with_capacity(count);
+            let mut expected_string_bytes = 0_usize;
+            for _ in 0..count {
+                let raw = i16::from_be_bytes(c.take(2)?.try_into().map_err(|_| invalid("invalid name length"))?);
+                let (units, utf16) = if raw < 0 {
+                    ((i32::from(raw) - i32::from(i16::MIN)) as usize, true)
+                } else {
+                    (raw as usize, false)
+                };
+                let bytes_len = units.checked_mul(if utf16 { 2 } else { 1 })
+                    .ok_or_else(|| invalid("name string length overflows"))?;
+                expected_string_bytes = expected_string_bytes.checked_add(bytes_len)
+                    .ok_or_else(|| invalid("name-map string byte total overflows"))?;
+                lengths.push((units, utf16));
+            }
+            if expected_string_bytes != string_bytes {
+                return Err(invalid(format!("Zen name-map declares {string_bytes} string bytes but lengths require {expected_string_bytes}")));
+            }
+            if c.pos.checked_add(string_bytes).is_none_or(|end| end > header_size as usize) {
+                return Err(invalid("Zen name-map strings exceed the declared package header"));
+            }
+            let mut names = Vec::with_capacity(count);
+            for (units, utf16) in lengths {
+                let byte_len = units * if utf16 { 2 } else { 1 };
+                let raw = c.take(byte_len)?;
+                let name = if utf16 {
+                    let words = raw.chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .collect::<Vec<_>>();
+                    String::from_utf16(&words).map_err(|_| invalid("Zen name-map contains invalid UTF-16"))?
+                } else {
+                    String::from_utf8(raw.to_vec()).map_err(|_| invalid("Zen name-map contains invalid UTF-8"))?
+                };
+                names.push(name);
+            }
+            (names, Some(hash_version))
+        }
+    } else {
+        (Vec::new(), None)
+    };
     if c.pos > header_size as usize || header_size as usize > bytes.len() {
-        return Err(invalid("versioning information extends beyond the declared package header"));
+        return Err(invalid("versioning info or name map extends beyond the declared package header"));
     }
     if graph_data_size_raw.is_some_and(|size| size < 0) { return Err(invalid("legacy graph-data size is negative")); }
     if container_header_version <= 0 {
@@ -271,16 +366,27 @@ pub fn inspect_unreal_zen_package_summary(
     };
     let export_map_offset = checked_offset(export_map_offset_raw, "export-map offset", bytes.len())?;
     let export_bundle_entries_offset = checked_offset(export_bundle_entries_offset_raw, "export-bundle offset", bytes.len())?;
-    if import_map_offset < summary_size || (header_size as usize) > bytes.len() || (header_size as usize) < export_bundle_entries_offset {
+    let cell_import_map_offset = match cell_import_map_offset_raw {
+        Some(value) => Some(checked_offset(value, "cell import-map offset", bytes.len())?),
+        None => None,
+    };
+    let cell_export_map_offset = match cell_export_map_offset_raw {
+        Some(value) => Some(checked_offset(value, "cell export-map offset", bytes.len())?),
+        None => None,
+    };
+    let export_map_end = cell_import_map_offset.unwrap_or(export_bundle_entries_offset);
+    if import_map_offset < summary_size || export_map_offset < import_map_offset
+        || export_map_end < export_map_offset || (header_size as usize) > bytes.len()
+        || (header_size as usize) < export_bundle_entries_offset {
         return Err(invalid("summary offsets overlap the summary or header size exceeds the package"));
     }
     let import_count = table_count(import_map_offset, export_map_offset, IMPORT_INDEX_SIZE, "import map")?;
     let imports_raw = bytes[import_map_offset..export_map_offset].chunks_exact(8)
         .map(|b| u64::from_le_bytes(b.try_into().expect("fixed-width chunk"))).collect::<Vec<_>>();
 
-    let export_count = table_count(export_map_offset, export_bundle_entries_offset, EXPORT_ENTRY_SIZE, "export map")?;
+    let export_count = table_count(export_map_offset, export_map_end, EXPORT_ENTRY_SIZE, "export map")?;
     let mut exports = Vec::with_capacity(export_count as usize);
-    for (index, record) in bytes[export_map_offset..export_bundle_entries_offset].chunks_exact(EXPORT_ENTRY_SIZE).enumerate() {
+    for (index, record) in bytes[export_map_offset..export_map_end].chunks_exact(EXPORT_ENTRY_SIZE).enumerate() {
         let mut r = Cursor::new(record);
         let cooked_serial_offset = r.u64()?;
         let cooked_serial_size = r.u64()?;
@@ -307,9 +413,44 @@ pub fn inspect_unreal_zen_package_summary(
             index: index as u32, cooked_serial_offset, cooked_serial_size, object_name_raw,
             outer_index_raw, class_index_raw, super_index_raw, template_index_raw,
             public_export_hash, object_flags, filter_flags, absolute_serial_offset,
+            object_name: resolve_mapped_name(object_name_raw, &name_map),
         });
     }
 
+    let (cell_imports_raw, cell_exports) = if let (Some(cell_import_start), Some(cell_export_start)) =
+        (cell_import_map_offset, cell_export_map_offset) {
+        if cell_import_start < export_map_end || cell_export_start < cell_import_start
+            || export_bundle_entries_offset < cell_export_start {
+            return Err(invalid("cell import/export map offsets are not monotonic"));
+        }
+        let imports = bytes[cell_import_start..cell_export_start].chunks_exact(8)
+            .map(|record| u64::from_le_bytes(record.try_into().expect("fixed-width chunk")))
+            .collect::<Vec<_>>();
+        let _import_count = table_count(cell_import_start, cell_export_start, 8, "cell import map")?;
+        let export_count = table_count(cell_export_start, export_bundle_entries_offset, 40, "cell export map")?;
+        let mut exports = Vec::with_capacity(export_count as usize);
+        for (index, record) in bytes[cell_export_start..export_bundle_entries_offset].chunks_exact(40).enumerate() {
+            let cooked_serial_offset = u64::from_le_bytes(record[0..8].try_into().expect("fixed-width chunk"));
+            let cooked_serial_layout_size = u64::from_le_bytes(record[8..16].try_into().expect("fixed-width chunk"));
+            let cooked_serial_size = u64::from_le_bytes(record[16..24].try_into().expect("fixed-width chunk"));
+            let cpp_class_info_raw = u64::from_le_bytes(record[24..32].try_into().expect("fixed-width chunk"));
+            let public_export_hash = u64::from_le_bytes(record[32..40].try_into().expect("fixed-width chunk"));
+            let absolute_serial_offset = u64::from(header_size).checked_add(cooked_serial_offset)
+                .ok_or_else(|| invalid(format!("cell export {index} serial offset overflows")))?;
+            if absolute_serial_offset.checked_add(cooked_serial_size)
+                .is_none_or(|end| end > bytes.len() as u64) {
+                return Err(invalid(format!("cell export {index} serial range exceeds the package chunk")));
+            }
+            exports.push(ZenCellExport {
+                cooked_serial_offset, cooked_serial_layout_size, cooked_serial_size,
+                cpp_class_info_raw, public_export_hash, absolute_serial_offset,
+            });
+        }
+        (imports, exports)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let package_name = resolve_mapped_name(name_raw, &name_map);
     let (bundle_end, dependency_bundle_headers_offset, dependency_bundle_entries_offset, imported_package_names_offset, graph_data_offset, graph_data_size) =
         if container_header_version >= 3 {
             let headers = checked_offset(dependency_bundle_headers_offset_raw.ok_or_else(|| invalid("dependency-header offset missing"))?, "dependency-header offset", bytes.len())?;
@@ -368,12 +509,18 @@ pub fn inspect_unreal_zen_package_summary(
         } else { (0, Vec::new(), 0, Vec::new()) };
 
     let mut warnings = Vec::new();
+    if name_map.is_empty() { warnings.push("Package name map is empty or not available for this legacy format".into()); }
+    if package_name.is_none() && !name_map.is_empty() { warnings.push("Package summary name could not be resolved in the package name map".into()); }
     if versioning_info.as_ref().is_some_and(|info| info.zen_version > 3) { warnings.push("Zen package version is newer than the currently known enum values; raw value was preserved".into()); }
     if container_header_version >= 5 { warnings.push("UE 5.6 cell import/export map offsets follow versioning information and are not decoded by this summary-only pass".into()); }
     if container_header_version < 3 { warnings.push("Legacy graph-data records are not decoded; only the summary and package maps are inspected".into()); }
 
     Ok(ZenPackageSummaryReport {
-        container_header_version, has_versioning_info, versioning_info, imported_public_export_hashes, header_size, name_raw, source_name_raw,
+        container_header_version, has_versioning_info, versioning_info, imported_public_export_hashes,
+        name_map, name_map_hash_version, package_name,
+        cell_import_map_offset: cell_import_map_offset_raw.map(|v| v as u32),
+        cell_export_map_offset: cell_export_map_offset_raw.map(|v| v as u32),
+        cell_imports_raw, cell_exports, header_size, name_raw, source_name_raw,
         package_flags, cooked_header_size,
         imported_public_export_hashes_offset: imported_hashes_offset.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
         name_map_names_offset: name_map_names_offset.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
@@ -514,6 +661,47 @@ mod tests {
         put_u64(&mut b, 0); put_u64(&mut b, 0x1234); // cell export
         put_u32(&mut b, 0); put_u32(&mut b, 0); // export bundle entry
         put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); } // dependency header
+        assert_eq!(b.len(), 284);
+        b.resize(300, 0);
+        let path = temp_file(&b);
+        let report = inspect_unreal_zen_package_summary(&path, 5).unwrap();
+        assert_eq!(report.package_name.as_deref(), Some("Test"));
+        assert_eq!(report.name_map, vec!["Test"]);
+        assert_eq!(report.exports.len(), 1);
+        assert_eq!(report.exports[0].object_name.as_deref(), Some("Test"));
+        assert_eq!(report.cell_imports_raw, vec![0xDEADBEEF]);
+        assert_eq!(report.cell_exports.len(), 1);
+        assert_eq!(report.cell_exports[0].cooked_serial_layout_size, 8);
+        assert_eq!(report.cell_exports[0].public_export_hash, 0x1234);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parses_ue56_cell_maps_and_resolves_package_and_export_names() {
+        let mut b = Vec::new();
+        put_u32(&mut b, 1); put_u32(&mut b, 284); put_u64(&mut b, 0);
+        put_u32(&mut b, 0); put_u32(&mut b, 64); put_i32(&mut b, 112);
+        put_i32(&mut b, 128); put_i32(&mut b, 136); put_i32(&mut b, 256);
+        put_i32(&mut b, 264); put_i32(&mut b, 284); put_i32(&mut b, 284);
+        assert_eq!(b.len(), 52);
+        put_u32(&mut b, 3); put_i32(&mut b, 522); put_i32(&mut b, 1015);
+        put_i32(&mut b, 0); put_i32(&mut b, 0);
+        put_i32(&mut b, 208); put_i32(&mut b, 216);
+        put_u32(&mut b, 1); put_u32(&mut b, 4); put_u64(&mut b, 0xC164_0000);
+        put_u64(&mut b, 0); b.extend_from_slice(&4_i16.to_be_bytes()); b.extend_from_slice(b"Test");
+        b.resize(112, 0);
+        put_u64(&mut b, 0x1111_2222_3333_4444);
+        put_u64(&mut b, 0x5555_6666_7777_8888);
+        put_u64(&mut b, 0xAABBCCDD);
+        put_u64(&mut b, 0); put_u64(&mut b, 8); put_u64(&mut b, 0);
+        for _ in 0..5 { put_u64(&mut b, 0); }
+        put_u32(&mut b, 1); b.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(b.len(), 208);
+        put_u64(&mut b, 0xDEADBEEF);
+        put_u64(&mut b, 8); put_u64(&mut b, 8); put_u64(&mut b, 8);
+        put_u64(&mut b, 0); put_u64(&mut b, 0x1234);
+        put_u32(&mut b, 0); put_u32(&mut b, 0);
+        put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); }
         assert_eq!(b.len(), 284);
         b.resize(300, 0);
         let path = temp_file(&b);
