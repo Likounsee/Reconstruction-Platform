@@ -65,6 +65,20 @@ pub struct ZenDependencyBundleHeader {
     pub serialize_before_serialize: u32,
 }
 
+/// Directed preload edge: the source export command depends on the target command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenDependencyEdge {
+    pub source_export_index: u32,
+    pub source_export_kind: String,
+    pub source_command_type: String,
+    pub dependency_command_type: String,
+    pub target_kind: String,
+    pub target_index: Option<u32>,
+    pub target_raw_index: i32,
+    pub target_package_object_kind: Option<String>,
+    pub target_package_object_raw: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZenCustomVersion {
     /// FGuid serialized bytes, preserved in on-disk byte order.
@@ -134,6 +148,7 @@ pub struct ZenPackageSummaryReport {
     pub dependency_bundle_headers: Vec<ZenDependencyBundleHeader>,
     pub dependency_entry_count: u32,
     pub dependency_entries_raw: Vec<i32>,
+    pub dependency_edges: Vec<ZenDependencyEdge>,
     pub imported_package_names: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -239,6 +254,95 @@ fn decode_imported_package_names(bytes: &[u8], start: usize, end: usize) -> Resu
         }
     }
     Ok(names)
+}
+
+fn package_object_kind(raw: u64) -> &'static str {
+    match raw >> 62 {
+        0 => "export",
+        1 => "script_import",
+        2 => "package_import",
+        _ => "null",
+    }
+}
+
+fn build_dependency_edges(
+    headers: &[ZenDependencyBundleHeader],
+    entries: &[i32],
+    export_count: u32,
+    cell_export_count: u32,
+    imports: &[u64],
+    cell_imports: &[u64],
+) -> Result<Vec<ZenDependencyEdge>, FormatError> {
+    let total_exports = export_count.checked_add(cell_export_count)
+        .ok_or_else(|| invalid("combined export count overflows"))?;
+    if headers.len() != total_exports as usize {
+        return Err(invalid(format!(
+            "dependency bundle header count {} does not match the {} regular and cell exports",
+            headers.len(), total_exports
+        )));
+    }
+    let total_imports = imports.len().checked_add(cell_imports.len())
+        .ok_or_else(|| invalid("combined import count overflows"))?;
+    let mut cursor = 0_usize;
+    let mut edges = Vec::with_capacity(entries.len());
+    for (source_index, header) in headers.iter().enumerate() {
+        if header.first_entry_index as usize != cursor {
+            return Err(invalid("dependency bundle entry ranges are not contiguous and ordered"));
+        }
+        let groups = [
+            ("create", "create", header.create_before_create),
+            ("create", "serialize", header.serialize_before_create),
+            ("serialize", "create", header.create_before_serialize),
+            ("serialize", "serialize", header.serialize_before_serialize),
+        ];
+        for (source_command, dependency_command, count) in groups {
+            let end = cursor.checked_add(count as usize)
+                .ok_or_else(|| invalid("dependency bundle entry range overflows"))?;
+            let group = entries.get(cursor..end)
+                .ok_or_else(|| invalid("dependency bundle entry range exceeds its table"))?;
+            for &raw_index in group {
+                let (target_kind, target_index, target_package_object_raw) = if raw_index == 0 {
+                    ("null", None, None)
+                } else if raw_index > 0 {
+                    let index = raw_index as u32 - 1;
+                    if index < export_count {
+                        ("export", Some(index), None)
+                    } else if index < total_exports {
+                        ("cell_export", Some(index - export_count), None)
+                    } else {
+                        return Err(invalid("dependency references an export outside the combined export and cell-export maps"));
+                    }
+                } else {
+                    let index = raw_index.unsigned_abs() - 1;
+                    let index_usize = index as usize;
+                    if index_usize >= total_imports {
+                        return Err(invalid("dependency references an import outside the combined import and cell-import maps"));
+                    }
+                    if index_usize < imports.len() {
+                        ("import", Some(index), Some(imports[index_usize]))
+                    } else {
+                        ("cell_import", Some(index - imports.len() as u32), Some(cell_imports[index_usize - imports.len()]))
+                    }
+                };
+                edges.push(ZenDependencyEdge {
+                    source_export_index: source_index as u32,
+                    source_export_kind: if source_index < export_count as usize { "export" } else { "cell_export" }.into(),
+                    source_command_type: source_command.into(),
+                    dependency_command_type: dependency_command.into(),
+                    target_kind: target_kind.into(),
+                    target_index,
+                    target_raw_index: raw_index,
+                    target_package_object_kind: target_package_object_raw.map(package_object_kind).map(str::to_owned),
+                    target_package_object_raw,
+                });
+            }
+            cursor = end;
+        }
+    }
+    if cursor != entries.len() {
+        return Err(invalid("dependency bundle entries contain unreferenced trailing records"));
+    }
+    Ok(edges)
 }
 
 /// Inspect an already extracted Zen package chunk. The version argument is the
@@ -565,14 +669,18 @@ pub fn inspect_unreal_zen_package_summary(
             let header_count = table_count(headers_start, entries_start, DEPENDENCY_BUNDLE_HEADER_SIZE, "dependency bundle header")?;
             let entry_count = table_count(entries_start, names_start, DEPENDENCY_ENTRY_SIZE, "dependency entry")?;
             let mut headers = Vec::with_capacity(header_count as usize);
+            let mut expected_first_entry = 0_u32;
             for record in bytes[headers_start..entries_start].chunks_exact(20) {
                 let mut r = Cursor::new(record);
                 let first_entry_index = r.i32()?;
                 let counts = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
                 let first = u32::try_from(first_entry_index).map_err(|_| invalid("dependency first-entry index is negative"))?;
-                let total = counts.iter().try_fold(0_u32, |sum, value| sum.checked_add(*value))
+                if first != expected_first_entry {
+                    return Err(invalid("dependency bundle entry ranges are not contiguous and ordered"));
+                }
+                expected_first_entry = counts.iter().try_fold(expected_first_entry, |sum, value| sum.checked_add(*value))
                     .ok_or_else(|| invalid("dependency count sum overflows"))?;
-                if first.checked_add(total).is_none_or(|end| end > entry_count) {
+                if expected_first_entry > entry_count {
                     return Err(invalid("dependency bundle header references entries outside its table"));
                 }
                 headers.push(ZenDependencyBundleHeader {
@@ -580,13 +688,21 @@ pub fn inspect_unreal_zen_package_summary(
                     create_before_serialize: counts[2], serialize_before_serialize: counts[3],
                 });
             }
-            let raw = bytes[entries_start..names_start].chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().expect("fixed-width chunk"))).collect::<Vec<_>>();
-            for index in &raw {
-                if *index > 0 && (*index as u32) > export_count { return Err(invalid("dependency references an export outside the export map")); }
-                if *index < 0 && index.unsigned_abs() > import_count { return Err(invalid("dependency references an import outside the import map")); }
+            if expected_first_entry != entry_count {
+                return Err(invalid("dependency bundle entries contain unreferenced trailing records"));
             }
+            let raw = bytes[entries_start..names_start].chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().expect("fixed-width chunk"))).collect::<Vec<_>>();
             (header_count, headers, entry_count, raw)
         } else { (0, Vec::new(), 0, Vec::new()) };
+
+    let dependency_edges = if container_header_version >= 3 {
+        build_dependency_edges(
+            &dependency_bundle_headers, &dependency_entries_raw,
+            export_count, cell_exports.len() as u32, &imports_raw, &cell_imports_raw,
+        )?
+    } else {
+        Vec::new()
+    };
 
     let imported_package_names = if let Some(offset) = imported_package_names_offset {
         decode_imported_package_names(&bytes, offset as usize, header_size as usize)?
@@ -618,7 +734,7 @@ pub fn inspect_unreal_zen_package_summary(
         imported_package_names_offset, summary_size: summary_size as u32, import_count, imports_raw,
         export_count, exports, export_bundle_entry_count, export_bundle_entries,
         dependency_bundle_header_count, dependency_bundle_headers, dependency_entry_count,
-        dependency_entries_raw, imported_package_names, warnings,
+        dependency_entries_raw, dependency_edges, imported_package_names, warnings,
     })
 }
 
@@ -801,6 +917,51 @@ mod tests {
         assert_eq!(report.cell_exports[0].cooked_serial_layout_size, 8);
         assert_eq!(report.cell_exports[0].public_export_hash, 0x1234);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn builds_typed_dependency_edges_for_export_import_and_cell_indices() {
+        let headers = vec![
+            ZenDependencyBundleHeader { first_entry_index: 0, create_before_create: 1, serialize_before_create: 1, create_before_serialize: 1, serialize_before_serialize: 1 },
+            ZenDependencyBundleHeader { first_entry_index: 4, create_before_create: 0, serialize_before_create: 0, create_before_serialize: 0, serialize_before_serialize: 0 },
+        ];
+        let edges = build_dependency_edges(&headers, &[1, -1, 2, -2], 1, 1, &[2], &[2]).unwrap();
+        assert_eq!(edges.len(), 4);
+        assert_eq!((edges[0].source_command_type.as_str(), edges[0].dependency_command_type.as_str()), ("create", "create"));
+        assert_eq!(edges[0].target_kind, "export");
+        assert_eq!(edges[0].target_index, Some(0));
+        assert_eq!((edges[1].source_command_type.as_str(), edges[1].dependency_command_type.as_str()), ("create", "serialize"));
+        assert_eq!(edges[1].target_kind, "import");
+        assert_eq!(edges[1].target_package_object_kind.as_deref(), Some("package_import"));
+        assert_eq!((edges[2].source_command_type.as_str(), edges[2].dependency_command_type.as_str()), ("serialize", "create"));
+        assert_eq!(edges[2].target_kind, "cell_export");
+        assert_eq!(edges[2].target_index, Some(0));
+        assert_eq!((edges[3].source_command_type.as_str(), edges[3].dependency_command_type.as_str()), ("serialize", "serialize"));
+        assert_eq!(edges[3].target_kind, "cell_import");
+        assert_eq!(edges[3].target_package_object_kind.as_deref(), Some("package_import"));
+    }
+
+    #[test]
+    fn rejects_dependency_headers_with_gaps_or_wrong_extended_export_count() {
+        let gap = vec![
+            ZenDependencyBundleHeader { first_entry_index: 0, create_before_create: 1, serialize_before_create: 0, create_before_serialize: 0, serialize_before_serialize: 0 },
+            ZenDependencyBundleHeader { first_entry_index: 2, create_before_create: 0, serialize_before_create: 0, create_before_serialize: 0, serialize_before_serialize: 0 },
+        ];
+        assert!(build_dependency_edges(&gap, &[1], 1, 1, &[], &[]).is_err());
+        let missing_cell_header = vec![
+            ZenDependencyBundleHeader { first_entry_index: 0, create_before_create: 0, serialize_before_create: 0, create_before_serialize: 0, serialize_before_serialize: 0 },
+        ];
+        assert!(build_dependency_edges(&missing_cell_header, &[], 1, 1, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn rejects_dependency_indices_outside_combined_export_and_import_maps() {
+        let headers = vec![ZenDependencyBundleHeader {
+            first_entry_index: 0, create_before_create: 1, serialize_before_create: 0,
+            create_before_serialize: 0, serialize_before_serialize: 0,
+        }];
+        assert!(build_dependency_edges(&headers, &[3], 1, 1, &[], &[]).is_err());
+        assert!(build_dependency_edges(&headers, &[-2], 1, 0, &[2], &[]).is_err());
     }
 
     #[test]
