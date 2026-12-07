@@ -449,8 +449,7 @@ impl<'a> ZenImportResolver<'a> {
                             .get(&(package_id, hash)).map(Vec::as_slice).unwrap_or(&[]),
                         _ => &[],
                     };
-                    if let [target_export] = hash_matches {
-                        let target_id = target_package_id.expect("matched package ID is present");
+                    if let (Some(target_id), [target_export]) = (target_package_id, hash_matches) {
                         serde_json::json!({
                             "import_index": import_index, "map_kind": map_kind,
                             "kind": "package_import", "raw": format!("{raw:016x}"),
