@@ -509,6 +509,23 @@ pub fn extract_unreal_iostore_chunk_from_report(
 }
 
 
+fn normalize_iostore_file_lookup(indexed_path: &str, mount_point: &str) -> Result<String, FormatError> {
+    let normalized = indexed_path.replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') || normalized.contains('\0')
+        || normalized.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':'))
+    {
+        return Err(invalid("requested indexed file path is empty, absolute, or unsafe"));
+    }
+    let mount_prefix = format!("{mount_point}/");
+    if normalized.get(..mount_prefix.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&mount_prefix))
+    {
+        Ok(normalized)
+    } else {
+        Ok(format!("{mount_prefix}{normalized}"))
+    }
+}
+
 /// Result of extracting one file resolved through the IoStore directory index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IoStoreFileExtractionReport {
@@ -535,20 +552,7 @@ pub fn extract_unreal_iostore_file(
     }
     let directory = report.directory_index.as_ref()
         .ok_or_else(|| invalid("IoStore TOC has no readable directory index"))?;
-    let normalized = indexed_path.replace('\\', "/");
-    if normalized.is_empty() || normalized.starts_with('/') || normalized.contains('\0')
-        || normalized.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':'))
-    {
-        return Err(invalid("requested indexed file path is empty, absolute, or unsafe"));
-    }
-    let mount_prefix = format!("{}/", directory.mount_point);
-    let lookup = if normalized.get(..mount_prefix.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&mount_prefix))
-    {
-        normalized
-    } else {
-        format!("{mount_prefix}{normalized}")
-    };
+    let lookup = normalize_iostore_file_lookup(indexed_path, &directory.mount_point)?;
     let mut matches = directory.resolved_files.iter()
         .filter(|file| file.path.eq_ignore_ascii_case(&lookup));
     let file = matches.next().ok_or_else(|| invalid(format!("file {indexed_path:?} is not present in the IoStore directory index")))?;
