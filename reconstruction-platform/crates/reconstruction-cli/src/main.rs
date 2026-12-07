@@ -358,6 +358,9 @@ fn analyze_unreal_iostore(
                         ) {
                             Ok(extracted) => match inspect_unreal_script_objects(&script_path) {
                                 Ok(script_objects) => {
+                                    global_script_objects_data = script_objects.script_objects.iter()
+                                        .map(|object| (object.global_index_raw, object.object_name.clone()))
+                                        .collect();
                                     global_script_objects_report = serde_json::json!({
                                         "available": true,
                                         "source_toc": global_toc_path.file_name().unwrap_or_default().to_string_lossy(),
@@ -441,6 +444,8 @@ fn analyze_unreal_iostore(
         let packages_dir = output_dir.join("packages");
         fs::create_dir(&packages_dir)?;
         let mut package_reports = Vec::with_capacity(planned.len());
+        let mut parsed_package_links: Vec<(u64, Option<String>, Vec<u64>, Vec<String>, Vec<u64>, Vec<(u64, String)>)> = Vec::new();
+        let mut global_script_objects_data: Vec<(u64, String)> = Vec::new();
         let mut warnings = Vec::new();
         if !missing_chunks.is_empty() {
             warnings.push(format!("{} package IDs have no matching UE5 ExportBundleData chunk (type 1, index 0)", missing_chunks.len()));
@@ -454,6 +459,17 @@ fn analyze_unreal_iostore(
             let extracted = extract_unreal_iostore_chunk_from_report(&toc, chunk_index, &package_path, &options)?;
             let zen = match inspect_unreal_zen_package_summary(&package_path, header.version) {
                 Ok(summary) => {
+                    let export_identities = summary.exports.iter()
+                        .map(|export| (export.public_export_hash, export.object_name.clone().unwrap_or_default()))
+                        .collect::<Vec<_>>();
+                    parsed_package_links.push((
+                        package_id,
+                        summary.package_name.clone(),
+                        summary.imports_raw.clone(),
+                        summary.imported_package_names.clone(),
+                        summary.imported_public_export_hashes.clone(),
+                        export_identities,
+                    ));
                     let unresolved_imports: Vec<String> = imported_ids.iter()
                         .filter(|id| !known_package_ids.contains(id))
                         .map(|id| format!("{id:016x}")).collect();
@@ -492,6 +508,102 @@ fn analyze_unreal_iostore(
                 "zen": zen,
             }));
         }
+        // Resolve package-local import-map entries only when the package name and public hash
+        // identify exactly one target. Keep ambiguous or absent relationships explicit.
+        for (package_report, (source_id, _source_name, imports, imported_names, imported_hashes, _exports)) in
+            package_reports.iter_mut().zip(parsed_package_links.iter())
+        {
+            let mut resolved = Vec::with_capacity(imports.len());
+            for (import_index, raw) in imports.iter().copied().enumerate() {
+                let kind = raw >> 62;
+                let index = raw & ((1_u64 << 62) - 1);
+                let relation = match kind {
+                    1 => {
+                        let matches: Vec<_> = global_script_objects_data.iter()
+                            .filter(|(global_raw, _)| *global_raw == raw).collect();
+                        if matches.len() == 1 {
+                            serde_json::json!({
+                                "import_index": import_index,
+                                "kind": "script_import",
+                                "raw": format!("{raw:016x}"),
+                                "resolved": true,
+                                "object_name": matches[0].1
+                            })
+                        } else {
+                            serde_json::json!({
+                                "import_index": import_index,
+                                "kind": "script_import",
+                                "raw": format!("{raw:016x}"),
+                                "resolved": false,
+                                "reason": if matches.is_empty() { "global ScriptObjects entry not found" } else { "duplicate global ScriptObjects identity" }
+                            })
+                        }
+                    }
+                    2 => {
+                        let imported_name = imported_names.get(index as usize);
+                        let public_hash = imported_hashes.get(import_index).copied();
+                        let targets: Vec<_> = parsed_package_links.iter().filter(|(_, name, _, _, _, _)| {
+                            match (name, imported_name) {
+                                (Some(target), Some(imported)) => target.eq_ignore_ascii_case(imported),
+                                _ => false,
+                            }
+                        }).collect();
+                        let hash_matches: Vec<_> = targets.iter().flat_map(|target| {
+                            target.5.iter().filter(move |(hash, _)| Some(*hash) == public_hash)
+                                .map(move |export| (*target, export))
+                        }).collect();
+                        if hash_matches.len() == 1 {
+                            serde_json::json!({
+                                "import_index": import_index,
+                                "kind": "package_import",
+                                "raw": format!("{raw:016x}"),
+                                "imported_package_name": imported_name,
+                                "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
+                                "resolved": true,
+                                "target_package_id": format!("{:016x}", (hash_matches[0].0).0),
+                                "target_export_name": (hash_matches[0].1).1
+                            })
+                        } else {
+                            let reason = if imported_name.is_none() {
+                                "package-import index is outside imported package names"
+                            } else if public_hash.is_none() {
+                                "public export hash is missing for this import"
+                            } else if targets.is_empty() {
+                                "target package is not present in the analyzed container"
+                            } else if hash_matches.is_empty() {
+                                "no target export matches the public hash"
+                            } else {
+                                "public hash resolves to multiple package exports"
+                            };
+                            serde_json::json!({
+                                "import_index": import_index,
+                                "kind": "package_import",
+                                "raw": format!("{raw:016x}"),
+                                "imported_package_name": imported_name,
+                                "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
+                                "resolved": false,
+                                "reason": reason
+                            })
+                        }
+                    }
+                    0 => serde_json::json!({
+                        "import_index": import_index, "kind": "export", "raw": format!("{raw:016x}"),
+                        "resolved": false, "reason": "package-local export references are not import-map targets"
+                    }),
+                    _ => serde_json::json!({
+                        "import_index": import_index, "kind": "null", "raw": format!("{raw:016x}"),
+                        "resolved": false, "reason": "null object reference"
+                    }),
+                };
+                resolved.push(relation);
+            }
+            package_report["zen"]["resolved_imports"] = serde_json::Value::Array(resolved);
+            package_report["zen"]["resolved_import_count"] = serde_json::json!(
+                package_report["zen"]["resolved_imports"].as_array().map_or(0, |items| items.iter().filter(|item| item["resolved"] == true).count())
+            );
+            let _ = source_id;
+        }
+
         let report = serde_json::json!({
             "format": "Unreal Engine 5 IoStore automatic analysis",
             "toc_version": toc.version,
