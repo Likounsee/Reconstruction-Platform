@@ -997,8 +997,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 let mut record = StreamExport {
-                    file_path: &resource.file_path,                    path_id: resource.path_id,                    kind: resource.kind,                    source_stream: Some(stream_path_value.to_owned()),
-                    offset: Some(offset_value),
+                    file_path: &resource.file_path,                    path_id: resource.path_id,                    kind: resource.kind,                    source_stream: Some(stream_path_value.to_owned()),                    offset: Some(offset_value),
                     size: Some(size_value),
                     exported_file: None,
                     error: None,
@@ -1997,8 +1996,7 @@ fn build_unity_prefab_instance_export(
             }            continue;
         };        let state = &mut overlay["instance_state"];
         let applied = if is_transform {            apply_unity_transform_override(state, property_path, value)
-        } else {
-            apply_unity_game_object_override(state, property_path, value)
+        } else {            apply_unity_game_object_override(state, property_path, value)
         };
         if applied {
             overlay["applied_properties"].as_array_mut().unwrap().push(
@@ -2997,8 +2995,7 @@ fn compose_unity_recursive_nested_prefab_mappings(
                         "reason":"ancestor mapping is missing"
                     }));                    entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
                 }
-            }
-        }
+            }        }
     }
 
     let mapping_count = result["mapping_count"].as_u64().unwrap_or_default();
@@ -3997,8 +3994,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         }        let mut nested_prefab_candidate_count = 0usize;
         let mut nested_prefab_mapping_composed_count = 0usize;
         let mut nested_prefab_mapping_unresolved_count = 0usize;
-        let mut nested_prefab_mapping_fully_composed_count = 0usize;
-        for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
+        let mut nested_prefab_mapping_fully_composed_count = 0usize;        for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
             let mut candidates = build_unity_recursive_nested_prefab_candidates(
                 prefab, &graph.prefab_instances, &graph.game_objects
             );
@@ -4997,8 +4993,7 @@ mod tests {
         ]});
         let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]];
         let skin_a = build_unity_gltf_skin_for_renderer(&renderer_a, &objects, &bind_poses).unwrap();
-        let skin_b = build_unity_gltf_skin_for_renderer(&renderer_b, &objects, &bind_poses).unwrap();
-        assert_eq!(skin_a.joints[0].name, "RigA");
+        let skin_b = build_unity_gltf_skin_for_renderer(&renderer_b, &objects, &bind_poses).unwrap();        assert_eq!(skin_a.joints[0].name, "RigA");
         assert_eq!(skin_b.joints[0].name, "RigB");
         assert_ne!(skin_a.joints[0].translation, skin_b.joints[0].translation);
     }
@@ -5299,7 +5294,7 @@ mod tests {
         assert_eq!(scene[0]["transform"]["parent"]["path_id"],921);
         assert_eq!(scene[1]["transform"]["children"].as_array().unwrap().len(),0);
         assert_eq!(scene[2]["transform"]["children"][0]["path_id"],901);
-        assert_eq!(hierarchy["cycle_count"],0);
+        assert_eq!(hierarchy["cyclic_transform_count"],0);
     }
 
     #[test]
@@ -5998,7 +5993,6 @@ mod tests {
                 }
             }),
         ];
-
         let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
         assert_eq!(report["stale_child_edges_removed"], 1);
         assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
