@@ -6070,6 +6070,29 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn parses_verse_cell_export_cli_arguments() {
+        let cli = Cli::try_parse_from([
+            "reconstruction-cli",
+            "extract-unreal-zen-cell-export",
+            "--path", "package.zen",
+            "--container-header-version", "5",
+            "--export-index", "7",
+            "--output", "cell.bin",
+        ]).unwrap();
+        match cli.cmd {
+            Command::ExtractUnrealZenCellExport {
+                path, container_header_version, export_index, output,
+            } => {
+                assert_eq!(path, PathBuf::from("package.zen"));
+                assert_eq!(container_header_version, 5);
+                assert_eq!(export_index, 7);
+                assert_eq!(output, PathBuf::from("cell.bin"));
+            }
+            _ => panic!("CLI parsed the wrong subcommand"),
+        }
+    }
+
 
 
     #[test]
