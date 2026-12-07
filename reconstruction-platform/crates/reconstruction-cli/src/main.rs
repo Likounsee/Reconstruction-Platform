@@ -547,7 +547,7 @@ fn analyze_unreal_iostore(
         let packages_dir = output_dir.join("packages");
         fs::create_dir(&packages_dir)?;
         let mut package_reports = Vec::with_capacity(planned.len());
-        let mut parsed_package_links: Vec<(u64, Option<String>, Vec<u64>, Vec<String>, Vec<u64>, Vec<(u64, String)>)> = Vec::new();
+        let mut parsed_package_links: Vec<ParsedZenPackageLink> = Vec::new();
         let mut warnings = Vec::new();
         if !missing_chunks.is_empty() {
             warnings.push(format!("{} package IDs have no matching UE5 ExportBundleData chunk (type 1, index 0)", missing_chunks.len()));

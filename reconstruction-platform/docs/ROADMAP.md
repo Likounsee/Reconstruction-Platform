@@ -207,6 +207,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Decode `FZenPackageVersioningInfo` (Zen/UE4/UE5/licensee versions and bounded custom-version GUID records) and imported public-export hash arrays.
 - [x] Decode the package-local Zen Name Map (bounded UTF-8/UTF-16 batch), resolve package/export `FMappedName` values and parse UE 5.6 cell import/export maps.
 - [x] Decode imported package names and the UE5 self-contained global ScriptObjects chunk, including its global NameBatch, mapped names and raw global/outer/CDO object indices.
-- [ ] Join package import references and public-export hashes to global ScriptObjects and concrete package exports; support legacy separate-name ScriptObjects layouts.
+- [x] Join UE5 ScriptImport indices to global ScriptObjects and resolve PackageImport references through the two packed FPackageImportReference indices, ContainerHeader imported package IDs and indexed public-export hashes; keep missing/ambiguous targets explicit.
+- [ ] Support legacy separate-name ScriptObjects layouts, optional-segment/cross-container import resolution and validate identity joins against legal real-world UE5 package corpora.
 - [x] Add an automatic UE5 IoStore pass: locate/extract ContainerHeader type 6, validate container identity, resolve base package IDs to ExportBundleData type 1 chunks, extract packages, run Zen summary parsing and emit a bounded JSON dependency manifest. UE4 type 10 and optional segments are explicitly reported as unsupported in this first pass.
 - [ ] Resolve remaining cross-package object identities, legacy ScriptObjects layouts and UObject property serialization.
