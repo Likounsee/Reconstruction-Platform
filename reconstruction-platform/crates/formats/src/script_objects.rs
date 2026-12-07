@@ -40,7 +40,7 @@ impl<'a> Cursor<'a> {
     fn remaining(&self) -> usize { self.bytes.len() - self.pos }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ZenScriptObject {
     pub index: u32,
     pub object_name_raw: u64,
@@ -56,7 +56,7 @@ pub struct ZenScriptObject {
     pub cdo_class_index_value: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ZenScriptObjectsReport {
     pub format_version: &'static str,
     pub name_hash_version: u64,
