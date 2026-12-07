@@ -5,7 +5,7 @@ use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, Ana
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
-use std::{collections::{HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
 #[derive(Parser)]
 #[command(name = "reconstruction-cli", version, about = "Reconstruction Platform tooling")]
@@ -452,6 +452,191 @@ fn resolve_zen_dependency_edges(
     }).collect()
 }
 
+fn zen_load_node_id(package_id: &str, export_kind: &str, export_index: u64, command: &str) -> String {
+    format!("{package_id}:{export_kind}:{export_index}:{command}")
+}
+
+/// Build one deterministic Create/Serialize DAG for every successfully parsed
+/// package in the selected container. Unknown external targets are counted and
+/// excluded from ordering; they never become fabricated nodes.
+fn build_container_dependency_load_order(
+    packages: &[serde_json::Value],
+    max_nodes: usize,
+) -> serde_json::Value {
+    let mut node_ids = BTreeSet::<String>::new();
+    let mut arcs = Vec::<(String, String)>::new();
+    let mut unresolved_dependency_count = 0_u64;
+    let mut resolved_external_dependency_count = 0_u64;
+    let mut script_import_dependency_count = 0_u64;
+
+    for package in packages {
+        if package["zen"]["parsed"] != true { continue; }
+        let Some(package_id) = package["package_id"].as_str() else { continue };
+        let export_count = package["zen"]["export_count"].as_u64().unwrap_or(0);
+        let cell_export_count = package["zen"]["cell_export_count"].as_u64().unwrap_or(0);
+        let Some(total_exports) = export_count.checked_add(cell_export_count) else {
+            unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+            continue;
+        };
+        for index in 0..export_count {
+            for command in ["create", "serialize"] {
+                node_ids.insert(zen_load_node_id(package_id, "export", index, command));
+            }
+        }
+        for index in 0..cell_export_count {
+            for command in ["create", "serialize"] {
+                node_ids.insert(zen_load_node_id(package_id, "cell_export", index, command));
+            }
+        }
+        for index in 0..total_exports {
+            let (kind, local_index) = if index < export_count {
+                ("export", index)
+            } else {
+                ("cell_export", index - export_count)
+            };
+            arcs.push((
+                zen_load_node_id(package_id, kind, local_index, "serialize"),
+                zen_load_node_id(package_id, kind, local_index, "create"),
+            ));
+        }
+
+        let Some(edges) = package["zen"]["resolved_dependency_edges"].as_array() else { continue };
+        for edge in edges {
+            let Some(source_command) = edge["source_command_type"].as_str() else { continue };
+            let Some(dependency_command) = edge["dependency_command_type"].as_str() else { continue };
+            let Some(source_combined_index) = edge["source_export_index"].as_u64() else { continue };
+            let source_kind = edge["source_export_kind"].as_str().unwrap_or("export");
+            let (source_kind, source_index) = if source_kind == "cell_export" {
+                if source_combined_index < export_count {
+                    unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+                    continue;
+                }
+                ("cell_export", source_combined_index - export_count)
+            } else {
+                ("export", source_combined_index)
+            };
+            let dependent = zen_load_node_id(package_id, source_kind, source_index, source_command);
+            let target_kind = edge["target_kind"].as_str().unwrap_or_default();
+            let target_index = edge["target_index"].as_u64();
+            let prerequisite = match (target_kind, target_index) {
+                ("export", Some(index)) if index < export_count => {
+                    Some(zen_load_node_id(package_id, "export", index, dependency_command))
+                }
+                ("cell_export", Some(index)) if index < cell_export_count => {
+                    Some(zen_load_node_id(package_id, "cell_export", index, dependency_command))
+                }
+                ("import" | "cell_import", _) => {
+                    let resolution = &edge["target_resolution"];
+                    if resolution["resolved"] == true && resolution["kind"] == "package_import" {
+                        let target_package = resolution["target_package_id"].as_str();
+                        let target_kind = resolution["target_export_kind"].as_str();
+                        let target_index = resolution["target_export_index"].as_u64();
+                        match (target_package, target_kind, target_index) {
+                            (Some(target_package), Some("export"), Some(index)) => {
+                                resolved_external_dependency_count = resolved_external_dependency_count.saturating_add(1);
+                                Some(zen_load_node_id(target_package, "export", index, dependency_command))
+                            }
+                            (Some(target_package), Some("cell_export"), Some(index)) => {
+                                resolved_external_dependency_count = resolved_external_dependency_count.saturating_add(1);
+                                Some(zen_load_node_id(target_package, "cell_export", index, dependency_command))
+                            }
+                            _ => {
+                                unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+                                None
+                            }
+                        }
+                    } else {
+                        if resolution["kind"] == "script_import" || resolution["kind"] == "script_cell_import" {
+                            script_import_dependency_count = script_import_dependency_count.saturating_add(1);
+                        } else {
+                            unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+                        }
+                        None
+                    }
+                }
+                ("null", _) => None,
+                _ => {
+                    unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+                    None
+                }
+            };
+            if let Some(prerequisite) = prerequisite {
+                arcs.push((dependent, prerequisite));
+            }
+        }
+    }
+
+    let total_node_count = node_ids.len();
+    if total_node_count > max_nodes {
+        return serde_json::json!({
+            "status": "skipped_node_limit",
+            "total_node_count": total_node_count,
+            "node_limit": max_nodes,
+            "ordered_node_ids": [],
+            "blocked_node_ids": [],
+            "dependency_edge_count": arcs.len(),
+            "resolved_external_dependency_count": resolved_external_dependency_count,
+            "unresolved_dependency_count": unresolved_dependency_count,
+            "script_import_dependency_count": script_import_dependency_count
+        });
+    }
+
+    let ordered_ids = node_ids.into_iter().collect::<Vec<_>>();
+    let index_by_id = ordered_ids.iter().enumerate()
+        .map(|(index, id)| (id.clone(), index))
+        .collect::<BTreeMap<_, _>>();
+    let mut indegree = vec![0_u32; ordered_ids.len()];
+    let mut dependants = vec![Vec::<usize>::new(); ordered_ids.len()];
+    let mut unique_arcs = BTreeSet::<(usize, usize)>::new();
+    for (dependent_id, prerequisite_id) in arcs {
+        let (Some(&dependent), Some(&prerequisite)) =
+            (index_by_id.get(&dependent_id), index_by_id.get(&prerequisite_id))
+        else {
+            unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+            continue;
+        };
+        if unique_arcs.insert((dependent, prerequisite)) {
+            indegree[dependent] = indegree[dependent].saturating_add(1);
+            dependants[prerequisite].push(dependent);
+        }
+    }
+
+    let mut ready = BTreeSet::<usize>::new();
+    for (index, count) in indegree.iter().enumerate() {
+        if *count == 0 { ready.insert(index); }
+    }
+    let mut ordered_indices = Vec::with_capacity(ordered_ids.len());
+    while let Some(index) = ready.pop_first() {
+        ordered_indices.push(index);
+        for &dependent in &dependants[index] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 { ready.insert(dependent); }
+        }
+    }
+    let blocked_indices = indegree.iter().enumerate()
+        .filter_map(|(index, count)| (*count > 0).then_some(index))
+        .collect::<Vec<_>>();
+    let ordered_node_ids = ordered_indices.iter().map(|index| ordered_ids[*index].clone()).collect::<Vec<_>>();
+    let blocked_node_ids = blocked_indices.iter().map(|index| ordered_ids[*index].clone()).collect::<Vec<_>>();
+    let status = if !blocked_node_ids.is_empty() {
+        "cycle_detected"
+    } else if unresolved_dependency_count > 0 {
+        "incomplete_external_dependencies"
+    } else {
+        "complete"
+    };
+    serde_json::json!({
+        "status": status,
+        "total_node_count": total_node_count,
+        "ordered_node_ids": ordered_node_ids,
+        "blocked_node_ids": blocked_node_ids,
+        "dependency_edge_count": unique_arcs.len(),
+        "resolved_external_dependency_count": resolved_external_dependency_count,
+        "unresolved_dependency_count": unresolved_dependency_count,
+        "script_import_dependency_count": script_import_dependency_count
+    })
+}
+
 fn analyze_unreal_iostore(
     toc_path: &Path,
     output_dir: &Path,
@@ -756,6 +941,7 @@ fn analyze_unreal_iostore(
             "packages": package_reports,
             "container_dependency_edge_count": container_dependency_edges.len(),
             "container_dependency_edges": container_dependency_edges,
+            "container_dependency_load_order": build_container_dependency_load_order(&package_reports, 1_000_000),
             "warnings": warnings,
             "limitations": [
                 "UE4 legacy ContainerHeader chunk type 10 is not handled by this UE5 pipeline",
@@ -8826,6 +9012,120 @@ mod tests {
         assert_eq!(result[1]["kind"], "null");
         assert_eq!(result[1]["resolved"], false);
     }
+    fn graph_package(
+        package_id: &str,
+        exports: u64,
+        cell_exports: u64,
+        edges: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "package_id": package_id,
+            "zen": {
+                "parsed": true,
+                "export_count": exports,
+                "cell_export_count": cell_exports,
+                "resolved_dependency_edges": edges
+            }
+        })
+    }
+
+    fn graph_edge(
+        source_index: u64,
+        source_kind: &str,
+        source_command: &str,
+        dependency_command: &str,
+        target_kind: &str,
+        target_index: Option<u64>,
+        resolution: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "source_export_index": source_index,
+            "source_export_kind": source_kind,
+            "source_command_type": source_command,
+            "dependency_command_type": dependency_command,
+            "target_kind": target_kind,
+            "target_index": target_index,
+            "target_resolution": resolution
+        })
+    }
+
+    #[test]
+    fn builds_container_wide_order_with_cross_package_prerequisites() {
+        let edge = graph_edge(0, "export", "serialize", "create", "import", Some(0),
+            serde_json::json!({
+                "resolved": true, "kind": "package_import",
+                "target_package_id": "0000000000000002",
+                "target_export_kind": "export", "target_export_index": 0
+            }));
+        let packages = vec![
+            graph_package("0000000000000001", 1, 0, vec![edge]),
+            graph_package("0000000000000002", 1, 0, vec![])
+        ];
+        let result = build_container_dependency_load_order(&packages, 100);
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["total_node_count"], 4);
+        let order = result["ordered_node_ids"].as_array().unwrap()
+            .iter().map(|value| value.as_str().unwrap()).collect::<Vec<_>>();
+        let target = order.iter().position(|id| *id == "0000000000000002:export:0:create").unwrap();
+        let source = order.iter().position(|id| *id == "0000000000000001:export:0:serialize").unwrap();
+        assert!(target < source);
+        assert_eq!(result["resolved_external_dependency_count"], 1);
+    }
+
+    #[test]
+    fn global_order_includes_cell_exports_and_local_dependencies() {
+        let edge = graph_edge(1, "cell_export", "serialize", "create", "cell_export", Some(0),
+            serde_json::json!({"resolved": false}));
+        let packages = vec![graph_package("0000000000000001", 1, 1, vec![edge])];
+        let result = build_container_dependency_load_order(&packages, 100);
+        assert_eq!(result["status"], "complete");
+        let order = result["ordered_node_ids"].as_array().unwrap()
+            .iter().map(|value| value.as_str().unwrap()).collect::<Vec<_>>();
+        let cell_create = order.iter().position(|id| *id == "0000000000000001:cell_export:0:create").unwrap();
+        let cell_serialize = order.iter().position(|id| *id == "0000000000000001:cell_export:0:serialize").unwrap();
+        assert!(cell_create < cell_serialize);
+        assert_eq!(result["total_node_count"], 4);
+    }
+
+    #[test]
+    fn reports_global_cycles_and_unresolved_external_targets() {
+        let a_to_b = graph_edge(0, "export", "create", "create", "import", Some(0),
+            serde_json::json!({
+                "resolved": true, "kind": "package_import",
+                "target_package_id": "0000000000000002",
+                "target_export_kind": "export", "target_export_index": 0
+            }));
+        let b_to_a = graph_edge(0, "export", "create", "create", "import", Some(0),
+            serde_json::json!({
+                "resolved": true, "kind": "package_import",
+                "target_package_id": "0000000000000001",
+                "target_export_kind": "export", "target_export_index": 0
+            }));
+        let packages = vec![
+            graph_package("0000000000000001", 1, 0, vec![a_to_b]),
+            graph_package("0000000000000002", 1, 0, vec![b_to_a])
+        ];
+        let cycle = build_container_dependency_load_order(&packages, 100);
+        assert_eq!(cycle["status"], "cycle_detected");
+        assert!(!cycle["blocked_node_ids"].as_array().unwrap().is_empty());
+
+        let missing = graph_edge(0, "export", "serialize", "create", "import", Some(0),
+            serde_json::json!({"resolved": false, "kind": "package_import", "reason": "target package absent"}));
+        let incomplete = build_container_dependency_load_order(
+            &[graph_package("0000000000000003", 1, 0, vec![missing])], 100);
+        assert_eq!(incomplete["status"], "incomplete_external_dependencies");
+        assert_eq!(incomplete["unresolved_dependency_count"], 1);
+    }
+
+    #[test]
+    fn skips_global_order_when_node_budget_is_exceeded() {
+        let result = build_container_dependency_load_order(
+            &[graph_package("0000000000000001", 1, 1, vec![])], 3);
+        assert_eq!(result["status"], "skipped_node_limit");
+        assert_eq!(result["total_node_count"], 4);
+        assert!(result["ordered_node_ids"].as_array().unwrap().is_empty());
+    }
+
 }
 
 fn main() -> ExitCode {
