@@ -1321,7 +1321,6 @@ fn pak_read_region(
     footer_offset: u64,
     label: &str,
 ) -> Result<Vec<u8>, FormatError> {
-    use sha1::{Digest, Sha1};
     let end = offset.checked_add(size).ok_or_else(|| pak_index_error(format!("{label} range overflows")))?;
     if size == 0 || end > footer_offset || size > MAX_UNREAL_PAK_INDEX_BYTES {
         return Err(pak_index_error(format!("{label} range is empty, oversized, or overlaps the footer")));
@@ -1330,7 +1329,6 @@ fn pak_read_region(
     let mut bytes = vec![0; len];
     file.seek(SeekFrom::Start(offset)).map_err(|error| io_error(path, error))?;
     file.read_exact(&mut bytes).map_err(|error| io_error(path, error))?;
-    let _ = Sha1::digest(&bytes);
     Ok(bytes)
 }
 
@@ -1343,6 +1341,7 @@ fn pak_parse_directory_index(
         return Err(pak_index_error(format!("directory count {directory_count} is invalid")));
     }
     let mut files = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
     for directory_index in 0..directory_count {
         let directory = pak_read_fstring(cursor)?;
         if directory.is_empty() || (!directory.ends_with('/') && directory != "/") {
@@ -1362,6 +1361,9 @@ fn pak_parse_directory_index(
             if let Some(stripped) = full.strip_prefix('/') { full = stripped.to_owned(); }
             if full.is_empty() {
                 return Err(pak_index_error("full directory index contains an empty path"));
+            }
+            if !seen_paths.insert(full.to_ascii_lowercase()) {
+                return Err(pak_index_error(format!("directory index contains duplicate or case-colliding path {full:?}")));
             }
             files.push((full, location));
         }
@@ -1547,12 +1549,18 @@ fn inspect_unreal_pak_modern_index(
         if hash_count < 0 || hash_count as usize != entry_count {
             return Err(pak_index_error("path hash index count does not match NumEntries"));
         }
-        let pair_bytes = (hash_count as u64).checked_mul(12).ok_or_else(|| pak_index_error("path hash pair size overflows"))?;
-        let pair_end = hash_cursor.position().checked_add(pair_bytes).ok_or_else(|| pak_index_error("path hash pair range overflows"))?;
-        if pair_end > bytes.len() as u64 {
-            return Err(pak_index_error("path hash pairs are truncated"));
+        let expected_locations = paths.iter().map(|(_, location)| *location).collect::<std::collections::HashSet<_>>();
+        let mut path_hash_locations = std::collections::HashSet::with_capacity(entry_count);
+        for _ in 0..hash_count {
+            let _path_hash = pak_read_u64(&mut hash_cursor)?;
+            let location = pak_read_i32(&mut hash_cursor)?;
+            if location < 0 || !expected_locations.contains(&location) || !path_hash_locations.insert(location) {
+                return Err(pak_index_error("path hash index contains an invalid, duplicate, or unreferenced entry location"));
+            }
         }
-        hash_cursor.set_position(pair_end);
+        if path_hash_locations.len() != expected_locations.len() {
+            return Err(pak_index_error("path hash index does not cover every full-directory entry"));
+        }
         let pruned = pak_parse_directory_index(&mut hash_cursor, entry_count)?;
         if hash_cursor.position() != bytes.len() as u64 || pruned.len() > entry_count {
             return Err(pak_index_error("pruned directory index is malformed or has trailing bytes"));
@@ -1990,8 +1998,8 @@ fn verify_unreal_pak_local_header(
     Ok(())
 }
 
-/// Extract only stored (uncompressed), non-encrypted entries from a classic
-/// Unreal PAK v1–v9. Compressed/encrypted entries are rejected, never skipped.
+/// Extract only stored (uncompressed), non-encrypted entries from Unreal PAK
+/// v1–v11. Compressed/encrypted entries and unsupported index records are rejected.
 pub fn extract_unreal_pak(
     pak_path: impl AsRef<Path>,
     output_directory: impl AsRef<Path>,
@@ -2004,8 +2012,8 @@ pub fn extract_unreal_pak(
     let output_directory = output_directory.as_ref();
     let footer = inspect_unreal_pak_footer(pak_path)?;
     let index = inspect_unreal_pak_index(pak_path)?;
-    if index.version > 9 {
-        return Err(pak_index_error("extraction currently supports classic PAK versions 1–9 only"));
+    if !(1..=11).contains(&index.version) {
+        return Err(pak_index_error("extraction supports validated Unreal PAK versions 1–11 only"));
     }
     if index.entries.len() > options.max_files {
         return Err(pak_index_error("entry count exceeds extraction limit"));
@@ -2405,6 +2413,22 @@ mod tests {
             let report = extract_unreal_pak(&pack, &output, &ExtractionOptions::default()).unwrap();
             assert_eq!(report.files_extracted, 1);
             assert_eq!(fs::read(output.join("Content/Modern.uasset")).unwrap(), payload);
+            fs::remove_dir_all(output).unwrap();
+            fs::remove_file(pack).unwrap();
+        }
+    }
+
+    #[test]
+    fn extracts_unreal_pak_v10_v11_encoded_stored_entries() {
+        for version in [10, 11] {
+            let payload = b"modern pak fixture";
+            let pack = temp_file("unreal-pak-modern-extract", &unreal_pak_modern_fixture(version));
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let output = std::env::temp_dir().join(format!("reconstruction-pak-modern-output-{version}-{nonce}"));
+            let report = extract_unreal_pak(&pack, &output, &ExtractionOptions::default()).unwrap();
+            assert_eq!(report.files_extracted, 1);
+            assert_eq!(report.bytes_extracted, payload.len() as u64);
+            assert_eq!(fs::read(output.join("Content/Test.uasset")).unwrap(), payload);
             fs::remove_dir_all(output).unwrap();
             fs::remove_file(pack).unwrap();
         }
