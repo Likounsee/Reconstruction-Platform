@@ -62,6 +62,40 @@ pub enum EngineComponentKind {
     IdTechPak,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrealDescriptorKind {
+    Project,
+    Plugin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealModuleDescriptor {
+    pub name: String,
+    pub module_type: Option<String>,
+    pub loading_phase: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealPluginDescriptor {
+    pub name: String,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealDescriptorReport {
+    pub path: String,
+    pub kind: UnrealDescriptorKind,
+    pub file_version: Option<u32>,
+    pub engine_association: Option<String>,
+    pub friendly_name: Option<String>,
+    pub category: Option<String>,
+    pub modules: Vec<UnrealModuleDescriptor>,
+    pub plugins: Vec<UnrealPluginDescriptor>,
+    pub target_platforms: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisReport {
     pub files_analyzed: usize,
@@ -69,6 +103,9 @@ pub struct AnalysisReport {
     /// Engine subsystems inferred from files in the installation.
     #[serde(default)]
     pub components: Vec<EngineComponentMatch>,
+    /// Parsed Unreal .uproject/.uplugin descriptors; presence does not imply runtime loading.
+    #[serde(default)]
+    pub unreal_descriptors: Vec<UnrealDescriptorReport>,
     pub limitations: Vec<String>,
 }
 
@@ -1547,11 +1584,123 @@ pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
         files_analyzed: inventory.entries.len(),
         engines,
         components,
+        unreal_descriptors: Vec::new(),
         limitations,
     }
 }
 
 
+
+const MAX_UNREAL_DESCRIPTOR_BYTES: u64 = 8 * 1024 * 1024;
+
+fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    value.get(key)?.as_str().map(str::to_owned)
+}
+
+fn parse_unreal_descriptor_bytes(path: &str, bytes: &[u8]) -> Result<UnrealDescriptorReport, String> {
+    if bytes.len() > MAX_UNREAL_DESCRIPTOR_BYTES as usize {
+        return Err("descriptor exceeds the 8 MiB parsing limit".into());
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("invalid JSON descriptor: {error}"))?;
+    let kind = match Path::new(path).extension().and_then(|value| value.to_str()) {
+        Some(extension) if extension.eq_ignore_ascii_case("uproject") => UnrealDescriptorKind::Project,
+        Some(extension) if extension.eq_ignore_ascii_case("uplugin") => UnrealDescriptorKind::Plugin,
+        _ => return Err("unsupported Unreal descriptor extension".into()),
+    };
+    let mut warnings = Vec::new();
+    let mut modules = Vec::new();
+    if let Some(items) = value.get("Modules").and_then(serde_json::Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            let Some(name) = json_string(item, "Name").filter(|name| !name.trim().is_empty()) else {
+                warnings.push(format!("Modules[{index}] has no valid Name and was skipped"));
+                continue;
+            };
+            modules.push(UnrealModuleDescriptor {
+                name,
+                module_type: json_string(item, "Type"),
+                loading_phase: json_string(item, "LoadingPhase"),
+            });
+        }
+    } else if value.get("Modules").is_some() {
+        warnings.push("Modules is not an array".into());
+    }
+
+    let mut plugins = Vec::new();
+    if let Some(items) = value.get("Plugins").and_then(serde_json::Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            let Some(name) = json_string(item, "Name").filter(|name| !name.trim().is_empty()) else {
+                warnings.push(format!("Plugins[{index}] has no valid Name and was skipped"));
+                continue;
+            };
+            let enabled = item.get("Enabled").and_then(serde_json::Value::as_bool);
+            plugins.push(UnrealPluginDescriptor { name, enabled });
+        }
+    } else if value.get("Plugins").is_some() {
+        warnings.push("Plugins is not an array".into());
+    }
+
+    let target_platforms = value.get("TargetPlatforms")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str)
+            .map(str::to_owned).collect())
+        .unwrap_or_default();
+
+    Ok(UnrealDescriptorReport {
+        path: path.to_owned(),
+        kind,
+        file_version: value.get("FileVersion").and_then(serde_json::Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok()),
+        engine_association: json_string(&value, "EngineAssociation"),
+        friendly_name: json_string(&value, "FriendlyName"),
+        category: json_string(&value, "Category"),
+        modules,
+        plugins,
+        target_platforms,
+        warnings,
+    })
+}
+
+fn inspect_unreal_descriptor(path: &Path, relative_path: &str) -> Option<UnrealDescriptorReport> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > MAX_UNREAL_DESCRIPTOR_BYTES {
+        return Some(UnrealDescriptorReport {
+            path: relative_path.to_owned(),
+            kind: if lower(relative_path).ends_with(".uproject") {
+                UnrealDescriptorKind::Project
+            } else {
+                UnrealDescriptorKind::Plugin
+            },
+            file_version: None,
+            engine_association: None,
+            friendly_name: None,
+            category: None,
+            modules: Vec::new(),
+            plugins: Vec::new(),
+            target_platforms: Vec::new(),
+            warnings: vec!["descriptor exceeds the 8 MiB parsing limit".into()],
+        });
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(parse_unreal_descriptor_bytes(relative_path, &bytes).unwrap_or_else(|warning| {
+        UnrealDescriptorReport {
+            path: relative_path.to_owned(),
+            kind: if lower(relative_path).ends_with(".uproject") {
+                UnrealDescriptorKind::Project
+            } else {
+                UnrealDescriptorKind::Plugin
+            },
+            file_version: None,
+            engine_association: None,
+            friendly_name: None,
+            category: None,
+            modules: Vec::new(),
+            plugins: Vec::new(),
+            target_platforms: Vec::new(),
+            warnings: vec![warning],
+        }
+    }))
+}
 
 fn parse_unreal_build_version(path: &Path) -> Option<String> {
     let source = fs::read_to_string(path).ok()?;
@@ -1567,6 +1716,19 @@ fn parse_unreal_build_version(path: &Path) -> Option<String> {
 pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
     let mut report = analyze_inventory(inventory);
     let mut versions: BTreeMap<EngineFamily, BTreeMap<String, String>> = BTreeMap::new();
+
+    for entry in &inventory.entries {
+        let normalized = lower(&entry.relative_path);
+        if normalized.ends_with(".uproject") || normalized.ends_with(".uplugin") {
+            if let Some(descriptor) = inspect_unreal_descriptor(
+                &inventory.root.join(&entry.relative_path),
+                &entry.relative_path,
+            ) {
+                report.unreal_descriptors.push(descriptor);
+            }
+        }
+    }
+    report.unreal_descriptors.sort_by(|left, right| left.path.cmp(&right.path));
 
     for entry in &inventory.entries {
         let path = inventory.root.join(&entry.relative_path);
@@ -1623,6 +1785,11 @@ pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
     report.limitations.push(
         "Exact engine versions are populated from Unreal Build.version, UnityFS, and Godot PCK metadata; other engine families may remain version-unknown.".into()
     );
+    if !report.unreal_descriptors.is_empty() {
+        report.limitations.push(
+            "Unreal project/plugin descriptors expose declared modules and plugin settings; they do not prove that modules are built, loaded, or active.".into()
+        );
+    }
     report
 }
 
@@ -1630,6 +1797,55 @@ pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
 mod tests {
     use super::*;
     use reconstruction_scanner::{FileKind, InventoryEntry};
+
+    #[test]
+    fn parses_unreal_project_modules_plugins_and_targets() {
+        let json = br#"{
+            "FileVersion": 3,
+            "EngineAssociation": "5.4",
+            "Category": "Games",
+            "Description": "Sample project",
+            "Modules": [
+                {"Name": "GameRuntime", "Type": "Runtime", "LoadingPhase": "Default"},
+                {"Name": "EditorTools", "Type": "Editor", "LoadingPhase": "PostEngineInit"}
+            ],
+            "Plugins": [
+                {"Name": "EnhancedInput", "Enabled": true},
+                {"Name": "UnusedPlugin", "Enabled": false}
+            ],
+            "TargetPlatforms": ["Windows", "Linux"]
+        }"#;
+        let parsed = parse_unreal_descriptor_bytes("Sample.uproject", json).unwrap();
+        assert_eq!(parsed.kind, UnrealDescriptorKind::Project);
+        assert_eq!(parsed.file_version, Some(3));
+        assert_eq!(parsed.engine_association.as_deref(), Some("5.4"));
+        assert_eq!(parsed.modules.len(), 2);
+        assert_eq!(parsed.modules[0].module_type.as_deref(), Some("Runtime"));
+        assert_eq!(parsed.plugins[0].enabled, Some(true));
+        assert_eq!(parsed.target_platforms, vec!["Windows", "Linux"]);
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn parses_unreal_plugin_descriptor_and_reports_malformed_entries() {
+        let json = br#"{
+            "FileVersion": 3,
+            "FriendlyName": "Sample Plugin",
+            "Modules": [{"Name": "SampleRuntime", "Type": "Runtime"}, {"Type": "Editor"}]
+        }"#;
+        let parsed = parse_unreal_descriptor_bytes("Sample.uplugin", json).unwrap();
+        assert_eq!(parsed.kind, UnrealDescriptorKind::Plugin);
+        assert_eq!(parsed.friendly_name.as_deref(), Some("Sample Plugin"));
+        assert_eq!(parsed.modules.len(), 1);
+        assert_eq!(parsed.warnings.len(), 1);
+    }
+
+    #[test]
+    fn rejects_oversized_unreal_descriptor_before_json_parsing() {
+        let bytes = vec![b' '; MAX_UNREAL_DESCRIPTOR_BYTES as usize + 1];
+        let error = parse_unreal_descriptor_bytes("Sample.uproject", &bytes).unwrap_err();
+        assert!(error.contains("8 MiB"));
+    }
 
     #[test]
     fn assigns_cross_file_scene_descendants_from_scene_roots() {
