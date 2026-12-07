@@ -5417,7 +5417,7 @@ mod tests {
         assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], false);
         assert_eq!(report["fully_materialized"], false);
         assert!(report["unresolved_operations"].as_array().unwrap().iter()
-            .any(|operation| operation["reason"] == "surviving component still references a removed GameObject or Transform"));
+            .any(|operation| operation["reason"] == "surviving component still references a removed GameObject, Transform, or component"));
     }
 
     #[test]
