@@ -788,6 +788,16 @@ fn build_container_dependency_load_order(
 }
 
 
+fn optional_segment_chunk_candidates(
+    chunks: &[reconstruction_formats::IoStoreChunkId],
+    package_id: u64,
+) -> Vec<(usize, u16)> {
+    chunks.iter().enumerate()
+        .filter(|(_, chunk)| chunk.id == package_id && chunk.chunk_type == 1 && chunk.index != 0)
+        .map(|(index, chunk)| (index, chunk.index))
+        .collect()
+}
+
 /// Index package exports from explicitly related IoStore containers. Their
 /// package imports are not recursively expanded; they are dependency targets only.
 fn index_related_iostore_container(
@@ -1154,14 +1164,9 @@ fn analyze_unreal_iostore(
         let mut optional_segment_reports = Vec::with_capacity(header.optional_segment_packages.len());
         let mut optional_segment_chunks_extracted = 0usize;
         for optional_package in &header.optional_segment_packages {
-            let candidates = toc.chunks.iter().enumerate()
-                .filter(|(_, chunk)| {
-                    chunk.id == optional_package.package_id
-                        && chunk.chunk_type == UE5_EXPORT_BUNDLE_DATA
-                        && chunk.index != 0
-                })
-                .map(|(index, chunk)| (index, chunk.index))
-                .collect::<Vec<_>>();
+            let candidates = optional_segment_chunk_candidates(
+                &toc.chunks, optional_package.package_id
+            );
             match candidates.as_slice() {
                 [(chunk_index, segment_index)] => {
                     let length = toc.chunk_locations[*chunk_index].length;
@@ -6373,6 +6378,22 @@ fn write_tga(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Bo
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn optional_segment_candidate_selection_uses_nonzero_package_chunk_indices() {
+        let chunks = vec![
+            reconstruction_formats::IoStoreChunkId { id: 0xAA, index: 0, chunk_type: 1 },
+            reconstruction_formats::IoStoreChunkId { id: 0xAA, index: 1, chunk_type: 1 },
+            reconstruction_formats::IoStoreChunkId { id: 0xAA, index: 2, chunk_type: 1 },
+            reconstruction_formats::IoStoreChunkId { id: 0xAA, index: 1, chunk_type: 2 },
+            reconstruction_formats::IoStoreChunkId { id: 0xBB, index: 1, chunk_type: 1 },
+        ];
+        assert_eq!(
+            optional_segment_chunk_candidates(&chunks, 0xAA),
+            vec![(1, 1), (2, 2)]
+        );
+        assert!(optional_segment_chunk_candidates(&chunks, 0xCC).is_empty());
+    }
 
     #[test]
     fn parses_related_iostore_container_arguments() {
