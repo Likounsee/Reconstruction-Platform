@@ -654,7 +654,7 @@ mod tests {
         // One regular export, named by package-name-map index zero.
         put_u64(&mut b, 0); put_u64(&mut b, 8); put_u64(&mut b, 0);
         for _ in 0..5 { put_u64(&mut b, 0); }
-        put_u64(&mut b, 0); put_u32(&mut b, 1); b.extend_from_slice(&[0, 0, 0, 0]);
+        put_u32(&mut b, 1); b.extend_from_slice(&[0, 0, 0, 0]);
         assert_eq!(b.len(), 208);
         put_u64(&mut b, 0xDEADBEEF); // cell import
         put_u64(&mut b, 8); put_u64(&mut b, 8); put_u64(&mut b, 8);
