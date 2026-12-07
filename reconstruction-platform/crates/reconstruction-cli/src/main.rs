@@ -329,6 +329,7 @@ struct ParsedZenExportIdentity {
     kind: &'static str,
     public_export_hash: u64,
     name: Option<String>,
+    segment_index: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -473,7 +474,8 @@ impl<'a> ZenImportResolver<'a> {
                             "resolved": true, "target_package_id": format!("{target_id:016x}"),
                             "target_export_kind": target_export.kind,
                             "target_export_index": target_export.index,
-                            "target_export_name": target_export.name
+                            "target_export_name": target_export.name,
+                            "target_segment_index": target_export.segment_index
                         })
                     } else {
                         let reason = if target_package_id.is_none() {
@@ -481,7 +483,7 @@ impl<'a> ZenImportResolver<'a> {
                         } else if public_hash.is_none() {
                             "public-export-hash index is outside the package hash table"
                         } else if target_package_id.is_some_and(|id| self.optional_segment_package_ids.contains(&id)) {
-                            "target package is listed in the ContainerHeader optional-segment table; optional-segment chunks are not extracted"
+                            "target package is listed in the ContainerHeader optional-segment table, but no unique parsed optional-segment export matches the public hash"
                         } else if !target_package_id.is_some_and(|id| self.package_ids.contains(&id)) {
                             "target package is not present or could not be parsed in the analyzed container"
                         } else if hash_matches.is_empty() {
@@ -863,10 +865,10 @@ fn index_related_iostore_container(
             Ok(summary) => {
                 let mut exports = summary.exports.iter().enumerate().map(|(index, export)| ParsedZenExportIdentity {
                     index: index as u32, kind: "export", public_export_hash: export.public_export_hash,
-                    name: export.object_name.clone(),
+                    name: export.object_name.clone(), segment_index: None,
                 }).collect::<Vec<_>>();
                 exports.extend(summary.cell_exports.iter().enumerate().map(|(index, export)| ParsedZenExportIdentity {
-                    index: index as u32, kind: "cell_export", public_export_hash: export.public_export_hash, name: None,
+                    index: index as u32, kind: "cell_export", public_export_hash: export.public_export_hash, name: None, segment_index: None,
                 }));
                 links.push(ParsedZenPackageLink {
                     package_id: package.package_id,
@@ -1102,6 +1104,7 @@ fn analyze_unreal_iostore(
                             kind: "export",
                             public_export_hash: export.public_export_hash,
                             name: export.object_name.clone(),
+                            segment_index: None,
                         })
                         .collect::<Vec<_>>();
                     export_identities.extend(summary.cell_exports.iter().enumerate()
@@ -1110,6 +1113,7 @@ fn analyze_unreal_iostore(
                             kind: "cell_export",
                             public_export_hash: export.public_export_hash,
                             name: None,
+                            segment_index: None,
                         }));
                     parsed_package_links.push(ParsedZenPackageLink {
                         package_id,
@@ -1196,14 +1200,45 @@ fn analyze_unreal_iostore(
                         &toc, *chunk_index, &segment_path, &options
                     )?;
                     let summary = match inspect_unreal_zen_package_summary(&segment_path, header.version) {
-                        Ok(summary) => serde_json::json!({
-                            "parsed": true,
-                            "summary_size": summary.summary_size,
-                            "import_count": summary.import_count,
-                            "export_count": summary.export_count,
-                            "cell_export_count": summary.cell_exports.len(),
-                            "warnings": summary.warnings,
-                        }),
+                        Ok(summary) => {
+                            // Optional segments can contribute additional public exports
+                            // for the same package identity. Index them as resolution
+                            // targets, while keeping them out of the base package load graph.
+                            let mut exports = summary.exports.iter().enumerate()
+                                .map(|(index, export)| ParsedZenExportIdentity {
+                                    index: index as u32,
+                                    kind: "export",
+                                    public_export_hash: export.public_export_hash,
+                                    name: export.object_name.clone(),
+                                    segment_index: Some(*segment_index),
+                                })
+                                .collect::<Vec<_>>();
+                            exports.extend(summary.cell_exports.iter().enumerate()
+                                .map(|(index, export)| ParsedZenExportIdentity {
+                                    index: index as u32,
+                                    kind: "cell_export",
+                                    public_export_hash: export.public_export_hash,
+                                    name: None,
+                                    segment_index: Some(*segment_index),
+                                }));
+                            parsed_package_links.push(ParsedZenPackageLink {
+                                package_id: optional_package.package_id,
+                                imported_package_ids: optional_package.imported_package_ids.clone(),
+                                imports: summary.imports_raw,
+                                cell_imports: summary.cell_imports_raw,
+                                imported_hashes: summary.imported_public_export_hashes,
+                                exports,
+                            });
+                            serde_json::json!({
+                                "parsed": true,
+                                "summary_size": summary.summary_size,
+                                "import_count": summary.import_count,
+                                "export_count": summary.export_count,
+                                "cell_export_count": summary.cell_exports.len(),
+                                "indexed_as_import_target": true,
+                                "warnings": summary.warnings,
+                            })
+                        }
                         Err(error) => serde_json::json!({
                             "parsed": false,
                             "error": error.to_string(),
@@ -9370,7 +9405,7 @@ mod tests {
             imported_hashes: Vec::new(),
             exports: exports.iter().map(|(index, kind, hash, name)| ParsedZenExportIdentity {
                 index: *index, kind, public_export_hash: *hash,
-                name: name.map(str::to_owned),
+                name: name.map(str::to_owned), segment_index: None,
             }).collect(),
         }
     }
@@ -9396,7 +9431,7 @@ mod tests {
         assert_eq!(result[0]["resolved"], false);
         assert_eq!(
             result[0]["reason"],
-            "target package is listed in the ContainerHeader optional-segment table; optional-segment chunks are not extracted"
+            "target package is listed in the ContainerHeader optional-segment table, but no unique parsed optional-segment export matches the public hash"
         );
     }
 
@@ -9417,6 +9452,7 @@ mod tests {
         assert_eq!(resolved[0]["resolved"], true);
         assert_eq!(resolved[0]["target_package_id"], "000000000000beef");
         assert_eq!(resolved[0]["target_export_name"], "ExternalActor");
+        assert_eq!(resolved[0]["target_segment_index"], serde_json::Value::Null);
     }
 
     #[test]
