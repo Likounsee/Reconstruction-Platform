@@ -552,8 +552,17 @@ fn resolve_zen_dependency_edges(
 
 const MAX_CONTAINER_DEPENDENCY_GRAPH_EDGES: usize = 4_000_000;
 
-fn zen_load_node_id(package_id: &str, export_kind: &str, export_index: u64, command: &str) -> String {
-    format!("{package_id}:{export_kind}:{export_index}:{command}")
+fn zen_load_node_id(
+    package_id: &str,
+    segment_index: Option<u64>,
+    export_kind: &str,
+    export_index: u64,
+    command: &str,
+) -> String {
+    match segment_index {
+        Some(segment) => format!("{package_id}:segment-{segment}:{export_kind}:{export_index}:{command}"),
+        None => format!("{package_id}:{export_kind}:{export_index}:{command}"),
+    }
 }
 
 /// Build one deterministic Create/Serialize DAG for every successfully parsed
@@ -626,12 +635,12 @@ fn build_container_dependency_load_order(
         let total_exports = export_count + cell_export_count;
         for index in 0..export_count {
             for command in ["create", "serialize"] {
-                node_ids.insert(zen_load_node_id(package_id, "export", index, command));
+                node_ids.insert(zen_load_node_id(package_id, package["segment_index"].as_u64(), "export", index, command));
             }
         }
         for index in 0..cell_export_count {
             for command in ["create", "serialize"] {
-                node_ids.insert(zen_load_node_id(package_id, "cell_export", index, command));
+                node_ids.insert(zen_load_node_id(package_id, package["segment_index"].as_u64(), "cell_export", index, command));
             }
         }
         for index in 0..total_exports {
@@ -641,8 +650,8 @@ fn build_container_dependency_load_order(
                 ("cell_export", index - export_count)
             };
             arcs.push((
-                zen_load_node_id(package_id, kind, local_index, "serialize"),
-                zen_load_node_id(package_id, kind, local_index, "create"),
+                zen_load_node_id(package_id, package["segment_index"].as_u64(), kind, local_index, "serialize"),
+                zen_load_node_id(package_id, package["segment_index"].as_u64(), kind, local_index, "create"),
             ));
         }
 
@@ -674,15 +683,15 @@ fn build_container_dependency_load_order(
             } else {
                 ("export", source_combined_index)
             };
-            let dependent = zen_load_node_id(package_id, source_kind, source_index, source_command);
+            let dependent = zen_load_node_id(package_id, package["segment_index"].as_u64(), source_kind, source_index, source_command);
             let target_kind = edge["target_kind"].as_str().unwrap_or_default();
             let target_index = edge["target_index"].as_u64();
             let prerequisite = match (target_kind, target_index) {
                 ("export", Some(index)) if index < export_count => {
-                    Some(zen_load_node_id(package_id, "export", index, dependency_command))
+                    Some(zen_load_node_id(package_id, package["segment_index"].as_u64(), "export", index, dependency_command))
                 }
                 ("cell_export", Some(index)) if index < cell_export_count => {
-                    Some(zen_load_node_id(package_id, "cell_export", index, dependency_command))
+                    Some(zen_load_node_id(package_id, package["segment_index"].as_u64(), "cell_export", index, dependency_command))
                 }
                 ("import" | "cell_import", _) => {
                     let resolution = &edge["target_resolution"];
@@ -693,11 +702,11 @@ fn build_container_dependency_load_order(
                         match (target_package, target_kind, target_index) {
                             (Some(target_package), Some("export"), Some(index)) => {
                                 resolved_external_dependency_count = resolved_external_dependency_count.saturating_add(1);
-                                Some(zen_load_node_id(target_package, "export", index, dependency_command))
+                                Some(zen_load_node_id(target_package, resolution["target_segment_index"].as_u64(), "export", index, dependency_command))
                             }
                             (Some(target_package), Some("cell_export"), Some(index)) => {
                                 resolved_external_dependency_count = resolved_external_dependency_count.saturating_add(1);
-                                Some(zen_load_node_id(target_package, "cell_export", index, dependency_command))
+                                Some(zen_load_node_id(target_package, resolution["target_segment_index"].as_u64(), "cell_export", index, dependency_command))
                             }
                             _ => {
                                 unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
@@ -1306,7 +1315,7 @@ fn analyze_unreal_iostore(
             let source_id = package_report["package_id"].as_str()
                 .and_then(|value| u64::from_str_radix(value, 16).ok());
             let Some(source) = parsed_package_links.iter()
-                .find(|package| Some(package.package_id) == source_id)
+                .find(|package| Some(package.package_id) == source_id && package.exports.iter().all(|export| export.segment_index.is_none()))
             else {
                 continue;
             };
