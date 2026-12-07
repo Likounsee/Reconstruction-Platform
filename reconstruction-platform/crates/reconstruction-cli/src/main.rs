@@ -9264,6 +9264,25 @@ mod tests {
     }
 
     #[test]
+    fn indexed_zen_import_resolver_resolves_target_from_related_container_index() {
+        // The resolver receives the target package independently from the
+        // source package, exactly as the explicit related-container path does.
+        let related_container_packages = vec![
+            package_link(0xBEEF, &[(4, "export", 0xCAFE_BABE, Some("ExternalActor"))]),
+        ];
+        let resolver = ZenImportResolver::new(&related_container_packages, &[]);
+        let resolved = resolver.resolve(
+            &[package_import(0, 0)],
+            "import",
+            &[0xBEEF],
+            &[0xCAFE_BABE],
+        );
+        assert_eq!(resolved[0]["resolved"], true);
+        assert_eq!(resolved[0]["target_package_id"], "000000000000beef");
+        assert_eq!(resolved[0]["target_export_name"], "ExternalActor");
+    }
+
+    #[test]
     fn indexed_zen_import_resolver_preserves_exact_and_ambiguous_matches() {
         let raw_script = script_import(17);
         let packages = vec![
