@@ -1406,11 +1406,13 @@ fn analyze_unreal_iostore(
                     {
                         container_dependency_edges.push(serde_json::json!({
                             "source_package_id": source_package_id,
+                            "source_segment_index": package_report["segment_index"],
                             "source_export_index": edge["source_export_index"],
                             "source_export_kind": edge["source_export_kind"],
                             "source_command_type": edge["source_command_type"],
                             "dependency_command_type": edge["dependency_command_type"],
                             "target_package_id": edge["target_resolution"]["target_package_id"],
+                            "target_segment_index": edge["target_resolution"]["target_segment_index"],
                             "target_export_kind": edge["target_resolution"]["target_export_kind"],
                             "target_export_index": edge["target_resolution"]["target_export_index"],
                             "target_export_name": edge["target_resolution"]["target_export_name"],
@@ -9789,6 +9791,43 @@ mod tests {
         let source = order.iter().position(|id| *id == "0000000000000001:export:0:serialize").unwrap();
         assert!(target < source);
         assert_eq!(result["resolved_external_dependency_count"], 1);
+    }
+
+    #[test]
+    fn global_order_keeps_base_and_optional_segment_exports_distinct() {
+        let optional_to_base = graph_edge(
+            0, "export", "serialize", "create", "import", Some(0),
+            serde_json::json!({
+                "resolved": true,
+                "kind": "package_import",
+                "target_package_id": "0000000000000001",
+                "target_export_kind": "export",
+                "target_export_index": 0,
+                "target_segment_index": null
+            }),
+        );
+        let packages = vec![
+            graph_package("0000000000000001", 1, 0, vec![]),
+            {
+                let mut package = graph_package("0000000000000001", 1, 0, vec![optional_to_base]);
+                package["segment_index"] = serde_json::json!(3);
+                package
+            },
+        ];
+        let result = build_container_dependency_load_order(&packages, 0, 100);
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["total_node_count"], 4);
+        let order = result["ordered_node_ids"].as_array().unwrap()
+            .iter().map(|value| value.as_str().unwrap()).collect::<Vec<_>>();
+        let base_create = order.iter()
+            .position(|id| *id == "0000000000000001:export:0:create").unwrap();
+        let segment_serialize = order.iter()
+            .position(|id| *id == "0000000000000001:segment-3:export:0:serialize").unwrap();
+        assert!(base_create < segment_serialize);
+        assert_ne!(
+            zen_load_node_id("0000000000000001", None, "export", 0, "create"),
+            zen_load_node_id("0000000000000001", Some(3), "export", 0, "create"),
+        );
     }
 
     #[test]
