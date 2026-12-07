@@ -67,9 +67,14 @@ impl Candidate {
         if self.evidence.is_empty() {
             return None;
         }
-        // Saturating, diminishing score prevents dozens of weak archive matches
-        // from outweighing one strong engine-specific marker.
-        let confidence = self.score.min(100) as u8;
+        // One strong marker must not be drowned out by a large number of generic
+        // files. Corroborating evidence increases confidence, but contributes at
+        // a quarter rate and is capped so heuristic scores remain conservative.
+        let strongest = self.evidence.iter().map(|item| item.weight).max().unwrap_or(0);
+        let supporting = self.score.saturating_sub(u16::from(strongest));
+        let confidence = u16::from(strongest)
+            .saturating_add((supporting / 4).min(15))
+            .min(100) as u8;
         Some(EngineMatch {
             family,
             confidence,
@@ -112,19 +117,37 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
             _ => {}
         }
 
-        // Unreal Engine: explicit engine build/runtime markers are strong;
-        // package containers alone are only supporting evidence.
+        // Unreal Engine: combine explicit runtime, project, package and IoStore
+        // layout markers. A lone .pak/.uasset extension is never sufficient.
         if path.ends_with("engine/build/build.version") {
             unreal.add(&entry.relative_path, "Unreal Engine build metadata path", 75);
         }
-        if path.contains("engine/binaries/") && (name.ends_with(".dll") || name.ends_with(".so")) {
+        if path.contains("engine/binaries/")
+            && (name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".exe"))
+        {
             unreal.add(&entry.relative_path, "Unreal Engine runtime binary location", 65);
         }
         if matches!(name.rsplit('.').next(), Some("ucas" | "utoc")) {
-            unreal.add(&entry.relative_path, "Unreal IoStore container", 25);
+            unreal.add(&entry.relative_path, "Unreal IoStore container", 35);
+        }
+        if name == "global.utoc" || name == "global.ucas" {
+            unreal.add(&entry.relative_path, "Unreal global IoStore container", 65);
+        }
+        if name.ends_with(".uproject") {
+            unreal.add(&entry.relative_path, "Unreal project descriptor", 45);
+        }
+        if name == "unrealgame.exe" || name == "unrealeditor.exe" {
+            unreal.add(&entry.relative_path, "Unreal Engine executable name", 85);
+        }
+        if path.contains("/content/paks/") && name.starts_with("pakchunk") && name.ends_with(".pak") {
+            unreal.add(&entry.relative_path, "Unreal chunk package in Content/Paks", 45);
+        }
+        if path.contains("/content/") && matches!(name.rsplit('.').next(), Some("uasset" | "umap")) {
+            unreal.add(&entry.relative_path, "Unreal asset/map package in Content tree", 15);
         }
 
-        // Unity: UnityPlayer and the *_Data/ layout are strong markers.
+        // Unity: runtime, data layout and scripting backend leave independent
+        // markers. IL2CPP metadata is distinguished from a generic native DLL.
         if name == "unityplayer.dll" || name == "libunity.so" || name == "libunity.dylib" {
             unity.add(&entry.relative_path, "Unity player runtime library", 80);
         }
@@ -134,20 +157,39 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
         if is_under_data_dir(&path, "_data") {
             unity.add(&entry.relative_path, "Unity-style *_Data directory", 30);
         }
-        if name == "gameassembly.dll" {
+        if name == "gameassembly.dll" || name == "gameassembly.so" {
             unity.add(&entry.relative_path, "Unity IL2CPP native assembly marker", 45);
         }
+        if path.contains("/il2cpp_data/") && name == "global-metadata.dat" {
+            unity.add(&entry.relative_path, "Unity IL2CPP global metadata", 75);
+        }
+        if path.contains("/mono/bleedingedge/") {
+            unity.add(&entry.relative_path, "Unity Mono scripting runtime layout", 55);
+        }
+        if path.ends_with("/managed/unityengine.coremodule.dll") {
+            unity.add(&entry.relative_path, "Unity managed engine core assembly", 65);
+        }
 
-        // Godot: project metadata is stronger than a standalone PCK archive.
+        // Godot: project, imported-resource and native-extension markers are
+        // stronger than a standalone PCK archive.
         if name == "project.godot" {
             godot.add(&entry.relative_path, "Godot project descriptor", 85);
+        }
+        if path.contains("/.godot/imported/") {
+            godot.add(&entry.relative_path, "Godot imported-resource cache layout", 45);
+        }
+        if name.ends_with(".gdextension") {
+            godot.add(&entry.relative_path, "Godot GDExtension descriptor", 55);
         }
         if name.ends_with(".pck") {
             godot.add(&entry.relative_path, "Godot package candidate (not unique to Godot)", 15);
         }
 
-        if name == "gameinfo.txt" {
-            source.add(&entry.relative_path, "Source engine gameinfo descriptor", 90);
+        if name == "gameinfo.txt" || name == "gameinfo.gi" {
+            source.add(&entry.relative_path, "Source engine game descriptor", 90);
+        }
+        if path.contains("/steamapps/common/") && path.contains("/game/") && name.ends_with("_dir.vpk") {
+            source.add(&entry.relative_path, "Source-family VPK directory archive in game layout", 35);
         }
         if name == "crysystem.dll" || name == "crysystem.so" {
             cryengine.add(&entry.relative_path, "CryEngine system runtime", 85);
@@ -1579,6 +1621,52 @@ mod tests {
         ]));
         assert_eq!(report.engines[0].family, EngineFamily::Unity);
         assert!(report.engines[0].confidence >= 80);
+    }
+
+    #[test]
+    fn combines_engine_runtime_and_content_markers_without_overweighting_weak_evidence() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("Game/Binaries/Win64/UnrealGame.exe", FileKind::Executable),
+            entry("Game/Content/Paks/pakchunk0-Windows.pak", FileKind::Archive),
+            entry("Game/Content/Maps/Main.umap", FileKind::Asset),
+            entry("Game/Content/Characters/Hero.uasset", FileKind::Asset),
+        ]));
+        assert_eq!(report.engines.len(), 1);
+        assert_eq!(report.engines[0].family, EngineFamily::Unreal);
+        assert!(report.engines[0].confidence >= 85);
+        assert!(report.engines[0].evidence.iter().any(|item| item.reason.contains("Unreal chunk package")));
+        assert!(report.engines[0].evidence.iter().any(|item| item.reason.contains("Unreal asset/map")));
+    }
+
+    #[test]
+    fn recognizes_unity_il2cpp_and_godot_extension_layouts() {
+        let unity = analyze_inventory(&inventory(vec![
+            entry("Game/GameAssembly.dll", FileKind::Executable),
+            entry("Game/Game_Data/il2cpp_data/Metadata/global-metadata.dat", FileKind::Asset),
+        ]));
+        assert_eq!(unity.engines[0].family, EngineFamily::Unity);
+        assert!(unity.engines[0].evidence.iter().any(|item| item.reason.contains("IL2CPP global metadata")));
+
+        let godot = analyze_inventory(&inventory(vec![
+            entry("Project/project.godot", FileKind::Configuration),
+            entry("Project/bin/native.gdextension", FileKind::Configuration),
+            entry("Project/.godot/imported/texture-abc.ctex", FileKind::Asset),
+        ]));
+        assert_eq!(godot.engines[0].family, EngineFamily::Godot);
+        assert!(godot.engines[0].evidence.iter().any(|item| item.reason.contains("GDExtension")));
+    }
+
+    #[test]
+    fn generic_evidence_cannot_overwhelm_a_strong_engine_marker() {
+        let mut entries = vec![entry("game.pck", FileKind::Archive)];
+        for index in 0..20 {
+            entries.push(entry(&format!("content/paks/part-{index}.pak"), FileKind::Archive));
+        }
+        let report = analyze_inventory(&inventory(entries));
+        assert!(report.engines.iter().any(|engine| engine.family == EngineFamily::Godot));
+        assert!(report.engines.iter().any(|engine| engine.family == EngineFamily::Unreal));
+        let godot = report.engines.iter().find(|engine| engine.family == EngineFamily::Godot).unwrap();
+        assert_eq!(godot.confidence, 15);
     }
 
     #[test]
