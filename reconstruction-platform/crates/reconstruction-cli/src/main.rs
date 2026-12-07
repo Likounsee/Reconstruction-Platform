@@ -5968,6 +5968,104 @@ mod tests {
     }
 
     #[test]
+    fn derived_variant_removes_component_added_by_base_variant() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Owner",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let base_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],"removed_components":[],
+                "added_game_objects":[],
+                "added_components":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Base.prefab","path_id":20},
+                    "component":{
+                        "file_path":"Assets/Base.prefab","path_id":20,
+                        "owner":{"file_path":"Assets/Base.prefab","path_id":10},
+                        "kind":"MeshRenderer","enabled":true,"properties":[],"references":[]
+                    }
+                }]
+            }
+        });
+        let base_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":20},"instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let base_report = materialize_unity_nested_prefab_overlays(&base_addition,&base_mapping,&mut scene);
+        assert_eq!(base_report["added_components_materialized"],1);
+        assert_eq!(scene[0]["components"][0]["path_id"],200);
+
+        let derived_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],
+                "removed_components":[{"resolved":true,"target":{"file_path":"Assets/Derived.prefab","path_id":30}}],
+                "added_game_objects":[],"added_components":[]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":30},"instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let derived_report = materialize_unity_nested_prefab_overlays(&derived_removal,&derived_mapping,&mut scene);
+        assert!(scene[0]["components"].as_array().unwrap().is_empty());
+        assert_eq!(derived_report["removed_components_materialized"],1);
+        assert_eq!(derived_report["fully_materialized"],true);
+    }
+
+    #[test]
+    fn derived_variant_readds_component_removed_by_base_variant() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Owner",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[{
+                "file_path":"level0","path_id":200,"owner":{"file_path":"level0","path_id":100},
+                "kind":"MeshRenderer","enabled":true,"properties":[],"references":[]
+            }]
+        })];
+        let base_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],
+                "removed_components":[{"resolved":true,"target":{"file_path":"Assets/Base.prefab","path_id":20}}],
+                "added_game_objects":[],"added_components":[]
+            }
+        });
+        let base_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":20},"instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let base_report = materialize_unity_nested_prefab_overlays(&base_removal,&base_mapping,&mut scene);
+        assert!(scene[0]["components"].as_array().unwrap().is_empty());
+        assert_eq!(base_report["removed_components_materialized"],1);
+
+        let derived_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],"removed_components":[],
+                "added_game_objects":[],
+                "added_components":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":30},
+                    "component":{
+                        "file_path":"Assets/Derived.prefab","path_id":30,
+                        "owner":{"file_path":"Assets/Derived.prefab","path_id":10},
+                        "kind":"BoxCollider","enabled":true,"properties":[],"references":[]
+                    }
+                }]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":30},"instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let derived_report = materialize_unity_nested_prefab_overlays(&derived_addition,&derived_mapping,&mut scene);
+        assert_eq!(scene[0]["components"].as_array().unwrap().len(),1);
+        assert_eq!(scene[0]["components"][0]["path_id"],200);
+        assert_eq!(scene[0]["components"][0]["kind"],"BoxCollider");
+        assert_eq!(scene[0]["components"][0]["owner"]["path_id"],100);
+        assert_eq!(derived_report["added_components_materialized"],1);
+        assert_eq!(derived_report["fully_materialized"],true);
+    }
+
+    #[test]
     fn derived_variant_restores_surviving_pptr_only_with_an_explicit_composed_mapping() {
         let mut scene = vec![
             serde_json::json!({
