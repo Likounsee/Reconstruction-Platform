@@ -6181,6 +6181,75 @@ mod tests {
     }
 
     #[test]
+    fn resolves_added_game_object_references_independent_of_operation_order() {
+        let mut scene = vec![];
+        let export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [],
+                "removed_components": [],
+                "added_components": [],
+                "added_game_objects": [
+                    {
+                        "resolved": true,
+                        "target": {"file_path":"Assets/Batch.prefab","path_id":10},
+                        "game_object": {
+                            "file_path":"Assets/Batch.prefab","path_id":10,
+                            "name":"First","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":11},
+                            "parent":null,"children":[],
+                            "components":[{
+                                "file_path":"Assets/Batch.prefab","path_id":12,
+                                "kind":"MonoBehaviour","enabled":true,"properties":[],
+                                "references":[{
+                                    "property_path":"m_Other",
+                                    "target_file_path":"Assets/Batch.prefab",
+                                    "target_path_id":20,"target_resolved":true
+                                }]
+                            }]
+                        }
+                    },
+                    {
+                        "resolved": true,
+                        "target": {"file_path":"Assets/Batch.prefab","path_id":20},
+                        "game_object": {
+                            "file_path":"Assets/Batch.prefab","path_id":20,
+                            "name":"Second","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":21},
+                            "parent":null,"children":[],"components":[]
+                        }
+                    }
+                ]
+            }
+        });
+        let mapping = serde_json::json!({
+            "mappings": [
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":10},
+                 "instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":11},
+                 "instance_object":{"file_path":"level0","path_id":101}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":12},
+                 "instance_object":{"file_path":"level0","path_id":102}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":20},
+                 "instance_object":{"file_path":"level0","path_id":200}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":21},
+                 "instance_object":{"file_path":"level0","path_id":201}}
+            ]
+        });
+
+        let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
+
+        assert_eq!(scene.len(), 2);
+        assert_eq!(scene[0]["path_id"], 100);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_file_path"], "level0");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 200);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], true);
+        assert_eq!(scene[1]["path_id"], 200);
+        assert_eq!(report["added_game_objects_materialized"], 2);
+        assert_eq!(report["fully_materialized"], true);
+        assert_eq!(report["unresolved_operation_count"], 0);
+    }
+
     fn refuses_added_component_reference_to_target_removed_by_an_earlier_variant() {
         let mut scene = vec![serde_json::json!({
             "file_path":"level0","path_id":100,"name":"Owner",
