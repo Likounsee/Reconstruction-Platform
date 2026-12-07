@@ -9436,6 +9436,39 @@ mod tests {
     }
 
     #[test]
+    fn indexed_zen_import_resolver_resolves_target_from_optional_segment() {
+        let optional_segment_packages = vec![ParsedZenPackageLink {
+            package_id: 0xCAFE,
+            imported_package_ids: Vec::new(),
+            imports: Vec::new(),
+            cell_imports: Vec::new(),
+            imported_hashes: Vec::new(),
+            exports: vec![ParsedZenExportIdentity {
+                index: 9,
+                kind: "export",
+                public_export_hash: 0xBEEF,
+                name: Some("OptionalActor".to_owned()),
+                segment_index: Some(3),
+            }],
+        }];
+        let resolver = ZenImportResolver::new_with_optional_segments(
+            &optional_segment_packages,
+            &[],
+            &[0xCAFE],
+        );
+        let resolved = resolver.resolve(
+            &[package_import(0, 0)],
+            "import",
+            &[0xCAFE],
+            &[0xBEEF],
+        );
+        assert_eq!(resolved[0]["resolved"], true);
+        assert_eq!(resolved[0]["target_export_name"], "OptionalActor");
+        assert_eq!(resolved[0]["target_export_index"], 9);
+        assert_eq!(resolved[0]["target_segment_index"], 3);
+    }
+
+    #[test]
     fn indexed_zen_import_resolver_resolves_target_from_related_container_index() {
         // The resolver receives the target package independently from the
         // source package, exactly as the explicit related-container path does.
