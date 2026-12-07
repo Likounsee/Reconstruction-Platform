@@ -808,7 +808,7 @@ mod tests {
         put_u64(&mut b, 0); put_u64(&mut b, 1); put_u64(&mut b, 0); put_u64(&mut b, 0);
         put_u64(&mut b, 0x33); put_u32(&mut b, 1); b.extend_from_slice(&[0,0,0,0]);
         put_u32(&mut b, 0); put_u32(&mut b, 0);
-        put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); }
+        put_i32(&mut b, 0); put_u32(&mut b, 1); for _ in 0..3 { put_u32(&mut b, 0); }
         put_i32(&mut b, 0);
         b.resize(192, 0);
         let path = temp_file(&b);
@@ -827,7 +827,7 @@ mod tests {
     fn parses_zen_versioning_info_and_imported_public_export_hashes() {
         let mut b = Vec::new();
         // UE5 ContainerHeader v3 summary (52 bytes).
-        put_u32(&mut b, 1); put_u32(&mut b, 156); put_u64(&mut b, 0x1122);
+        put_u32(&mut b, 1); put_u32(&mut b, 136); put_u64(&mut b, 0x1122);
         put_u32(&mut b, 0); put_u32(&mut b, 64); put_i32(&mut b, 112);
         put_i32(&mut b, 128); put_i32(&mut b, 136); put_i32(&mut b, 136);
         put_i32(&mut b, 136); put_i32(&mut b, 156); put_i32(&mut b, 156);
@@ -839,8 +839,7 @@ mod tests {
         put_u64(&mut b, 0x0102_0304_0506_0708);
         put_u64(&mut b, 0x1112_1314_1516_1718);
         put_u64(&mut b, 0xAABBCCDD);
-        put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); }
-        assert_eq!(b.len(), 156);
+        assert_eq!(b.len(), 136);
         b.resize(176, 0);
         let path = temp_file(&b);
         let report = inspect_unreal_zen_package_summary(&path, 3).unwrap();
@@ -926,7 +925,8 @@ mod tests {
             ZenDependencyBundleHeader { first_entry_index: 0, create_before_create: 1, serialize_before_create: 1, create_before_serialize: 1, serialize_before_serialize: 1 },
             ZenDependencyBundleHeader { first_entry_index: 4, create_before_create: 0, serialize_before_create: 0, create_before_serialize: 0, serialize_before_serialize: 0 },
         ];
-        let edges = build_dependency_edges(&headers, &[1, -1, 2, -2], 1, 1, &[2], &[2]).unwrap();
+        let package_import_raw = (2_u64 << 62) | 7;
+        let edges = build_dependency_edges(&headers, &[1, -1, 2, -2], 1, 1, &[package_import_raw], &[package_import_raw]).unwrap();
         assert_eq!(edges.len(), 4);
         assert_eq!((edges[0].source_command_type.as_str(), edges[0].dependency_command_type.as_str()), ("create", "create"));
         assert_eq!(edges[0].target_kind, "export");
