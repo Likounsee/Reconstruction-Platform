@@ -3725,9 +3725,32 @@ fn materialize_unity_nested_prefab_overlays(
                 continue;
             }
         };
-        if key(&parent).is_some_and(|parent| removed_transform_keys.contains(&parent)) {
-            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"parent":parent,"reason":"added GameObject parent was removed by another operation"}));
-            continue;
+        if let Some(parent_key) = key(&parent) {
+            if removed_transform_keys.contains(&parent_key) {
+                unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"parent":parent,"reason":"added GameObject parent was removed by another operation"}));
+                continue;
+            }
+            // A previous variant level may already have removed this parent.
+            // Per-call removal sets are local, so also verify mapped scene parents
+            // against the current scene state before creating a child beneath them.
+            if parent_key.0 == scene_key.0 {
+                let parent_owners = game_objects.iter().filter(|object| {
+                    key(&object["transform"]).as_ref() == Some(&parent_key)
+                }).count();
+                if parent_owners != 1 {
+                    unresolved_operations.push(serde_json::json!({
+                        "operation":"add_game_object",
+                        "target":operation["target"],
+                        "parent":parent,
+                        "reason":if parent_owners == 0 {
+                            "added GameObject parent is absent from the scene after earlier materialization"
+                        } else {
+                            "added GameObject parent has multiple scene Transform owners"
+                        }
+                    }));
+                    continue;
+                }
+            }
         }
         let mut children = Vec::new();
         let mut children_valid = true;
@@ -5810,6 +5833,76 @@ mod tests {
         assert_eq!(report["fully_materialized"], false);
         assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
             operation["reason"] == "added GameObject parent was removed by another operation"
+        }));
+    }
+
+    #[test]
+    fn refuses_variant_added_game_object_when_an_earlier_variant_removed_its_parent() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Base parent","components":[],
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]}
+        })];
+        let base_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[{
+                    "target":{"file_path":"Assets/Base.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components":[],
+                "added_game_objects":[],
+                "added_components":[]
+            }
+        });
+        let base_mapping = serde_json::json!({
+            "mappings":[{
+                "intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},
+                "instance_object":{"file_path":"level0","path_id":100}
+            }]
+        });
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &base_removal,&base_mapping,&mut scene
+        );
+        assert_eq!(base_report["removed_game_objects_materialized"],1);
+        assert!(scene.is_empty());
+
+        let derived_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[],
+                "removed_components":[],
+                "added_game_objects":[{
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":50},
+                    "resolved":true,
+                    "game_object":{
+                        "file_path":"Assets/Derived.prefab","path_id":50,
+                        "name":"Orphaned child","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"Assets/Derived.prefab","path_id":51},
+                        "local_position":[0.0,0.0,0.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":{"file_path":"Assets/Derived.prefab","path_id":11},
+                        "children":[],"components":[]
+                    }
+                }],
+                "added_components":[]
+            }
+        });
+        let derived_mapping = serde_json::json!({
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":50},"instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":51},"instance_object":{"file_path":"level0","path_id":501}},
+                {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":11},"instance_object":{"file_path":"level0","path_id":101}}
+            ]
+        });
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &derived_addition,&derived_mapping,&mut scene
+        );
+        assert!(scene.is_empty());
+        assert_eq!(derived_report["added_game_objects_materialized"],0);
+        assert_eq!(derived_report["fully_materialized"],false);
+        assert!(derived_report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
+            operation["reason"] == "added GameObject parent is absent from the scene after earlier materialization"
         }));
     }
 
