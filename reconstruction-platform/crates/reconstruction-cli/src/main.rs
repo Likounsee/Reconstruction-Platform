@@ -324,6 +324,22 @@ struct ParsedZenPackageLink {
 /// Resolve regular and Verse Cell import-map entries against the package IDs
 /// and public export hashes declared by the source package. Matching is
 /// unique-only; an absent or ambiguous target is never guessed.
+fn resolve_known_verse_script_cell(raw: u64) -> Option<(&'static str, &'static str)> {
+    // These are the native Verse VM intrinsics documented by retoc's
+    // ZenScriptCellsStore. Unknown script-cell hashes remain unresolved.
+    const KNOWN_CELLS: [(&str, &str); 4] = [
+        ("(/Verse.org/Verse/(/Verse.org/Verse:)Abs:)Native", "Abs"),
+        ("(/Verse.org/Verse/(/Verse.org/Verse:)Ceil:)Native", "Ceil"),
+        ("(/Verse.org/Verse/(/Verse.org/Verse:)Floor:)Native", "Floor"),
+        ("(/Verse.org/Verse/(/Verse.org/Verse:)ConcatenateMaps:)Native", "ConcatenateMaps"),
+    ];
+    KNOWN_CELLS.iter().copied().find(|(verse_path, _)| {
+        let hash: u64 = cityhasher::hash(verse_path.as_bytes());
+        let expected = (1_u64 << 62) | (hash & ((1_u64 << 62) - 1));
+        expected == raw
+    })
+}
+
 fn resolve_zen_imports(
     imports: &[u64],
     map_kind: &str,
@@ -336,12 +352,24 @@ fn resolve_zen_imports(
         let kind = raw >> 62;
         let object_id = raw & ((1_u64 << 62) - 1);
         match kind {
-            1 if map_kind == "cell_import" => serde_json::json!({
-                "import_index": import_index, "map_kind": map_kind,
-                "kind": "script_cell_import", "raw": format!("{raw:016x}"),
-                "resolved": false,
-                "reason": "Verse ScriptCell identity requires the global ScriptCells table, which is not decoded yet"
-            }),
+            1 if map_kind == "cell_import" => {
+                if let Some((verse_path, object_name)) = resolve_known_verse_script_cell(raw) {
+                    serde_json::json!({
+                        "import_index": import_index, "map_kind": map_kind,
+                        "kind": "script_cell_import", "raw": format!("{raw:016x}"),
+                        "resolved": true, "associated_package_name": "/Script/CoreUObject",
+                        "verse_path": verse_path, "object_name": object_name,
+                        "resolution_source": "known_native_verse_intrinsic"
+                    })
+                } else {
+                    serde_json::json!({
+                        "import_index": import_index, "map_kind": map_kind,
+                        "kind": "script_cell_import", "raw": format!("{raw:016x}"),
+                        "resolved": false,
+                        "reason": "Verse ScriptCell hash is not in the known native intrinsic catalog; package-specific ScriptCells metadata is unavailable"
+                    })
+                }
+            },
             1 => {
                 let matches = script_objects.iter()
                     .filter(|(global_raw, _)| *global_raw == raw)
@@ -595,12 +623,13 @@ fn build_container_dependency_load_order(
                                 None
                             }
                         }
-                    } else if resolution["kind"] == "script_import" {
+                    } else if resolution["kind"] == "script_import"
+                        || (resolution["kind"] == "script_cell_import" && resolution["resolved"] == true)
+                    {
                         script_import_dependency_count = script_import_dependency_count.saturating_add(1);
                         None
                     } else {
-                        // ScriptCell identities are not yet available from the global
-                        // metadata path, so they remain an explicit incompleteness.
+                        // Unknown Verse ScriptCell hashes remain an explicit incompleteness.
                         unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
                         None
                     }
@@ -8924,6 +8953,22 @@ mod tests {
         (2_u64 << 62) | (u64::from(package_index) << 32) | u64::from(hash_index)
     }
     fn script_import(index: u64) -> u64 { (1_u64 << 62) | index }
+
+    #[test]
+    fn resolves_known_native_verse_script_cells_by_cityhash_identity() {
+        let verse_path = "(/Verse.org/Verse/(/Verse.org/Verse:)Abs:)Native";
+        let hash: u64 = cityhasher::hash(verse_path.as_bytes());
+        let raw = (1_u64 << 62) | (hash & ((1_u64 << 62) - 1));
+        let result = resolve_zen_imports(&[raw], "cell_import", &[], &[], &[], &[]);
+        assert_eq!(result[0]["resolved"], true);
+        assert_eq!(result[0]["object_name"], "Abs");
+        assert_eq!(result[0]["associated_package_name"], "/Script/CoreUObject");
+        assert_eq!(result[0]["resolution_source"], "known_native_verse_intrinsic");
+
+        let unknown = resolve_zen_imports(&[(1_u64 << 62) | 0x12345], "cell_import", &[], &[], &[], &[]);
+        assert_eq!(unknown[0]["resolved"], false);
+        assert!(unknown[0]["reason"].as_str().unwrap().contains("not in the known native intrinsic catalog"));
+    }
 
     #[test]
     fn resolves_script_import_only_by_exact_global_identity() {
