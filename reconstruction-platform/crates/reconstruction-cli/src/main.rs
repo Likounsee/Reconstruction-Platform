@@ -1033,6 +1033,13 @@ fn analyze_unreal_iostore(
         known_package_ids.extend(related_package_ids.iter().copied());
         let optional_segment_package_ids: HashSet<u64> = header.optional_segment_packages
             .iter().map(|package| package.package_id).collect();
+        let aggregate_file_count = header.packages.len()
+            .checked_add(related_package_ids.len())
+            .and_then(|count| count.checked_add(header.optional_segment_packages.len()))
+            .ok_or("IoStore aggregate file count overflows")?;
+        if aggregate_file_count > options.max_files {
+            return Err(format!("primary, related and optional package count {aggregate_file_count} exceeds file limit {}", options.max_files).into());
+        }
         let mut planned = Vec::with_capacity(header.packages.len());
         let mut total_bytes = header_location.length.checked_add(related_total_bytes)
             .ok_or("IoStore aggregate extraction byte total overflows")?;
@@ -1138,6 +1145,103 @@ fn analyze_unreal_iostore(
                 "zen": zen,
             }));
         }
+
+        // Optional-segment package-store entries are separate from base package
+        // entries. Non-zero multi-output chunk indices identify optional realms.
+        // Index-zero replacement packages need directory/package metadata that
+        // this pipeline does not yet decode, so they are reported, not guessed.
+        let optional_segments_dir = output_dir.join("optional-segments");
+        let mut optional_segment_reports = Vec::with_capacity(header.optional_segment_packages.len());
+        let mut optional_segment_chunks_extracted = 0usize;
+        for optional_package in &header.optional_segment_packages {
+            let candidates = toc.chunks.iter().enumerate()
+                .filter(|(_, chunk)| {
+                    chunk.id == optional_package.package_id
+                        && chunk.chunk_type == UE5_EXPORT_BUNDLE_DATA
+                        && chunk.index != 0
+                })
+                .map(|(index, chunk)| (index, chunk.index))
+                .collect::<Vec<_>>();
+            match candidates.as_slice() {
+                [(chunk_index, segment_index)] => {
+                    let length = toc.chunk_locations[*chunk_index].length;
+                    if length > options.max_file_bytes {
+                        return Err(format!("optional segment {:#018x} exceeds per-file extraction limit", optional_package.package_id).into());
+                    }
+                    total_bytes = total_bytes.checked_add(length)
+                        .ok_or("optional-segment byte total overflows")?;
+                    if total_bytes > options.max_total_bytes {
+                        return Err(format!("base, related and optional segments exceed aggregate extraction limit of {} bytes", options.max_total_bytes).into());
+                    }
+                    if !optional_segments_dir.exists() {
+                        fs::create_dir(&optional_segments_dir)?;
+                    }
+                    let filename = format!("package-{:016x}-segment-{}.zen", optional_package.package_id, segment_index);
+                    let segment_path = optional_segments_dir.join(&filename);
+                    let extracted = extract_unreal_iostore_chunk_from_report(
+                        &toc, *chunk_index, &segment_path, &options
+                    )?;
+                    let summary = match inspect_unreal_zen_package_summary(&segment_path, header.version) {
+                        Ok(summary) => serde_json::json!({
+                            "parsed": true,
+                            "summary_size": summary.summary_size,
+                            "import_count": summary.import_count,
+                            "export_count": summary.export_count,
+                            "cell_export_count": summary.cell_exports.len(),
+                            "warnings": summary.warnings,
+                        }),
+                        Err(error) => serde_json::json!({
+                            "parsed": false,
+                            "error": error.to_string(),
+                        }),
+                    };
+                    optional_segment_chunks_extracted += 1;
+                    optional_segment_reports.push(serde_json::json!({
+                        "package_id": format!("{:016x}", optional_package.package_id),
+                        "chunk_index": segment_index,
+                        "toc_chunk_index": chunk_index,
+                        "file": format!("optional-segments/{filename}"),
+                        "bytes_extracted": extracted.bytes_extracted,
+                        "blocks_read": extracted.blocks_read,
+                        "zen": summary,
+                    }));
+                }
+                [] => {
+                    let has_index_zero = chunk_lookup.contains_key(&(
+                        optional_package.package_id, 0, UE5_EXPORT_BUNDLE_DATA
+                    ));
+                    optional_segment_reports.push(serde_json::json!({
+                        "package_id": format!("{:016x}", optional_package.package_id),
+                        "extracted": false,
+                        "reason": if has_index_zero {
+                            "only an index-zero package chunk is present; optional replacement identity requires directory/package metadata"
+                        } else {
+                            "no non-zero ExportBundleData chunk was found for this optional-segment package ID"
+                        },
+                    }));
+                }
+                _ => {
+                    optional_segment_reports.push(serde_json::json!({
+                        "package_id": format!("{:016x}", optional_package.package_id),
+                        "extracted": false,
+                        "candidate_chunk_indices": candidates.iter().map(|(_, index)| *index).collect::<Vec<_>>(),
+                        "reason": "multiple non-zero ExportBundleData chunks match this package ID; segment selection is ambiguous",
+                    }));
+                }
+            }
+        }
+        if optional_segment_chunks_extracted > 0 {
+            warnings.push(format!(
+                "extracted {optional_segment_chunks_extracted} optional-segment package chunks with unambiguous non-zero chunk indices"
+            ));
+        }
+        if optional_segment_chunks_extracted < header.optional_segment_package_count as usize {
+            warnings.push(format!(
+                "{} optional-segment package entries remain unextracted or ambiguous",
+                header.optional_segment_package_count as usize - optional_segment_chunks_extracted
+            ));
+        }
+
         // Resolve both regular imports and UE5.6 Verse Cell imports. A cell
         // import's package/hash identity is the same packed FPackageImportReference,
         // but ScriptCell imports remain explicitly unresolved until global ScriptCells
@@ -1233,6 +1337,8 @@ fn analyze_unreal_iostore(
             "related_containers": related_container_reports,
             "related_container_count": related_container_count,
             "base_packages_extracted": package_reports.len(),
+            "optional_segment_chunks_extracted": optional_segment_chunks_extracted,
+            "optional_segments": optional_segment_reports,
             "base_package_chunks_missing": missing_chunks,
             "packages": package_reports,
             "container_dependency_edge_count": container_dependency_edges.len(),
@@ -1242,7 +1348,7 @@ fn analyze_unreal_iostore(
             "limitations": [
                 "UE4 legacy ContainerHeader chunk type 10 is not handled by this UE5 pipeline",
                 "ContainerHeader versions 3–5 only",
-                "optional segment package chunks are inventoried but not extracted",
+                "optional-segment chunks with non-zero indices are extracted when uniquely matched; index-zero replacement packages and ambiguous multi-segment matches remain unsupported",
                 "encrypted containers and Oodle compression are unsupported",
                 "related-container analysis is explicit: only supplied TOCs are indexed, and their packages are dependency targets rather than recursively analyzed source packages",
                 "global ScriptObjects are parsed only when a sibling global.utoc (or the selected TOC itself) contains exactly one unencrypted type-5 chunk; four known native Verse VM intrinsics are resolved by exact CityHash identity, while unknown ScriptCell hashes remain unresolved; cross-container package targets require explicit --related-container inputs, and related targets are not included in the global load-order graph",
