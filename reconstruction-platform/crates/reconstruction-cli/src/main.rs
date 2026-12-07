@@ -1269,6 +1269,7 @@ fn analyze_unreal_iostore(
                     optional_segment_chunks_extracted += 1;
                     optional_segment_reports.push(serde_json::json!({
                         "package_id": format!("{:016x}", optional_package.package_id),
+                        "segment_index": segment_index,
                         "chunk_index": segment_index,
                         "toc_chunk_index": chunk_index,
                         "file": format!("optional-segments/{filename}"),
@@ -1354,10 +1355,49 @@ fn analyze_unreal_iostore(
             package_report["zen"]["resolved_dependency_edges"] = serde_json::Value::Array(resolved_edges);
         }
 
-        // Publish the cross-package arcs separately from package-local edges. Every
-        // arc carries both command phases and exact package/export identities.
+        // Resolve imports originating inside parsed optional segments as well.
+        // These packages are graph sources, not merely external export targets.
+        let mut graph_packages = package_reports.clone();
+        for optional_report in &mut optional_segment_reports {
+            let Some(segment_index) = optional_report["segment_index"].as_u64() else { continue };
+            let Some(package_id_text) = optional_report["package_id"].as_str() else { continue };
+            let Ok(package_id) = u64::from_str_radix(package_id_text, 16) else { continue };
+            let Some(source) = parsed_package_links.iter().find(|package| {
+                package.package_id == package_id
+                    && package.exports.iter().any(|export| export.segment_index == Some(segment_index as u16))
+            }) else { continue };
+            if optional_report["zen"]["parsed"] != true { continue; }
+            let resolved = import_resolver.resolve(
+                &source.imports, "import",
+                &source.imported_package_ids, &source.imported_hashes,
+            );
+            let resolved_cells = import_resolver.resolve(
+                &source.cell_imports, "cell_import",
+                &source.imported_package_ids, &source.imported_hashes,
+            );
+            let resolved_count = resolved.iter()
+                .chain(resolved_cells.iter())
+                .filter(|item| item["resolved"] == true).count();
+            let dependency_edges = optional_report["zen"]["dependency_edges"].as_array()
+                .cloned().unwrap_or_default();
+            let resolved_edges = resolve_zen_dependency_edges(
+                &dependency_edges, &resolved, &resolved_cells,
+            );
+            optional_report["zen"]["resolved_imports"] = serde_json::Value::Array(resolved);
+            optional_report["zen"]["resolved_cell_imports"] = serde_json::Value::Array(resolved_cells);
+            optional_report["zen"]["resolved_import_count"] = serde_json::json!(resolved_count);
+            optional_report["zen"]["resolved_dependency_edges"] = serde_json::Value::Array(resolved_edges);
+            graph_packages.push(serde_json::json!({
+                "package_id": package_id_text,
+                "segment_index": segment_index,
+                "zen": optional_report["zen"].clone(),
+            }));
+        }
+
+        // Publish cross-package arcs from base packages and optional segments.
+        // Every arc carries both command phases and exact package/export identities.
         let mut container_dependency_edges = Vec::new();
-        for package_report in &package_reports {
+        for package_report in &graph_packages {
             let source_package_id = package_report["package_id"].clone();
             if let Some(edges) = package_report["zen"]["resolved_dependency_edges"].as_array() {
                 for edge in edges {
@@ -1410,12 +1450,13 @@ fn analyze_unreal_iostore(
             "related_container_count": related_container_count,
             "base_packages_extracted": package_reports.len(),
             "optional_segment_chunks_extracted": optional_segment_chunks_extracted,
+            "load_graph_package_count": graph_packages.len(),
             "optional_segments": optional_segment_reports,
             "base_package_chunks_missing": missing_chunks,
             "packages": package_reports,
             "container_dependency_edge_count": container_dependency_edges.len(),
             "container_dependency_edges": container_dependency_edges,
-            "container_dependency_load_order": build_container_dependency_load_order(&package_reports, missing_chunks.len(), 1_000_000),
+            "container_dependency_load_order": build_container_dependency_load_order(&graph_packages, missing_chunks.len(), 1_000_000),
             "warnings": warnings,
             "limitations": [
                 "UE4 legacy ContainerHeader chunk type 10 is not handled by this UE5 pipeline",
