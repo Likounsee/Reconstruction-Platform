@@ -9064,6 +9064,41 @@ mod tests {
     fn script_import(index: u64) -> u64 { (1_u64 << 62) | index }
 
     #[test]
+    fn indexed_zen_import_resolver_preserves_exact_and_ambiguous_matches() {
+        let raw_script = script_import(17);
+        let packages = vec![
+            package_link(0x1234, &[
+                (0, "export", 0xAABB_CCDD, Some("Unique")),
+                (1, "export", 0xDEAD_BEEF, Some("DuplicateA")),
+                (2, "cell_export", 0xDEAD_BEEF, None),
+            ]),
+        ];
+        let script_objects = vec![(raw_script, "UObject".to_owned())];
+        let resolver = ZenImportResolver::new(&packages, &script_objects);
+
+        let resolved = resolver.resolve(
+            &[raw_script, package_import(0, 0)],
+            "import",
+            &[0x1234],
+            &[0xAABB_CCDD],
+        );
+        assert_eq!(resolved[0]["resolved"], true);
+        assert_eq!(resolved[0]["object_name"], "UObject");
+        assert_eq!(resolved[1]["resolved"], true);
+        assert_eq!(resolved[1]["target_export_name"], "Unique");
+
+        let ambiguous = resolver.resolve(
+            &[package_import(0, 0)],
+            "import",
+            &[0x1234],
+            &[0xDEAD_BEEF],
+        );
+        assert_eq!(ambiguous[0]["resolved"], false);
+        assert_eq!(ambiguous[0]["reason"],
+            "public hash resolves to multiple package exports or cell exports");
+    }
+
+    #[test]
     fn resolves_known_native_verse_script_cells_by_cityhash_identity() {
         for (verse_path, expected_name) in [
             ("(/Verse.org/Verse/(/Verse.org/Verse:)Abs:)Native", "Abs"),
