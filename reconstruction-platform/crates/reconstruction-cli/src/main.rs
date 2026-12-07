@@ -3,7 +3,7 @@ use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BIN
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unreal_pak_footer, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
 use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -41,6 +41,11 @@ enum Command {
     },
     /// Inspect a supported game container header without extracting or decrypting it.
     InspectFormat {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Inspect and validate the common footer metadata of an Unreal Engine PAK.
+    InspectUnrealPak {
         #[arg(long)]
         path: PathBuf,
     },
@@ -284,6 +289,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
             print_json(&inspection)?;
+        }
+        Command::InspectUnrealPak { path } => {
+            let footer = inspect_unreal_pak_footer(path)?;
+            print_json(&footer)?;
         }
         Command::InspectUnitySerialized { path } => {
             let inspection = inspect_unity_serialized_file(path)?;
