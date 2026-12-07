@@ -572,6 +572,21 @@ pub fn extract_unreal_iostore_file(
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn normalizes_named_iostore_paths_and_rejects_traversal() {
+        assert_eq!(
+            normalize_iostore_file_lookup("Game/Content/Maps/Test.umap", "Game/Content").unwrap(),
+            "Game/Content/Maps/Test.umap"
+        );
+        assert_eq!(
+            normalize_iostore_file_lookup("Maps\\Test.umap", "Game/Content").unwrap(),
+            "Game/Content/Maps/Test.umap"
+        );
+        assert!(normalize_iostore_file_lookup("../outside.uasset", "Game/Content").is_err());
+        assert!(normalize_iostore_file_lookup("/absolute.uasset", "Game/Content").is_err());
+        assert!(normalize_iostore_file_lookup("Maps/../outside.uasset", "Game/Content").is_err());
+    }
+
     use super::*;
     use std::{io::Write,time::{SystemTime,UNIX_EPOCH}};
     fn temp_file(bytes:&[u8])->PathBuf{
