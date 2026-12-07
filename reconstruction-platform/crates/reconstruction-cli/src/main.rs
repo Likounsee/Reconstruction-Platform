@@ -1360,8 +1360,8 @@ fn analyze_unreal_iostore(
         let mut graph_packages = package_reports.clone();
         for optional_report in &mut optional_segment_reports {
             let Some(segment_index) = optional_report["segment_index"].as_u64() else { continue };
-            let Some(package_id_text) = optional_report["package_id"].as_str() else { continue };
-            let Ok(package_id) = u64::from_str_radix(package_id_text, 16) else { continue };
+            let Some(package_id_text) = optional_report["package_id"].as_str().map(str::to_owned) else { continue };
+            let Ok(package_id) = u64::from_str_radix(&package_id_text, 16) else { continue };
             let Some(source) = parsed_package_links.iter().find(|package| {
                 package.package_id == package_id
                     && package.exports.iter().any(|export| export.segment_index == Some(segment_index as u16))
