@@ -1053,7 +1053,7 @@ fn analyze_unreal_iostore(
         let aggregate_file_count = header.packages.len()
             .checked_add(related_package_ids.len())
             .and_then(|count| count.checked_add(header.optional_segment_packages.len()))
-            .and_then(|count| count.checked_add(usize::from(global_script_objects_bytes_extracted > 0)))
+            .and_then(|count| count.checked_add(if global_script_objects_bytes_extracted > 0 { 1 } else { 0 }))
             .ok_or("IoStore aggregate file count overflows")?;
         if aggregate_file_count > options.max_files {
             return Err(format!("primary, related and optional package count {aggregate_file_count} exceeds file limit {}", options.max_files).into());
