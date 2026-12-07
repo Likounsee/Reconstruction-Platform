@@ -3685,16 +3685,34 @@ fn materialize_unity_nested_prefab_overlays(
     // level. Pre-index their uniquely mapped identities so the result does not
     // depend on the serialized operation order; existence is checked again
     // after the full batch has been processed.
-    let pending_added_game_object_keys = operations["added_game_objects"]
+    let pending_added_game_object_reference_keys = operations["added_game_objects"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|operation| {
-            let intermediate = map_operation_target(&operation["target"])?;
-            if duplicate_intermediates.contains(&intermediate) {
-                return None;
+        .filter(|operation| operation["resolved"] == true)
+        .flat_map(|operation| {
+            let mut mapped_keys = Vec::new();
+            let mut add_mapped_key = |reference: &serde_json::Value| {
+                let Some(intermediate) = key(reference) else {
+                    return;
+                };
+                if duplicate_intermediates.contains(&intermediate) {
+                    return;
+                }
+                if let Some(scene_key) = intermediate_to_scene.get(&intermediate) {
+                    mapped_keys.push(scene_key.clone());
+                }
+            };
+            add_mapped_key(&operation["target"]);
+            add_mapped_key(&operation["game_object"]["transform"]);
+            for component in operation["game_object"]["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                add_mapped_key(component);
             }
-            intermediate_to_scene.get(&intermediate).cloned()
+            mapped_keys
         })
         .collect::<BTreeSet<_>>();
 
@@ -3835,7 +3853,7 @@ fn materialize_unity_nested_prefab_overlays(
                         if !mapped.is_null() {
                             if let Some(mapped_key) = key(&mapped) {
                                 if !scene_contains_reference(game_objects, &mapped_key)
-                                    && !pending_added_game_object_keys.contains(&mapped_key)
+                                    && !pending_added_game_object_reference_keys.contains(&mapped_key)
                                 {
                                     components_valid = false;
                                     break;
@@ -3925,7 +3943,7 @@ fn materialize_unity_nested_prefab_overlays(
                             "path_id": edge["target_path_id"]
                         }));
                         if let Some(target) = target.filter(|target| {
-                            pending_added_game_object_keys.contains(target)
+                            pending_added_game_object_reference_keys.contains(target)
                         }) {
                             if !materialized_scene_reference_keys.contains(&target) {
                                 edge["target_resolved"] = serde_json::Value::Bool(false);
