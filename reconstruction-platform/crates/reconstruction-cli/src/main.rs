@@ -3606,6 +3606,48 @@ fn materialize_unity_nested_prefab_overlays(
             key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]}))
                 .is_none_or(|object_key| !removed_game_object_keys.contains(&object_key))
         });
+
+        // A surviving component may still point at an object removed by this
+        // operation (including one of its owned Transforms). Do not silently
+        // report a complete materialization while retaining a dangling PPtr.
+        for object in game_objects.iter_mut() {
+            let owner = serde_json::json!({
+                "file_path": object["file_path"],
+                "path_id": object["path_id"]
+            });
+            if let Some(components) = object["components"].as_array_mut() {
+                for component in components {
+                    if let Some(references) = component["references"].as_array_mut() {
+                        for edge in references {
+                            let target = key(&serde_json::json!({
+                                "file_path": edge["target_file_path"],
+                                "path_id": edge["target_path_id"]
+                            }));
+                            if target.as_ref().is_some_and(|target| {
+                                removed_game_object_keys.contains(target)
+                                    || removed_transform_keys.contains(target)
+                            }) {
+                                edge["target_resolved"] = serde_json::Value::Bool(false);
+                                unresolved_operations.push(serde_json::json!({
+                                    "operation": "remove_game_object",
+                                    "owner": owner,
+                                    "component": {
+                                        "file_path": component["file_path"],
+                                        "path_id": component["path_id"]
+                                    },
+                                    "property_path": edge["property_path"],
+                                    "removed_target": {
+                                        "file_path": edge["target_file_path"],
+                                        "path_id": edge["target_path_id"]
+                                    },
+                                    "reason": "surviving component still references a removed GameObject or Transform"
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut added_game_objects_materialized = 0usize;
@@ -5322,6 +5364,56 @@ mod tests {
         assert_eq!(composed["mappings"][0]["intermediate_instance_object"]["path_id"],4);
         assert_eq!(composed["mappings"][0]["instance_object"]["file_path"],"level0");
         assert_eq!(composed["mappings"][0]["instance_object"]["path_id"],3000);
+    }
+
+    #[test]
+    fn reports_surviving_component_references_to_removed_game_objects() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "resolved": true,
+                    "target": {"file_path":"assets/source.prefab","path_id":20}
+                }],
+                "removed_components": [],
+                "added_game_objects": [],
+                "added_components": []
+            }
+        });
+        let composed = serde_json::json!({
+            "mappings": [{
+                "intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":20},
+                "instance_object":{"file_path":"level0","path_id":2}
+            }]
+        });
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":2,
+                "transform":{"file_path":"level0","path_id":20,"parent":null,"children":[]},
+                "components":[]
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":3,
+                "transform":{"file_path":"level0","path_id":30,"parent":null,"children":[]},
+                "components":[{
+                    "file_path":"level0","path_id":31,
+                    "references":[{
+                        "property_path":"m_Target",
+                        "target_file_path":"level0",
+                        "target_path_id":2,
+                        "target_resolved":true
+                    }]
+                }]
+            })
+        ];
+
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 3);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], false);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter()
+            .any(|operation| operation["reason"] == "surviving component still references a removed GameObject or Transform"));
     }
 
     #[test]
