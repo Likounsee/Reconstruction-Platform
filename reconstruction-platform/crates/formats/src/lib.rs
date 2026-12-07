@@ -1586,6 +1586,11 @@ fn inspect_unreal_pak_modern_index(
         }
         let payload_offset = encoded.offset.checked_add(local_header_size)
             .ok_or_else(|| pak_index_error("modern payload offset overflows"))?;
+        let payload_end = payload_offset.checked_add(encoded.compressed_size)
+            .ok_or_else(|| pak_index_error("modern payload range overflows"))?;
+        if encoded.offset >= footer.index_offset || payload_end > footer.index_offset {
+            return Err(pak_index_error(format!("modern entry {name:?} overlaps the primary index or exceeds the data region")));
+        }
         let mut source = File::open(path).map_err(|error| io_error(path, error))?;
         source.seek(SeekFrom::Start(encoded.offset)).map_err(|error| io_error(path, error))?;
         let mut local = vec![0_u8; local_header_size as usize];
@@ -2279,6 +2284,99 @@ mod tests {
             }
         }
         bytes
+    }
+
+    fn unreal_pak_modern_fixture(version: u32) -> Vec<u8> {
+        use sha1::{Digest, Sha1};
+        let payload = b"modern pak fixture";
+        let entry_offset = 64_u64;
+        let mut local = Vec::new();
+        local.extend_from_slice(&0_i64.to_le_bytes());
+        local.extend_from_slice(&(payload.len() as i64).to_le_bytes());
+        local.extend_from_slice(&(payload.len() as i64).to_le_bytes());
+        local.extend_from_slice(&0_i32.to_le_bytes());
+        local.extend_from_slice(&Sha1::digest(payload));
+        local.push(0);
+        local.extend_from_slice(&0_u32.to_le_bytes());
+
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(&0xE000_0000_u32.to_le_bytes());
+        encoded.extend_from_slice(&(entry_offset as u32).to_le_bytes());
+        encoded.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        let mut path_hash = Vec::new();
+        path_hash.extend_from_slice(&1_i32.to_le_bytes());
+        path_hash.extend_from_slice(&0x1234_u64.to_le_bytes());
+        path_hash.extend_from_slice(&0_i32.to_le_bytes());
+        path_hash.extend_from_slice(&0_i32.to_le_bytes());
+
+        let mut full_directory = Vec::new();
+        full_directory.extend_from_slice(&1_i32.to_le_bytes());
+        pak_write_fstring("Content/", &mut full_directory);
+        full_directory.extend_from_slice(&1_i32.to_le_bytes());
+        pak_write_fstring("Test.uasset", &mut full_directory);
+        full_directory.extend_from_slice(&0_i32.to_le_bytes());
+
+        let primary_offset = entry_offset + local.len() as u64 + payload.len() as u64;
+        let build_primary = |path_hash_offset: u64, full_offset: u64| {
+            let mut primary = Vec::new();
+            pak_write_fstring("../../../", &mut primary);
+            primary.extend_from_slice(&1_i32.to_le_bytes());
+            primary.extend_from_slice(&0x1234_u64.to_le_bytes());
+            primary.extend_from_slice(&1_i32.to_le_bytes());
+            primary.extend_from_slice(&(path_hash_offset as i64).to_le_bytes());
+            primary.extend_from_slice(&(path_hash.len() as i64).to_le_bytes());
+            primary.extend_from_slice(&Sha1::digest(&path_hash));
+            primary.extend_from_slice(&1_i32.to_le_bytes());
+            primary.extend_from_slice(&(full_offset as i64).to_le_bytes());
+            primary.extend_from_slice(&(full_directory.len() as i64).to_le_bytes());
+            primary.extend_from_slice(&Sha1::digest(&full_directory));
+            primary.extend_from_slice(&(encoded.len() as i32).to_le_bytes());
+            primary.extend_from_slice(&encoded);
+            primary.extend_from_slice(&0_i32.to_le_bytes());
+            primary
+        };
+        let provisional = build_primary(0, 0);
+        let path_hash_offset = primary_offset + provisional.len() as u64;
+        let full_offset = path_hash_offset + path_hash.len() as u64;
+        let primary = build_primary(path_hash_offset, full_offset);
+        assert_eq!(primary.len(), provisional.len());
+
+        let mut bytes = vec![0_u8; entry_offset as usize];
+        bytes.extend_from_slice(&local);
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&primary);
+        bytes.extend_from_slice(&path_hash);
+        bytes.extend_from_slice(&full_directory);
+        let index_hash = Sha1::digest(&primary);
+        bytes.extend_from_slice(&[0_u8; 16]);
+        bytes.push(0);
+        bytes.extend_from_slice(&UNREAL_PAK_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&primary_offset.to_le_bytes());
+        bytes.extend_from_slice(&(primary.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&index_hash);
+        for method in ["Zlib", "Gzip", "Oodle", "LZ4", "Zstd"] {
+            let mut slot = [0_u8; 32];
+            slot[..method.len()].copy_from_slice(method.as_bytes());
+            bytes.extend_from_slice(&slot);
+        }
+        bytes
+    }
+
+    #[test]
+    fn decodes_unreal_pak_v10_v11_encoded_stored_indexes() {
+        for version in [10, 11] {
+            let pack = temp_file("unreal-pak-modern-index", &unreal_pak_modern_fixture(version));
+            let index = inspect_unreal_pak_index(&pack).unwrap();
+            assert_eq!(index.version, version);
+            assert_eq!(index.entry_count, 1);
+            assert_eq!(index.entries[0].path, "Content/Test.uasset");
+            assert_eq!(index.entries[0].compression_method_index, 0);
+            assert_eq!(index.entries[0].uncompressed_size, b"modern pak fixture".len() as u64);
+            assert!(index.index_sha1_verified);
+            fs::remove_file(pack).unwrap();
+        }
     }
 
     #[test]
