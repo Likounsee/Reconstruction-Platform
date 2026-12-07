@@ -1,6 +1,9 @@
 //! Bounded, read-only inspectors for game container headers.
 //! This crate never executes game data or attempts to defeat encryption/DRM.
 
+mod zen;
+pub use zen::{inspect_unreal_zen_package_summary, ZenDependencyBundleHeader, ZenExportBundleEntry, ZenPackageExport, ZenPackageSummaryReport};
+
 mod iostore;
 pub use iostore::{inspect_unreal_iostore_toc, IoStoreChunkId, IoStoreChunkLocation, IoStoreCompressionBlock, IoStoreDirectoryEntry, IoStoreDirectoryIndex, IoStoreFileEntry, IoStoreIndexedFile, IoStorePartition, IoStoreTocReport};
 

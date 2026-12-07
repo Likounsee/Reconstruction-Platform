@@ -117,10 +117,15 @@ The Linux test suite also performs a bounded static-disassembly smoke test again
 
 The read-only IoStore inspector validates the fixed 144-byte TOC header and parses TOC versions 1–9. It exposes chunk IDs, 40-bit chunk offsets and lengths, compression block descriptors, codec names, container flags, optional signatures, directory-index boundaries, per-chunk metadata presence, and matching UCAS partition paths/sizes. Chunk ranges are mapped to the compression-block table and each block is checked against its UCAS partition when that partition is present.
 
-Command:
+Commands:
 
 ```powershell
-cargo run -p reconstruction-cli -- inspect-unreal-io-store --path "C:\\Games\\Example\\Content\\Paks\\pakchunk0-Windows.utoc"
+cargo run -p reconstruction-cli -- inspect-unreal-io-store --path "C:\Games\Example\Content\Paks\pakchunk0-Windows.utoc"
+cargo run -p reconstruction-cli -- inspect-unreal-zen-package --path ".\ExportBundleData.zen" --container-header-version 3
 ```
 
-For unencrypted indexed containers, the directory index is decoded: the mount point, directory/file linked tables and FString pool are validated, then file paths are resolved to their exact chunk-table slots and `FIoChunkId` values. FString supports UTF-8 and UTF-16LE. Counts, links, string indices, chunk references, path components, cycles and duplicate/case-colliding paths are checked under explicit limits. For encrypted containers, the directory-index bytes remain opaque and are not decrypted; no key is requested or guessed. The parser still does not verify signatures or extract/decompress UCAS payloads. TOC v10+ is rejected because its AES-CTR IV section changes the body layout. Missing UCAS partitions are reported; present partitions are range-validated.
+For unencrypted indexed containers, the directory index is decoded: the mount point, directory/file linked tables and FString pool are validated, then file paths are resolved to their exact chunk-table slots and FIoChunkId values. FString supports UTF-8 and UTF-16LE. Counts, links, string indices, chunk references, path components, cycles and duplicate/case-colliding paths are checked under explicit limits. For encrypted containers, the directory-index bytes remain opaque and are not decrypted; no key is requested or guessed.
+
+The Zen package command operates on an already extracted package-data chunk (typically an ExportBundleData chunk) and requires the matching EIoContainerHeaderVersion. It validates the Zen summary offsets, parses the 64-bit mapped-name references, import map (8-byte package-object indices), export map (72-byte records), export bundle entries and, for container-header versions 3–5, dependency bundle headers and dependency entries. It checks table alignment, monotonic offsets, export serial ranges, bundle command types, local export indices and dependency references. It reports mapped names as raw values until the package name map/global name data is decoded. Versioning information, name-map decoding, bulk-data maps, cell maps, and UObject property serialization are not yet decoded.
+
+Neither command decrypts data or verifies signatures. The TOC parser rejects v10+ because its AES-CTR IV section changes the body layout. The Zen parser does not fetch/decompress UCAS chunks itself yet; missing UCAS partitions are reported by the TOC inspector.

@@ -201,4 +201,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [ ] Validate against legal real-world TOC/UCAS fixtures from multiple Unreal Engine versions and game-specific variants.
 - [ ] Add supported AES key-input handling only for user-provided keys; never bypass container protection.
 - [ ] Add per-block decompression and chunk reconstruction after real-container validation.
-- [ ] Parse Zen package summaries, imports, exports, export bundles and package-store relationships.
+- [x] Parse bounded Zen package summaries and validate import/export maps, export bundle entries, dependency bundle headers and dependency references when the package chunk has already been extracted; mapped names remain raw until the name maps/global data are decoded.
+- [ ] Decode IoStore ContainerHeader chunks and package-store entries, including package IDs, optional segments, imported package IDs and export-bundle metadata.
+- [ ] Decode Zen versioning information, local/global name maps and mapped names; then resolve import/export object identities and package relationships.
+- [ ] Add UCAS block decompression and chunk reconstruction so ContainerHeader and Zen package chunks can be read directly from .utoc/.ucas pairs.
