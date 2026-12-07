@@ -99,6 +99,15 @@ enum Command {
         /// New output file; existing files are never overwritten.
         #[arg(long)] output: PathBuf,
     },
+    /// Extract one bounded serialized payload from a UE 5.6 Verse Cell export.
+    ExtractUnrealZenCellExport {
+        #[arg(long)] path: PathBuf,
+        /// EIoContainerHeaderVersion from the matching IoStore ContainerHeader (0–5).
+        #[arg(long)] container_header_version: u32,
+        #[arg(long)] export_index: u32,
+        /// New output file; existing files are never overwritten.
+        #[arg(long)] output: PathBuf,
+    },
     /// Inspect an already extracted Unreal IoStore ContainerHeader chunk (versions 3–5).
     InspectUnrealContainerHeader {
         #[arg(long)]
@@ -1125,6 +1134,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut destination = fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
             destination.write_all(&payload)?;
             println!("extracted Zen export {export_index}: {} bytes -> {}", payload.len(), output.display());
+        }
+        Command::ExtractUnrealZenCellExport { path, container_header_version, export_index, output } => {
+            let report = inspect_unreal_zen_package_summary(&path, container_header_version)?;
+            let payload = read_unreal_zen_cell_export_payload(&path, &report, export_index)?;
+            let mut destination = fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
+            destination.write_all(&payload)?;
+            println!("extracted Zen Verse Cell export {export_index}: {} bytes -> {}", payload.len(), output.display());
         }
         Command::InspectUnrealContainerHeader { path } => {
             let report = inspect_unreal_iostore_container_header(path)?;
