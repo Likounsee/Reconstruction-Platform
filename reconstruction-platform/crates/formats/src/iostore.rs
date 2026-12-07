@@ -2,7 +2,8 @@
 //! This module never decrypts containers or executes packaged data.
 use crate::FormatError;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::{Path, PathBuf}};
+use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}};
+use sha1::{Digest, Sha1};
 
 const MAGIC: &[u8; 16] = b"-==--==--==--==-";
 const HEADER_SIZE: usize = 144;
@@ -37,7 +38,7 @@ pub struct IoStoreTocReport {
     pub chunk_locations: Vec<IoStoreChunkLocation>, pub compression_blocks: Vec<IoStoreCompressionBlock>,
     pub directory_index_size: u32, pub directory_index: Option<IoStoreDirectoryIndex>, pub chunk_metadata_present: bool,
     pub chunk_metadata_record_size: Option<u32>, pub on_demand_metadata_present: bool,
-    pub ucas_partitions: Vec<IoStorePartition>, pub warnings: Vec<String>, pub trailing_bytes: u64,
+    pub ucas_partitions: Vec<IoStorePartition>, pub warnings: Vec<String>, pub trailing_bytes: u64, #[serde(skip)] pub(crate) block_hashes: Vec<[u8; 20]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -278,12 +279,17 @@ pub fn inspect_unreal_iostore_toc(path:impl AsRef<Path>)->Result<IoStoreTocRepor
         let raw=c.take(method_name_len as usize)?; let end=raw.iter().position(|b|*b==0).unwrap_or(raw.len());
         methods.push(std::str::from_utf8(&raw[..end]).map_err(|_|invalid("compression method name is not UTF-8"))?.to_owned());
     }
+    let mut block_hashes=Vec::new();
     if signed{
         let hash_size=c.u32_le()?;
         if hash_size==0||hash_size>MAX_SIGNATURE_BYTES{return Err(invalid("signature hash size is outside supported bounds"));}
-        let size=(hash_size as usize).checked_mul(2).and_then(|n|n.checked_add((block_count as usize).checked_mul(20)?))
-            .ok_or_else(||invalid("signature section size overflows"))?;
-        c.take(size)?;
+        let signature_bytes=(hash_size as usize).checked_mul(2).ok_or_else(||invalid("signature section size overflows"))?;
+        c.take(signature_bytes)?;
+        block_hashes.reserve(block_count as usize);
+        for _ in 0..block_count {
+            let hash: [u8;20]=c.take(20)?.try_into().map_err(|_|invalid("invalid compressed block SHA-1"))?;
+            block_hashes.push(hash);
+        }
     }
     let directory_index_bytes = if indexed && directory_size > 0 { Some(c.take(directory_size as usize)?.to_vec()) } else { None };
     let metadata_record_size=if version>=8{24_usize}else{33_usize};
@@ -348,7 +354,148 @@ pub fn inspect_unreal_iostore_toc(path:impl AsRef<Path>)->Result<IoStoreTocRepor
         encrypted,signed,indexed,on_demand,partition_count,partition_size,compression_methods:methods,
         chunks,chunk_locations,compression_blocks:blocks,directory_index_size:directory_size,directory_index,
         chunk_metadata_present:metadata_present,chunk_metadata_record_size:if metadata_present{Some(metadata_record_size as u32)}else{None},
-        on_demand_metadata_present:on_demand_bytes>0,ucas_partitions,warnings,trailing_bytes})
+        on_demand_metadata_present:on_demand_bytes>0,ucas_partitions,warnings,trailing_bytes,block_hashes})
+}
+
+
+/// Metadata returned after materializing one chunk from a .utoc/.ucas pair.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IoStoreChunkExtractionReport {
+    pub chunk_index: u32,
+    pub chunk_id: IoStoreChunkId,
+    pub bytes_extracted: u64,
+    pub blocks_read: u32,
+    pub output_path: PathBuf,
+    /// Per-block SHA-1 hashes were checked when the TOC carries signed-block metadata.
+    pub block_hashes_verified: bool,
+    /// The public-key signature over the TOC itself is not verified by this tool.
+    pub container_signature_verified: bool,
+}
+
+/// Materialize one unencrypted IoStore chunk by its zero-based TOC chunk-table index.
+/// Supported codecs are the same bounded codecs as classic PAK extraction; Oodle is unsupported.
+pub fn extract_unreal_iostore_chunk(
+    toc_path: impl AsRef<Path>,
+    chunk_index: usize,
+    output_path: impl AsRef<Path>,
+    options: &crate::ExtractionOptions,
+) -> Result<IoStoreChunkExtractionReport, FormatError> {
+    const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+    let toc_path=toc_path.as_ref();
+    let output_path=output_path.as_ref();
+    let report=inspect_unreal_iostore_toc(toc_path)?;
+    if report.encrypted {
+        return Err(invalid("encrypted IoStore containers are not decrypted; extraction is refused"));
+    }
+    let chunk=report.chunks.get(chunk_index).ok_or_else(||invalid(format!("chunk index {chunk_index} is outside the {}-entry chunk table",report.chunks.len())))?.clone();
+    let location=report.chunk_locations.get(chunk_index).ok_or_else(||invalid("chunk location table is inconsistent"))?;
+    if location.length>options.max_file_bytes {
+        return Err(invalid(format!("chunk length {} exceeds the configured extraction limit {}",location.length,options.max_file_bytes)));
+    }
+    if location.length>0 && location.block_count==0 {
+        return Err(invalid("non-empty chunk has no compression blocks"));
+    }
+    let first=location.first_block.map(|v|v as usize);
+    let mut planned=Vec::with_capacity(location.block_count as usize);
+    let mut remaining=location.length;
+    let mut source_skip=location.offset % u64::from(report.compression_block_size);
+    for relative in 0..location.block_count as usize {
+        let block_index=first.ok_or_else(||invalid("chunk block mapping is missing"))?.checked_add(relative)
+            .ok_or_else(||invalid("chunk block index overflows"))?;
+        let block=report.compression_blocks.get(block_index).ok_or_else(||invalid("chunk references a missing compression block"))?;
+        if u64::from(block.compressed_size)>MAX_BLOCK_BYTES || u64::from(block.uncompressed_size)>MAX_BLOCK_BYTES {
+            return Err(invalid("IoStore compression block exceeds the 64 MiB safety limit"));
+        }
+        let end=block.partition_offset.checked_add(u64::from(block.compressed_size))
+            .ok_or_else(||invalid("compressed block range overflows"))?;
+        let partition=report.ucas_partitions.get(block.partition_index as usize)
+            .ok_or_else(||invalid("compression block references a missing UCAS partition"))?;
+        let actual_size=partition.actual_size.ok_or_else(||invalid(format!("UCAS partition {} is missing: {}",block.partition_index,partition.path.display())))?;
+        if end>actual_size {
+            return Err(invalid(format!("compression block {block_index} exceeds UCAS partition {}",block.partition_index)));
+        }
+        if block.compression_method_index==0 {
+            if block.compressed_size!=block.uncompressed_size {
+                return Err(invalid(format!("uncompressed block {block_index} has different compressed and uncompressed sizes")));
+            }
+        } else {
+            let method=block.compression_method.as_deref().ok_or_else(||invalid(format!("compression block {block_index} has no resolved codec name")))?;
+            if !["zlib","gzip","lz4","lz4hc","zstd","zstandard"].iter().any(|known|method.eq_ignore_ascii_case(known)) {
+                return Err(invalid(format!("unsupported IoStore codec {method:?} in block {block_index}; Oodle is not available")));
+            }
+        }
+        let skip=source_skip;
+        if skip>=u64::from(block.uncompressed_size) {
+            return Err(invalid(format!("chunk starts beyond the first referenced block {block_index}")));
+        }
+        let available=u64::from(block.uncompressed_size)-skip;
+        let copy_len=available.min(remaining);
+        if copy_len==0 && remaining>0 {
+            return Err(invalid("compression block mapping made no progress"));
+        }
+        planned.push((block_index,skip,copy_len));
+        remaining=remaining.checked_sub(copy_len).ok_or_else(||invalid("chunk output length underflows"))?;
+        source_skip=0;
+    }
+    if remaining!=0 {
+        return Err(invalid(format!("compression blocks do not cover the full chunk; {remaining} bytes remain")));
+    }
+    if report.signed && report.block_hashes.len()!=report.compression_blocks.len() {
+        return Err(invalid("signed TOC does not contain one SHA-1 hash per compression block"));
+    }
+    if let Some(parent)=output_path.parent().filter(|p|!p.as_os_str().is_empty()) {
+        if !parent.is_dir() { return Err(invalid(format!("output parent directory does not exist: {}",parent.display()))); }
+    }
+    let mut output=OpenOptions::new().write(true).create_new(true).open(output_path)
+        .map_err(|e|crate::io_error(output_path,e))?;
+    let result=(|| -> Result<(),FormatError> {
+        let mut partition_files=HashMap::<u32,File>::new();
+        for (block_index,skip,copy_len) in &planned {
+            let block=&report.compression_blocks[*block_index];
+            let partition=&report.ucas_partitions[block.partition_index as usize];
+            if !partition_files.contains_key(&block.partition_index) {
+                let file=File::open(&partition.path).map_err(|e|crate::io_error(&partition.path,e))?;
+                partition_files.insert(block.partition_index,file);
+            }
+            let source=partition_files.get_mut(&block.partition_index).ok_or_else(||invalid("UCAS partition reader was not initialized"))?;
+            source.seek(SeekFrom::Start(block.partition_offset)).map_err(|e|crate::io_error(&partition.path,e))?;
+            let mut compressed=vec![0_u8;block.compressed_size as usize];
+            source.read_exact(&mut compressed).map_err(|e|crate::io_error(&partition.path,e))?;
+            if report.signed {
+                let actual=Sha1::digest(&compressed);
+                if report.block_hashes[*block_index].as_slice()!=actual.as_slice() {
+                    return Err(invalid(format!("compressed block {block_index} SHA-1 does not match the signed TOC metadata")));
+                }
+            }
+            let decoded=if block.compression_method_index==0 {
+                compressed
+            } else {
+                super::decode_unreal_pak_block(
+                    block.compression_method.as_deref().ok_or_else(||invalid("compressed block codec name is unavailable"))?,
+                    &compressed,u64::from(block.uncompressed_size)
+                )?
+            };
+            let start=usize::try_from(*skip).map_err(|_|invalid("chunk block slice offset does not fit memory"))?;
+            let length=usize::try_from(*copy_len).map_err(|_|invalid("chunk block slice length does not fit memory"))?;
+            let end=start.checked_add(length).ok_or_else(||invalid("chunk block slice range overflows"))?;
+            let slice=decoded.get(start..end).ok_or_else(||invalid("decoded block does not contain the requested chunk slice"))?;
+            output.write_all(slice).map_err(|e|crate::io_error(output_path,e))?;
+        }
+        output.flush().map_err(|e|crate::io_error(output_path,e))?;
+        output.sync_all().map_err(|e|crate::io_error(output_path,e))?;
+        Ok(())
+    })();
+    drop(output);
+    if let Err(error)=result {
+        let _=fs::remove_file(output_path);
+        return Err(error);
+    }
+    Ok(IoStoreChunkExtractionReport{
+        chunk_index:chunk_index as u32,chunk_id:chunk,bytes_extracted:location.length,
+        blocks_read:location.block_count,output_path:output_path.to_path_buf(),
+        block_hashes_verified:report.signed,
+        container_signature_verified:false,
+    })
 }
 
 #[cfg(test)]
@@ -406,6 +553,98 @@ mod tests{
         assert_eq!(index.resolved_files[0].path,"Demo/Content/Game/Foo.uasset");
         assert_eq!(index.resolved_files[0].chunk_index,0);
         fs::remove_file(path).unwrap();
+    }
+
+    fn two_block_chunk_toc() -> Vec<u8> {
+        let mut b=vec![0_u8;144];b[..16].copy_from_slice(MAGIC);b[16]=3;
+        b[20..24].copy_from_slice(&144_u32.to_le_bytes());b[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        b[28..32].copy_from_slice(&2_u32.to_le_bytes());b[32..36].copy_from_slice(&12_u32.to_le_bytes());
+        b[40..44].copy_from_slice(&32_u32.to_le_bytes());b[44..48].copy_from_slice(&4_u32.to_le_bytes());
+        b[52..56].copy_from_slice(&1_u32.to_le_bytes());b[88..96].copy_from_slice(&1024_u64.to_le_bytes());
+        b.extend_from_slice(&[0xEF,0xCD,0xAB,0x90,0x78,0x56,0x34,0x12,0,1,0,2]);
+        // The chunk starts two bytes into block 0 and spans five bytes across two blocks.
+        b.extend_from_slice(&[0,0,0,0,2, 0,0,0,0,5]);
+        for offset in [0_u32,4] {
+            b.extend_from_slice(&offset.to_le_bytes()[..4]);
+            b.push(0);
+            b.extend_from_slice(&[4,0,0, 4,0,0, 0]);
+        }
+        b
+    }
+
+    #[test]
+    fn extracts_iostore_chunk_across_compressed_block_boundaries() {
+        let toc_bytes=two_block_chunk_toc();
+        let toc=temp_file(&toc_bytes);
+        let ucas=toc.with_extension("ucas");
+        fs::write(&ucas,b"abcdWXYZ").unwrap();
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output=toc.with_file_name(format!("reconstruction-iostore-chunk-output-{nonce}.bin"));
+        let report=extract_unreal_iostore_chunk(&toc,0,&output,&crate::ExtractionOptions::default()).unwrap();
+        assert_eq!(report.bytes_extracted,5);
+        assert_eq!(report.blocks_read,2);
+        assert_eq!(fs::read(&output).unwrap(),b"cdWXY");
+        fs::remove_file(output).unwrap();
+        fs::remove_file(ucas).unwrap();
+        fs::remove_file(toc).unwrap();
+    }
+
+    #[test]
+    fn refuses_encrypted_iostore_chunk_without_creating_output() {
+        let mut toc_bytes=two_block_chunk_toc();
+        toc_bytes[80] |= 2;
+        let toc=temp_file(&toc_bytes);
+        let ucas=toc.with_extension("ucas");
+        fs::write(&ucas,b"abcdWXYZ").unwrap();
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output=toc.with_file_name(format!("reconstruction-iostore-encrypted-output-{nonce}.bin"));
+        assert!(extract_unreal_iostore_chunk(&toc,0,&output,&crate::ExtractionOptions::default()).is_err());
+        assert!(!output.exists());
+        fs::remove_file(ucas).unwrap();
+        fs::remove_file(toc).unwrap();
+    }
+
+    #[test]
+    fn verifies_signed_iostore_compressed_block_hashes_before_writing() {
+        use sha1::{Digest, Sha1};
+        let mut toc_bytes=two_block_chunk_toc();
+        toc_bytes[80] |= 4;
+        toc_bytes.extend_from_slice(&20_u32.to_le_bytes());
+        toc_bytes.extend_from_slice(&[0_u8;40]);
+        toc_bytes.extend_from_slice(&Sha1::digest(b"abcd"));
+        toc_bytes.extend_from_slice(&Sha1::digest(b"WXYZ"));
+        let toc=temp_file(&toc_bytes);
+        let ucas=toc.with_extension("ucas");
+        fs::write(&ucas,b"abcdWXYZ").unwrap();
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output=toc.with_file_name(format!("reconstruction-iostore-signed-output-{nonce}.bin"));
+        let report=extract_unreal_iostore_chunk(&toc,0,&output,&crate::ExtractionOptions::default()).unwrap();
+        assert!(report.block_hashes_verified);
+        assert!(!report.container_signature_verified);
+        assert_eq!(fs::read(&output).unwrap(),b"cdWXY");
+        fs::remove_file(output).unwrap();
+        fs::remove_file(ucas).unwrap();
+        fs::remove_file(toc).unwrap();
+    }
+
+    #[test]
+    fn removes_partial_iostore_output_when_a_signed_block_hash_fails() {
+        use sha1::{Digest, Sha1};
+        let mut toc_bytes=two_block_chunk_toc();
+        toc_bytes[80] |= 4;
+        toc_bytes.extend_from_slice(&20_u32.to_le_bytes());
+        toc_bytes.extend_from_slice(&[0_u8;40]);
+        toc_bytes.extend_from_slice(&Sha1::digest(b"abcd"));
+        toc_bytes.extend_from_slice(&Sha1::digest(b"WXYZ"));
+        let toc=temp_file(&toc_bytes);
+        let ucas=toc.with_extension("ucas");
+        fs::write(&ucas,b"abceWXYZ").unwrap();
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output=toc.with_file_name(format!("reconstruction-iostore-bad-hash-{nonce}.bin"));
+        assert!(extract_unreal_iostore_chunk(&toc,0,&output,&crate::ExtractionOptions::default()).is_err());
+        assert!(!output.exists());
+        fs::remove_file(ucas).unwrap();
+        fs::remove_file(toc).unwrap();
     }
 
     #[test]

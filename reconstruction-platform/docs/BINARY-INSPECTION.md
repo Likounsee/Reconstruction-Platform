@@ -127,8 +127,13 @@ The ContainerHeader command parses an already extracted UE 5.3–5.6 ContainerHe
 
 ```powershell
 cargo run -p reconstruction-cli -- inspect-unreal-io-store --path "C:\Games\Example\Content\Paks\pakchunk0-Windows.utoc"
+cargo run -p reconstruction-cli -- extract-unreal-io-store-chunk --path "C:\Games\Example\Content\Paks\pakchunk0-Windows.utoc" --chunk-index 0 --output ".\chunk-000000.bin"
 cargo run -p reconstruction-cli -- inspect-unreal-zen-package --path ".\ExportBundleData.zen" --container-header-version 3
 ```
+
+Unencrypted chunks can now be materialized directly from the matching `.utoc` and `.ucas` files. The extractor reads every referenced compressed block from the correct partition, supports uncompressed, Zlib, Gzip, LZ4/LZ4HC and Zstandard blocks, and copies only the requested byte range from the decoded blocks. It enforces the configured per-file extraction budget, 64 MiB per-block limits, codec allow-list, UCAS range bounds and create-new output semantics. For signed TOCs it verifies each compressed block's SHA-1 against the TOC metadata; the public-key signature over the TOC is still not verified. Encrypted containers are refused rather than decrypted. Oodle and unknown codecs remain unsupported.
+
+The chunk index is zero-based and refers to the chunk table in the TOC. Use the inspection command first to map indices to `FIoChunkId` values. The extracted chunk can then be passed to the ContainerHeader or Zen package inspectors when its chunk type is known.
 
 For unencrypted indexed containers, the directory index is decoded: the mount point, directory/file linked tables and FString pool are validated, then file paths are resolved to their exact chunk-table slots and FIoChunkId values. FString supports UTF-8 and UTF-16LE. Counts, links, string indices, chunk references, path components, cycles and duplicate/case-colliding paths are checked under explicit limits. For encrypted containers, the directory-index bytes remain opaque and are not decrypted; no key is requested or guessed.
 
