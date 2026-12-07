@@ -5535,6 +5535,8 @@ mod tests {
         assert_eq!(report["scalar_overlays_applied"], 0);
         assert_eq!(report["unresolved_target_count"], 1);
         assert_eq!(report["scalar_overlays_materialized"], false);
+        assert_eq!(report["fully_materialized"], false);
+        assert_eq!(report["remaining_work"].as_array().unwrap().len(), 1);
         assert_eq!(scene[0]["name"], "Keep");
     }
 
