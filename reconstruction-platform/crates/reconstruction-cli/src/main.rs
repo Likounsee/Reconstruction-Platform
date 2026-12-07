@@ -3889,6 +3889,24 @@ fn materialize_unity_nested_prefab_overlays(
     // GameObject had a chance to materialize. A mapped identity alone is not
     // enough: if its owner failed to materialize, keep the PPtr explicitly
     // unresolved and report the incomplete operation.
+    let materialized_scene_reference_keys = game_objects
+        .iter()
+        .flat_map(|object| {
+            let game_object = key(&serde_json::json!({
+                "file_path": object["file_path"],
+                "path_id": object["path_id"]
+            }));
+            let transform = key(&object["transform"]);
+            let components = object["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|component| key(component))
+                .collect::<Vec<_>>();
+            game_object.into_iter().chain(transform).chain(components)
+        })
+        .collect::<BTreeSet<_>>();
+
     for object in game_objects.iter_mut() {
         let owner = serde_json::json!({
             "file_path": object["file_path"],
@@ -3909,7 +3927,7 @@ fn materialize_unity_nested_prefab_overlays(
                         if let Some(target) = target.filter(|target| {
                             pending_added_game_object_keys.contains(target)
                         }) {
-                            if !scene_contains_reference(game_objects, &target) {
+                            if !materialized_scene_reference_keys.contains(&target) {
                                 edge["target_resolved"] = serde_json::Value::Bool(false);
                                 unresolved_operations.push(serde_json::json!({
                                     "operation": "add_game_object",
