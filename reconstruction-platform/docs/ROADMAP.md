@@ -8,7 +8,10 @@
 - [x] Premières signatures probantes pour moteurs, runtimes, APIs graphiques, audio et physique, avec offsets et niveaux de confiance indicatifs.
 - [x] Extraction structurée des bibliothèques importées, exports et métadonnées de build disponibles via les tables PE/ELF/Mach-O.
 - [x] Intégration de l'inspection binaire bornée dans le rapport global d'analyse d'une installation.
-- [ ] Détection multi-fichiers des versions de moteurs et des backends réellement utilisés, avec preuves croisées.
+- [x] Fingerprinting multi-fichiers des familles Unity, Unreal, Godot, Source, CryEngine, GameMaker, RPG Maker et id Tech à partir des exécutables, layouts de runtime, descripteurs de projet et conteneurs ; les marqueurs faibles restent explicitement heuristiques.
+- [x] Renforcement des signatures de composants Unity (Mono/IL2CPP), Unreal (IoStore, chunks PAK, projets et assets), Godot (GDExtension et cache importé) et Source (gameinfo.txt/gameinfo.gi), avec preuves par chemin.
+- [x] Score de confiance conservateur : un marqueur fort domine, les indices secondaires ne peuvent ajouter qu'un bonus plafonné.
+- [ ] Détection multi-fichiers des versions exactes, des backends réellement chargés et des composants réellement utilisés, avec corroboration des métadonnées et inspection du contenu des fichiers.
 - [x] Analyse indépendante des tranches d'architectures Mach-O FAT/FAT64, avec budgets globaux de désassemblage ; parsing des variantes FAT_CIGAM/FAT_CIGAM_64 little-endian couvert par test.
 - [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.
 - [x] Premier décodeur AArch64 little-endian avec parcours récursif des branches directes, appels BL, retours et CFG.
