@@ -8789,6 +8789,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_hash_collision_between_regular_and_cell_exports() {
+        let raw = package_import(0, 0);
+        let target = package_link(0x1234, &[
+            (2, "export", 0xAABB_CCDD, Some("Regular")),
+            (4, "cell_export", 0xAABB_CCDD, None),
+        ]);
+        let result = resolve_zen_imports(&[raw], "import",
+            &[0x1234], &[0xAABB_CCDD], &[target], &[]);
+        assert_eq!(result[0]["resolved"], false);
+        assert_eq!(result[0]["reason"],
+            "public hash resolves to multiple package exports or cell exports");
+    }
+
+    #[test]
     fn resolves_dependency_edge_import_slot_to_typed_identity() {
         let edges = vec![serde_json::json!({
             "target_kind": "cell_import", "target_index": 0,
