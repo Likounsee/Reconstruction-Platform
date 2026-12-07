@@ -2486,8 +2486,13 @@ fn reconcile_unity_scene_transform_hierarchy(
         let Some(&child_index) = unique_owners.get(child_key) else { continue };
         let child_file = game_objects[child_index]["file_path"].as_str().unwrap_or("").to_owned();
         let child_id = game_objects[child_index]["transform"]["path_id"].as_i64().unwrap_or_default();
-        let children = game_objects[parent_index]["transform"]["children"].as_array_mut();
-        if let Some(children) = children {
+        // Parent PPtrs are authoritative for this edge. If an export omitted
+        // m_Children entirely, derive the reverse edge instead of losing a
+        // uniquely resolved relationship.
+        if !game_objects[parent_index]["transform"]["children"].is_array() {
+            game_objects[parent_index]["transform"]["children"] = serde_json::json!([]);
+        }
+        if let Some(children) = game_objects[parent_index]["transform"]["children"].as_array_mut() {
             if !children.iter().any(|entry| {
                 entry["path_id"].as_i64() == Some(child_id)
                     && entry["file_path"].as_str().is_some_and(|file| {
@@ -2496,11 +2501,6 @@ fn reconcile_unity_scene_transform_hierarchy(
             }) {
                 children.push(serde_json::json!({"file_path": child_file, "path_id": child_id}));
             }
-        } else {
-            warnings.push(serde_json::json!({
-                "kind": "missing_children_array",
-                "parent_transform": {"file_path": game_objects[parent_index]["file_path"], "path_id": game_objects[parent_index]["transform"]["path_id"]}
-            }));
         }
     }
 
@@ -5669,6 +5669,31 @@ mod tests {
         assert_eq!(report["parent_child_links_rebuilt"], 1);
         assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
         assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
+    }
+
+    #[test]
+    fn reconstructs_missing_children_array_from_unique_parent_pointers() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0", "path_id": 1,
+                "transform": {"path_id": 10, "parent": null}
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 2,
+                "transform": {
+                    "path_id": 20,
+                    "parent": {"file_path": "level0", "path_id": 10},
+                    "children": []
+                }
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["parent_child_links_rebuilt"], 1);
+        assert_eq!(objects[0]["transform"]["children"][0]["file_path"], "level0");
+        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 20);
+        assert!(!report["warnings"].as_array().unwrap().iter()
+            .any(|warning| warning["kind"] == "missing_children_array"));
     }
 
     #[test]
