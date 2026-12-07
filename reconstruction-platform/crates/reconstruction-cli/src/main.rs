@@ -6447,6 +6447,7 @@ mod tests {
         assert_eq!(report["unresolved_operation_count"], 0);
     }
 
+    #[test]
     fn resolves_added_component_references_independent_of_operation_order() {
         let mut scene = vec![serde_json::json!({
             "file_path":"level0","path_id":100,"name":"Owner",
@@ -6599,6 +6600,7 @@ mod tests {
         }));
     }
 
+    #[test]
     fn refuses_added_component_reference_to_target_removed_by_an_earlier_variant() {
         let mut scene = vec![serde_json::json!({
             "file_path":"level0","path_id":100,"name":"Owner",
