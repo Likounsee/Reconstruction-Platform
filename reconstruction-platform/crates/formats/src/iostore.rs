@@ -508,6 +508,64 @@ pub fn extract_unreal_iostore_chunk_from_report(
     })
 }
 
+
+/// Result of extracting one file resolved through the IoStore directory index.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IoStoreFileExtractionReport {
+    pub indexed_path: String,
+    pub chunk_index: u32,
+    pub chunk_id: IoStoreChunkId,
+    pub extraction: IoStoreChunkExtractionReport,
+}
+
+/// Extract a named file from an unencrypted IoStore container.
+///
+/// The lookup accepts either a path relative to the container mount point or the
+/// full indexed path. It never uses the indexed name as an output path: callers
+/// must provide an explicit destination, which is created exclusively.
+pub fn extract_unreal_iostore_file(
+    toc_path: impl AsRef<Path>,
+    indexed_path: &str,
+    output_path: impl AsRef<Path>,
+    options: &crate::ExtractionOptions,
+) -> Result<IoStoreFileExtractionReport, FormatError> {
+    let report = inspect_unreal_iostore_toc(toc_path)?;
+    if report.encrypted {
+        return Err(invalid("encrypted IoStore containers are not decrypted; extraction is refused"));
+    }
+    let directory = report.directory_index.as_ref()
+        .ok_or_else(|| invalid("IoStore TOC has no readable directory index"))?;
+    let normalized = indexed_path.replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') || normalized.contains('\0')
+        || normalized.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':'))
+    {
+        return Err(invalid("requested indexed file path is empty, absolute, or unsafe"));
+    }
+    let mount_prefix = format!("{}/", directory.mount_point);
+    let lookup = if normalized.get(..mount_prefix.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&mount_prefix))
+    {
+        normalized
+    } else {
+        format!("{mount_prefix}{normalized}")
+    };
+    let mut matches = directory.resolved_files.iter()
+        .filter(|file| file.path.eq_ignore_ascii_case(&lookup));
+    let file = matches.next().ok_or_else(|| invalid(format!("file {indexed_path:?} is not present in the IoStore directory index")))?;
+    if matches.next().is_some() {
+        return Err(invalid(format!("file path {indexed_path:?} is ambiguous in the IoStore directory index")));
+    }
+    let extraction = extract_unreal_iostore_chunk_from_report(
+        &report, file.chunk_index as usize, output_path, options,
+    )?;
+    Ok(IoStoreFileExtractionReport {
+        indexed_path: file.path.clone(),
+        chunk_index: file.chunk_index,
+        chunk_id: file.chunk_id.clone(),
+        extraction,
+    })
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
