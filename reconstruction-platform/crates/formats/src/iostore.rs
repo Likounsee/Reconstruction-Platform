@@ -394,7 +394,7 @@ mod tests{
         let dir=minimal_directory_index();
         toc[48..52].copy_from_slice(&(dir.len() as u32).to_le_bytes());
         toc[80]=8;
-        toc.splice(144..144,&dir);
+        toc.splice(144..144,dir.iter().copied());
         let path=temp_file(&toc);
         let report=inspect_unreal_iostore_toc(&path).unwrap();
         let index=report.directory_index.unwrap();
