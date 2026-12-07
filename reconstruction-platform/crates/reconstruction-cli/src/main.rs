@@ -3662,7 +3662,10 @@ fn materialize_unity_nested_prefab_overlays(
     // A composed mapping proves identity, not current existence: an earlier
     // variant level may already have removed the mapped target. Added objects
     // must not revive dangling internal PPtrs merely by carrying a valid map.
-    let scene_contains_reference = |target: &(String, i64)| -> bool {
+    fn scene_contains_reference(
+        game_objects: &[serde_json::Value],
+        target: &(String, i64),
+    ) -> bool {
         game_objects.iter().any(|object| {
             key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(target)
                 || key(&object["transform"]).as_ref() == Some(target)
@@ -3670,7 +3673,7 @@ fn materialize_unity_nested_prefab_overlays(
                     key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(target)
                 })
         })
-    };
+    }
 
     let mut added_game_objects_materialized = 0usize;
     let mut added_components_materialized = 0usize;
@@ -3808,7 +3811,7 @@ fn materialize_unity_nested_prefab_overlays(
                     if let Some(mapped) = remap_reference(&target) {
                         if !mapped.is_null() {
                             if let Some(mapped_key) = key(&mapped) {
-                                if !scene_contains_reference(&mapped_key) {
+                                if !scene_contains_reference(game_objects, &mapped_key) {
                                     components_valid = false;
                                     break;
                                 }
@@ -3925,7 +3928,7 @@ fn materialize_unity_nested_prefab_overlays(
                 let Some(target) = target else { references_valid = false; break };
                 if duplicate_intermediates.contains(&target) { references_valid = false; break; }
                 if let Some(mapped) = intermediate_to_scene.get(&target) {
-                    if !scene_contains_reference(mapped) {
+                    if !scene_contains_reference(game_objects, mapped) {
                         references_valid = false;
                         break;
                     }
