@@ -79,6 +79,9 @@ enum Command {
     AnalyzeUnrealIoStore {
         #[arg(long)]
         path: PathBuf,
+        /// Additional .utoc files that may contain imported packages; repeat as needed.
+        #[arg(long = "related-container")]
+        related_containers: Vec<PathBuf>,
         /// New output directory; must not already exist.
         #[arg(long)]
         output: PathBuf,
@@ -784,8 +787,105 @@ fn build_container_dependency_load_order(
     })
 }
 
+
+/// Index package exports from explicitly related IoStore containers. Their
+/// package imports are not recursively expanded; they are dependency targets only.
+fn index_related_iostore_container(
+    toc_path: &Path,
+    output_dir: &Path,
+    options: &ExtractionOptions,
+    total_bytes: &mut u64,
+    seen_container_ids: &mut HashSet<u64>,
+    seen_package_ids: &mut HashSet<u64>,
+) -> Result<(Vec<ParsedZenPackageLink>, serde_json::Value), Box<dyn std::error::Error>> {
+    const EXPORT_BUNDLE_DATA: u8 = 1;
+    const CONTAINER_HEADER: u8 = 6;
+    let toc = inspect_unreal_iostore_toc(toc_path)?;
+    if toc.encrypted { return Err(format!("related IoStore container is encrypted: {}", toc_path.display()).into()); }
+    if toc.chunks.len() != toc.chunk_locations.len() { return Err("related IoStore chunk and location tables differ".into()); }
+    if !seen_container_ids.insert(toc.container_id) {
+        return Err(format!("duplicate IoStore container ID {:#018x}", toc.container_id).into());
+    }
+    let headers = toc.chunks.iter().enumerate()
+        .filter(|(_, id)| id.id == toc.container_id && id.index == 0 && id.chunk_type == CONTAINER_HEADER)
+        .map(|(index, _)| index).collect::<Vec<_>>();
+    let [header_index] = headers.as_slice() else {
+        return Err(format!("related container must contain exactly one UE5 ContainerHeader (found {})", headers.len()).into());
+    };
+    let header_size = toc.chunk_locations[*header_index].length;
+    if header_size > options.max_file_bytes { return Err("related ContainerHeader exceeds per-file limit".into()); }
+    *total_bytes = total_bytes.checked_add(header_size).ok_or("related extraction byte total overflows")?;
+    if *total_bytes > options.max_total_bytes { return Err("related containers exceed aggregate extraction limit".into()); }
+    let container_dir = output_dir.join(format!("container-{:016x}", toc.container_id));
+    fs::create_dir(&container_dir)?;
+    let header_path = container_dir.join("ContainerHeader.bin");
+    extract_unreal_iostore_chunk_from_report(&toc, *header_index, &header_path, options)?;
+    let header = inspect_unreal_iostore_container_header(&header_path)?;
+    if header.container_id != toc.container_id { return Err("related ContainerHeader ID does not match TOC".into()); }
+    if header.package_count as usize > options.max_files { return Err("related package count exceeds file limit".into()); }
+    let mut lookup = HashMap::<(u64, u16, u8), usize>::with_capacity(toc.chunks.len());
+    for (index, id) in toc.chunks.iter().enumerate() {
+        if lookup.insert((id.id, id.index, id.chunk_type), index).is_some() {
+            return Err(format!("duplicate related chunk identity: {:#018x}/{}:{}", id.id, id.index, id.chunk_type).into());
+        }
+    }
+    let packages_dir = container_dir.join("packages");
+    fs::create_dir(&packages_dir)?;
+    let mut links = Vec::new();
+    let mut parsed_count = 0usize;
+    let mut missing = Vec::new();
+    let mut unparsed = Vec::new();
+    for package in &header.packages {
+        if !seen_package_ids.insert(package.package_id) {
+            return Err(format!("package ID {:#018x} appears in multiple containers", package.package_id).into());
+        }
+        let Some(&chunk_index) = lookup.get(&(package.package_id, 0, EXPORT_BUNDLE_DATA)) else {
+            missing.push(format!("{:016x}", package.package_id));
+            continue;
+        };
+        let length = toc.chunk_locations[chunk_index].length;
+        if length > options.max_file_bytes { return Err("related Zen package exceeds per-file limit".into()); }
+        *total_bytes = total_bytes.checked_add(length).ok_or("related extraction byte total overflows")?;
+        if *total_bytes > options.max_total_bytes { return Err("related containers exceed aggregate extraction limit".into()); }
+        let package_path = packages_dir.join(format!("package-{:016x}.zen", package.package_id));
+        extract_unreal_iostore_chunk_from_report(&toc, chunk_index, &package_path, options)?;
+        match inspect_unreal_zen_package_summary(&package_path, header.version) {
+            Ok(summary) => {
+                let mut exports = summary.exports.iter().enumerate().map(|(index, export)| ParsedZenExportIdentity {
+                    index: index as u32, kind: "export", public_export_hash: export.public_export_hash,
+                    name: export.object_name.clone(),
+                }).collect::<Vec<_>>();
+                exports.extend(summary.cell_exports.iter().enumerate().map(|(index, export)| ParsedZenExportIdentity {
+                    index: index as u32, kind: "cell_export", public_export_hash: export.public_export_hash, name: None,
+                }));
+                links.push(ParsedZenPackageLink {
+                    package_id: package.package_id,
+                    imported_package_ids: package.imported_package_ids.clone(),
+                    imports: summary.imports_raw,
+                    cell_imports: summary.cell_imports_raw,
+                    imported_hashes: summary.imported_public_export_hashes,
+                    exports,
+                });
+                parsed_count += 1;
+            }
+            Err(_) => unparsed.push(format!("{:016x}", package.package_id)),
+        }
+    }
+    Ok((links, serde_json::json!({
+        "source_toc": toc_path.file_name().unwrap_or_default().to_string_lossy(),
+        "container_id": format!("{:016x}", toc.container_id),
+        "container_header_version": header.version,
+        "package_count": header.package_count,
+        "parsed_package_count": parsed_count,
+        "missing_base_package_chunks": missing,
+        "unparsed_package_ids": unparsed,
+        "optional_segment_package_count": header.optional_segment_package_count
+    })))
+}
+
 fn analyze_unreal_iostore(
     toc_path: &Path,
+    related_toc_paths: &[PathBuf],
     output_dir: &Path,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     const UE5_EXPORT_BUNDLE_DATA: u8 = 1;
@@ -815,6 +915,26 @@ fn analyze_unreal_iostore(
     fs::create_dir(output_dir)?;
     let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let options = ExtractionOptions::default();
+        if related_toc_paths.len() > 32 { return Err("at most 32 related IoStore containers may be supplied".into()); }
+        let primary_canonical = fs::canonicalize(toc_path)?;
+        let related_dir = output_dir.join("related-containers");
+        let mut related_package_ids = HashSet::new();
+        let mut seen_container_ids = HashSet::from([toc.container_id]);
+        let mut related_package_links = Vec::new();
+        let mut related_container_reports = Vec::new();
+        let mut related_total_bytes = 0_u64;
+        for related_path in related_toc_paths {
+            if fs::canonicalize(related_path)? == primary_canonical {
+                return Err("primary IoStore TOC cannot also be a related container".into());
+            }
+            if !related_dir.exists() { fs::create_dir(&related_dir)?; }
+            let (links, report) = index_related_iostore_container(
+                related_path, &related_dir, &options, &mut related_total_bytes,
+                &mut seen_container_ids, &mut related_package_ids,
+            )?;
+            related_package_links.extend(links);
+            related_container_reports.push(report);
+        }
         let mut global_script_objects_data: Vec<(u64, String)> = Vec::new();
         let mut global_script_objects_report = serde_json::json!({
             "available": false,
@@ -906,7 +1026,8 @@ fn analyze_unreal_iostore(
                 return Err(format!("duplicate IoStore chunk identity: id={:#018x}, index={}, type={}", id.id, id.index, id.chunk_type).into());
             }
         }
-        let known_package_ids: HashSet<u64> = header.packages.iter().map(|package| package.package_id).collect();
+        let mut known_package_ids: HashSet<u64> = header.packages.iter().map(|package| package.package_id).collect();
+        known_package_ids.extend(related_package_ids.iter().copied());
         let optional_segment_package_ids: HashSet<u64> = header.optional_segment_packages
             .iter().map(|package| package.package_id).collect();
         let mut planned = Vec::with_capacity(header.packages.len());
@@ -928,7 +1049,7 @@ fn analyze_unreal_iostore(
         let packages_dir = output_dir.join("packages");
         fs::create_dir(&packages_dir)?;
         let mut package_reports = Vec::with_capacity(planned.len());
-        let mut parsed_package_links: Vec<ParsedZenPackageLink> = Vec::new();
+        let mut parsed_package_links: Vec<ParsedZenPackageLink> = related_package_links;
         let mut warnings = Vec::new();
         if !missing_chunks.is_empty() {
             warnings.push(format!("{} package IDs have no matching UE5 ExportBundleData chunk (type 1, index 0)", missing_chunks.len()));
@@ -1101,6 +1222,8 @@ fn analyze_unreal_iostore(
                 "soft_package_reference_count": header.soft_package_ids.len(),
             },
             "global_script_objects": global_script_objects_report,
+            "related_containers": related_container_reports,
+            "related_container_count": related_container_reports.len(),
             "base_packages_extracted": package_reports.len(),
             "base_package_chunks_missing": missing_chunks,
             "packages": package_reports,
@@ -1113,6 +1236,7 @@ fn analyze_unreal_iostore(
                 "ContainerHeader versions 3–5 only",
                 "optional segment package chunks are inventoried but not extracted",
                 "encrypted containers and Oodle compression are unsupported",
+                "related-container analysis is explicit: only supplied TOCs are indexed, and their packages are dependency targets rather than recursively analyzed source packages",
                 "global ScriptObjects are parsed only when a sibling global.utoc (or the selected TOC itself) contains exactly one unencrypted type-5 chunk; four known native Verse VM intrinsics are resolved by exact CityHash identity, while unknown ScriptCell hashes and cross-container references remain unresolved",
                 "UObject property serialization, unversioned property mappings and bulk-data payload semantics are not yet decoded",
                 "the public-key signature over the TOC is not verified",
@@ -1186,8 +1310,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let report = extract_unreal_iostore_chunk(path, chunk_index, output, &ExtractionOptions::default())?;
             print_json(&report)?;
         }
-        Command::AnalyzeUnrealIoStore { path, output } => {
-            let report = analyze_unreal_iostore(&path, &output)?;
+        Command::AnalyzeUnrealIoStore { path, related_containers, output } => {
+            let report = analyze_unreal_iostore(&path, &related_containers, &output)?;
             print_json(&report)?;
         }
         Command::InspectUnrealZenPackage { path, container_header_version } => {
