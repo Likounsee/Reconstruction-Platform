@@ -452,6 +452,8 @@ fn resolve_zen_dependency_edges(
     }).collect()
 }
 
+const MAX_CONTAINER_DEPENDENCY_GRAPH_EDGES: usize = 4_000_000;
+
 fn zen_load_node_id(package_id: &str, export_kind: &str, export_index: u64, command: &str) -> String {
     format!("{package_id}:{export_kind}:{export_index}:{command}")
 }
@@ -463,6 +465,44 @@ fn build_container_dependency_load_order(
     packages: &[serde_json::Value],
     max_nodes: usize,
 ) -> serde_json::Value {
+    // Preflight the node budget before allocating graph nodes or dependency arcs.
+    let mut total_node_count = 0_u64;
+    for package in packages {
+        if package["zen"]["parsed"] != true { continue; }
+        let exports = package["zen"]["export_count"].as_u64().unwrap_or(0);
+        let cells = package["zen"]["cell_export_count"].as_u64().unwrap_or(0);
+        let Some(package_nodes) = exports.checked_add(cells).and_then(|count| count.checked_mul(2)) else {
+            return serde_json::json!({
+                "status": "skipped_node_count_overflow",
+                "total_node_count": null,
+                "ordered_node_ids": [],
+                "blocked_node_ids": []
+            });
+        };
+        let Some(next_total) = total_node_count.checked_add(package_nodes) else {
+            return serde_json::json!({
+                "status": "skipped_node_count_overflow",
+                "total_node_count": null,
+                "ordered_node_ids": [],
+                "blocked_node_ids": []
+            });
+        };
+        total_node_count = next_total;
+    }
+    if total_node_count > max_nodes as u64 {
+        return serde_json::json!({
+            "status": "skipped_node_limit",
+            "total_node_count": total_node_count,
+            "node_limit": max_nodes,
+            "ordered_node_ids": [],
+            "blocked_node_ids": [],
+            "dependency_edge_count": 0,
+            "resolved_external_dependency_count": 0,
+            "unresolved_dependency_count": 0,
+            "script_import_dependency_count": 0
+        });
+    }
+
     let mut node_ids = BTreeSet::<String>::new();
     let mut arcs = Vec::<(String, String)>::new();
     let mut unresolved_dependency_count = 0_u64;
@@ -474,10 +514,7 @@ fn build_container_dependency_load_order(
         let Some(package_id) = package["package_id"].as_str() else { continue };
         let export_count = package["zen"]["export_count"].as_u64().unwrap_or(0);
         let cell_export_count = package["zen"]["cell_export_count"].as_u64().unwrap_or(0);
-        let Some(total_exports) = export_count.checked_add(cell_export_count) else {
-            unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
-            continue;
-        };
+        let total_exports = export_count + cell_export_count;
         for index in 0..export_count {
             for command in ["create", "serialize"] {
                 node_ids.insert(zen_load_node_id(package_id, "export", index, command));
@@ -502,6 +539,19 @@ fn build_container_dependency_load_order(
 
         let Some(edges) = package["zen"]["resolved_dependency_edges"].as_array() else { continue };
         for edge in edges {
+            if arcs.len() >= MAX_CONTAINER_DEPENDENCY_GRAPH_EDGES {
+                return serde_json::json!({
+                    "status": "skipped_edge_limit",
+                    "total_node_count": total_node_count,
+                    "edge_limit": MAX_CONTAINER_DEPENDENCY_GRAPH_EDGES,
+                    "ordered_node_ids": [],
+                    "blocked_node_ids": [],
+                    "dependency_edge_count": arcs.len(),
+                    "resolved_external_dependency_count": resolved_external_dependency_count,
+                    "unresolved_dependency_count": unresolved_dependency_count,
+                    "script_import_dependency_count": script_import_dependency_count
+                });
+            }
             let Some(source_command) = edge["source_command_type"].as_str() else { continue };
             let Some(dependency_command) = edge["dependency_command_type"].as_str() else { continue };
             let Some(source_combined_index) = edge["source_export_index"].as_u64() else { continue };
@@ -545,12 +595,13 @@ fn build_container_dependency_load_order(
                                 None
                             }
                         }
+                    } else if resolution["kind"] == "script_import" {
+                        script_import_dependency_count = script_import_dependency_count.saturating_add(1);
+                        None
                     } else {
-                        if resolution["kind"] == "script_import" || resolution["kind"] == "script_cell_import" {
-                            script_import_dependency_count = script_import_dependency_count.saturating_add(1);
-                        } else {
-                            unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
-                        }
+                        // ScriptCell identities are not yet available from the global
+                        // metadata path, so they remain an explicit incompleteness.
+                        unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
                         None
                     }
                 }
@@ -564,21 +615,6 @@ fn build_container_dependency_load_order(
                 arcs.push((dependent, prerequisite));
             }
         }
-    }
-
-    let total_node_count = node_ids.len();
-    if total_node_count > max_nodes {
-        return serde_json::json!({
-            "status": "skipped_node_limit",
-            "total_node_count": total_node_count,
-            "node_limit": max_nodes,
-            "ordered_node_ids": [],
-            "blocked_node_ids": [],
-            "dependency_edge_count": arcs.len(),
-            "resolved_external_dependency_count": resolved_external_dependency_count,
-            "unresolved_dependency_count": unresolved_dependency_count,
-            "script_import_dependency_count": script_import_dependency_count
-        });
     }
 
     let ordered_ids = node_ids.into_iter().collect::<Vec<_>>();
@@ -9115,6 +9151,19 @@ mod tests {
             &[graph_package("0000000000000003", 1, 0, vec![missing])], 100);
         assert_eq!(incomplete["status"], "incomplete_external_dependencies");
         assert_eq!(incomplete["unresolved_dependency_count"], 1);
+    }
+
+    #[test]
+    fn treats_unresolved_script_cell_imports_as_incomplete_graph_data() {
+        let cell_import = graph_edge(0, "export", "serialize", "create", "cell_import", Some(0),
+            serde_json::json!({
+                "resolved": false, "kind": "script_cell_import",
+                "reason": "global ScriptCells metadata unavailable"
+            }));
+        let result = build_container_dependency_load_order(
+            &[graph_package("0000000000000001", 1, 0, vec![cell_import])], 100);
+        assert_eq!(result["status"], "incomplete_external_dependencies");
+        assert_eq!(result["unresolved_dependency_count"], 1);
     }
 
     #[test]
