@@ -3966,6 +3966,55 @@ fn materialize_unity_nested_prefab_overlays(
         }
     }
 
+    // Hierarchy edges are dependencies too: an added child may point to a
+    // Transform scheduled for addition later in this batch. Validate those
+    // deferred parent/child links after all GameObjects have been processed.
+    for object in game_objects.iter_mut() {
+        let owner = serde_json::json!({
+            "file_path": object["file_path"],
+            "path_id": object["path_id"]
+        });
+        if let Some(transform) = object.get_mut("transform") {
+            if let Some(parent_key) = key(&transform["parent"]).filter(|target| {
+                pending_added_game_object_reference_keys.contains(target)
+            }) {
+                if !materialized_scene_reference_keys.contains(&parent_key) {
+                    transform["parent_resolved"] = serde_json::Value::Bool(false);
+                    unresolved_operations.push(serde_json::json!({
+                        "operation": "add_game_object",
+                        "owner": owner,
+                        "hierarchy_edge": "parent",
+                        "unresolved_target": {
+                            "file_path": parent_key.0,
+                            "path_id": parent_key.1
+                        },
+                        "reason": "added GameObject hierarchy parent target did not materialize"
+                    }));
+                }
+            }
+            if let Some(children) = transform["children"].as_array_mut() {
+                for child in children {
+                    let Some(child_key) = key(child).filter(|target| {
+                        pending_added_game_object_reference_keys.contains(target)
+                    }) else { continue };
+                    if !materialized_scene_reference_keys.contains(&child_key) {
+                        child["target_resolved"] = serde_json::Value::Bool(false);
+                        unresolved_operations.push(serde_json::json!({
+                            "operation": "add_game_object",
+                            "owner": owner,
+                            "hierarchy_edge": "child",
+                            "unresolved_target": {
+                                "file_path": child_key.0,
+                                "path_id": child_key.1
+                            },
+                            "reason": "added GameObject hierarchy child target did not materialize"
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
     // As with added GameObjects, components in one prefab operation batch
     // may reference one another. Keep their mapped identities available during
     // validation, then verify actual materialization after the whole batch.
@@ -6445,6 +6494,79 @@ mod tests {
         assert_eq!(report["added_game_objects_materialized"], 2);
         assert_eq!(report["fully_materialized"], true);
         assert_eq!(report["unresolved_operation_count"], 0);
+    }
+
+    #[test]
+    fn reports_added_game_object_parent_when_pending_parent_is_rejected() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Removed parent",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "target":{"file_path":"Assets/Batch.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components": [],
+                "added_components": [],
+                "added_game_objects": [
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":40},
+                        "game_object":{
+                            "file_path":"Assets/Batch.prefab","path_id":40,
+                            "name":"Child added before its parent","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":41},
+                            "parent":{"file_path":"Assets/Batch.prefab","path_id":51},
+                            "children":[],"components":[]
+                        }
+                    },
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":50},
+                        "game_object":{
+                            "file_path":"Assets/Batch.prefab","path_id":50,
+                            "name":"Rejected parent","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":51},
+                            "parent":{"file_path":"Assets/Batch.prefab","path_id":11},
+                            "children":[],"components":[]
+                        }
+                    }
+                ]
+            }
+        });
+        let mapping = serde_json::json!({
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":10},
+                 "instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":11},
+                 "instance_object":{"file_path":"level0","path_id":101}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":40},
+                 "instance_object":{"file_path":"level0","path_id":400}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":41},
+                 "instance_object":{"file_path":"level0","path_id":401}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":50},
+                 "instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":51},
+                 "instance_object":{"file_path":"level0","path_id":501}}
+            ]
+        });
+
+        let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
+
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 400);
+        assert_eq!(scene[0]["transform"]["parent"]["path_id"], 501);
+        assert_eq!(scene[0]["transform"]["parent_resolved"], false);
+        assert_eq!(report["added_game_objects_materialized"], 1);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
+            operation["hierarchy_edge"] == "parent"
+                && operation["reason"] == "added GameObject hierarchy parent target did not materialize"
+        }));
     }
 
     #[test]
