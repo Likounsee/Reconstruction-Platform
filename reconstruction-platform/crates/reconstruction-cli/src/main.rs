@@ -5,7 +5,7 @@ use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, Ana
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
-use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
+use std::{collections::{HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
 #[derive(Parser)]
 #[command(name = "reconstruction-cli", version, about = "Reconstruction Platform tooling")]
@@ -72,6 +72,14 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         chunk_index: usize,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Extract a UE5 IoStore ContainerHeader and its base Zen packages, then emit a dependency manifest.
+    AnalyzeUnrealIoStore {
+        #[arg(long)]
+        path: PathBuf,
+        /// New output directory; must not already exist.
         #[arg(long)]
         output: PathBuf,
     },
@@ -294,6 +302,163 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+
+fn analyze_unreal_iostore(
+    toc_path: &Path,
+    output_dir: &Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    const UE5_EXPORT_BUNDLE_DATA: u8 = 1;
+    const UE5_CONTAINER_HEADER: u8 = 6;
+    let toc = inspect_unreal_iostore_toc(toc_path)?;
+    if toc.encrypted {
+        return Err("encrypted IoStore container: automatic extraction is refused".into());
+    }
+    if toc.chunks.len() != toc.chunk_locations.len() {
+        return Err("IoStore chunk and location tables have different lengths".into());
+    }
+    let header_matches: Vec<usize> = toc.chunks.iter().enumerate()
+        .filter(|(_, id)| id.id == toc.container_id && id.index == 0 && id.chunk_type == UE5_CONTAINER_HEADER)
+        .map(|(index, _)| index).collect();
+    if header_matches.len() != 1 {
+        let legacy_header_present = toc.chunks.iter().any(|id| id.id == toc.container_id && id.index == 0 && id.chunk_type == 10);
+        let reason = if legacy_header_present {
+            "legacy UE4 ContainerHeader chunk type 10 was found; this automatic pipeline currently supports UE5 chunk type 6 and ContainerHeader versions 3–5"
+        } else {
+            "could not find exactly one UE5 ContainerHeader chunk (container ID, index 0, type 6)"
+        };
+        return Err(reason.into());
+    }
+    if output_dir.exists() {
+        return Err(format!("output directory already exists: {}", output_dir.display()).into());
+    }
+    fs::create_dir(output_dir)?;
+    let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let options = ExtractionOptions::default();
+        let header_path = output_dir.join("ContainerHeader.bin");
+        let header_chunk_index = header_matches[0];
+        let header_location = &toc.chunk_locations[header_chunk_index];
+        if header_location.length > options.max_file_bytes {
+            return Err(format!("ContainerHeader chunk exceeds per-file limit: {} bytes", header_location.length).into());
+        }
+        extract_unreal_iostore_chunk(toc_path, header_chunk_index, &header_path, &options)?;
+        let header = inspect_unreal_iostore_container_header(&header_path)?;
+        if header.container_id != toc.container_id {
+            return Err(format!("ContainerHeader container ID {:#018x} does not match TOC ID {:#018x}", header.container_id, toc.container_id).into());
+        }
+        if header.package_count as usize > options.max_files {
+            return Err(format!("ContainerHeader package count {} exceeds extraction file limit {}", header.package_count, options.max_files).into());
+        }
+
+        let mut chunk_lookup = HashMap::<(u64, u16, u8), usize>::with_capacity(toc.chunks.len());
+        for (index, id) in toc.chunks.iter().enumerate() {
+            if chunk_lookup.insert((id.id, id.index, id.chunk_type), index).is_some() {
+                return Err(format!("duplicate IoStore chunk identity: id={:#018x}, index={}, type={}", id.id, id.index, id.chunk_type).into());
+            }
+        }
+        let known_package_ids: HashSet<u64> = header.packages.iter().map(|package| package.package_id).collect();
+        let mut planned = Vec::with_capacity(header.packages.len());
+        let mut total_bytes = header_location.length;
+        let mut missing_chunks = Vec::new();
+        for package in &header.packages {
+            if let Some(&chunk_index) = chunk_lookup.get(&(package.package_id, 0, UE5_EXPORT_BUNDLE_DATA)) {
+                let length = toc.chunk_locations[chunk_index].length;
+                total_bytes = total_bytes.checked_add(length).ok_or("IoStore package byte total overflows")?;
+                if total_bytes > options.max_total_bytes {
+                    return Err(format!("ContainerHeader plus base packages exceed total extraction budget of {} bytes", options.max_total_bytes).into());
+                }
+                planned.push((package.package_id, chunk_index, package.imported_package_ids.clone()));
+            } else {
+                missing_chunks.push(format!("{:016x}", package.package_id));
+            }
+        }
+
+        let packages_dir = output_dir.join("packages");
+        fs::create_dir(&packages_dir)?;
+        let mut package_reports = Vec::with_capacity(planned.len());
+        let mut warnings = Vec::new();
+        if !missing_chunks.is_empty() {
+            warnings.push(format!("{} package IDs have no matching UE5 ExportBundleData chunk (type 1, index 0)", missing_chunks.len()));
+        }
+        if header.optional_segment_package_count > 0 {
+            warnings.push(format!("{} optional-segment package entries were found but are not extracted by this base-package pass", header.optional_segment_package_count));
+        }
+        for (package_id, chunk_index, imported_ids) in planned {
+            let filename = format!("package-{package_id:016x}.zen");
+            let package_path = packages_dir.join(&filename);
+            let extracted = extract_unreal_iostore_chunk(toc_path, chunk_index, &package_path, &options)?;
+            let zen = match inspect_unreal_zen_package_summary(&package_path, header.version) {
+                Ok(summary) => {
+                    let unresolved_imports: Vec<String> = imported_ids.iter()
+                        .filter(|id| !known_package_ids.contains(id))
+                        .map(|id| format!("{id:016x}")).collect();
+                    serde_json::json!({
+                        "parsed": true,
+                        "container_header_version": summary.container_header_version,
+                        "summary_size": summary.summary_size,
+                        "import_count": summary.import_count,
+                        "export_count": summary.export_count,
+                        "export_bundle_entry_count": summary.export_bundle_entry_count,
+                        "dependency_bundle_header_count": summary.dependency_bundle_header_count,
+                        "dependency_entry_count": summary.dependency_entry_count,
+                        "warnings": summary.warnings,
+                        "unresolved_container_imports": unresolved_imports,
+                    })
+                }
+                Err(error) => {
+                    warnings.push(format!("package {package_id:016x}: extracted, but Zen summary parsing failed: {error}"));
+                    serde_json::json!({ "parsed": false, "error": error.to_string() })
+                }
+            };
+            package_reports.push(serde_json::json!({
+                "package_id": format!("{package_id:016x}"),
+                "chunk_index": chunk_index,
+                "file": format!("packages/{filename}"),
+                "bytes_extracted": extracted.bytes_extracted,
+                "blocks_read": extracted.blocks_read,
+                "imported_package_ids": imported_ids.iter().map(|id| format!("{id:016x}")).collect::<Vec<_>>(),
+                "zen": zen,
+            }));
+        }
+        let report = serde_json::json!({
+            "format": "Unreal Engine 5 IoStore automatic analysis",
+            "toc_version": toc.version,
+            "container_id": format!("{:016x}", toc.container_id),
+            "container_header": {
+                "file": "ContainerHeader.bin",
+                "version": header.version,
+                "package_count": header.package_count,
+                "optional_segment_package_count": header.optional_segment_package_count,
+                "redirect_name_count": header.redirect_names.len(),
+                "localized_package_count": header.localized_packages.len(),
+                "package_redirect_count": header.package_redirects.len(),
+                "soft_package_reference_count": header.soft_package_ids.len(),
+            },
+            "base_packages_extracted": package_reports.len(),
+            "base_package_chunks_missing": missing_chunks,
+            "packages": package_reports,
+            "warnings": warnings,
+            "limitations": [
+                "UE4 legacy ContainerHeader chunk type 10 is not handled by this UE5 pipeline",
+                "ContainerHeader versions 3–5 only",
+                "optional segment package chunks are inventoried but not extracted",
+                "encrypted containers and Oodle compression are unsupported",
+                "Zen versioning info, global/local name maps, mapped-name resolution and UObject property serialization are not yet decoded",
+                "the public-key signature over the TOC is not verified",
+            ],
+        });
+        let manifest_path = output_dir.join("analysis.json");
+        let mut manifest = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+        manifest.write_all(&serde_json::to_vec_pretty(&report)?)?;
+        manifest.write_all(b"\n")?;
+        manifest.sync_all()?;
+        Ok(report)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(output_dir);
+    }
+    result
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().cmd {
         Command::ValidateFootprint { path } => {
@@ -347,6 +512,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::ExtractUnrealIoStoreChunk { path, chunk_index, output } => {
             let report = extract_unreal_iostore_chunk(path, chunk_index, output, &ExtractionOptions::default())?;
+            print_json(&report)?;
+        }
+        Command::AnalyzeUnrealIoStore { path, output } => {
+            let report = analyze_unreal_iostore(&path, &output)?;
             print_json(&report)?;
         }
         Command::InspectUnrealZenPackage { path, container_header_version } => {

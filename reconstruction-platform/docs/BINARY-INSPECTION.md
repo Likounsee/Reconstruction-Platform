@@ -131,6 +131,13 @@ cargo run -p reconstruction-cli -- extract-unreal-io-store-chunk --path "C:\Game
 cargo run -p reconstruction-cli -- inspect-unreal-zen-package --path ".\ExportBundleData.zen" --container-header-version 3
 ```
 
+
+The automatic UE5 pipeline extracts the unique ContainerHeader chunk (type 6, index 0), validates its container ID, then matches each base package ID to an ExportBundleData chunk (type 1, index 0). It extracts those chunks, attempts the existing Zen summary/import/export/dependency parser, and writes `analysis.json` with package IDs, ContainerHeader import edges, per-package parser status and explicit limitations. The output directory must not exist; it is removed if a required extraction or validation step fails. Missing package chunks and individual Zen parse failures are reported without silently inventing package data. Optional-segment chunks are inventoried but not yet extracted. This first automatic pass targets UE5 ContainerHeader versions 3–5; legacy UE4 chunk type 10 is detected and refused explicitly.
+
+```powershell
+cargo run -p reconstruction-cli -- analyze-unreal-io-store --path "C:\\Games\\Example\\Content\\Paks\\pakchunk0-Windows.utoc" --output ".\\iostore-analysis"
+```
+
 Unencrypted chunks can now be materialized directly from the matching `.utoc` and `.ucas` files. The extractor reads every referenced compressed block from the correct partition, supports uncompressed, Zlib, Gzip, LZ4/LZ4HC and Zstandard blocks, and copies only the requested byte range from the decoded blocks. It enforces the configured per-file extraction budget, 64 MiB per-block limits, codec allow-list, UCAS range bounds and create-new output semantics. For signed TOCs it verifies each compressed block's SHA-1 against the TOC metadata; the public-key signature over the TOC is still not verified. Encrypted containers are refused rather than decrypted. Oodle and unknown codecs remain unsupported.
 
 The chunk index is zero-based and refers to the chunk table in the TOC. Use the inspection command first to map indices to `FIoChunkId` values. The extracted chunk can then be passed to the ContainerHeader or Zen package inspectors when its chunk type is known.
