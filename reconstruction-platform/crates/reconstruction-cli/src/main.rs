@@ -3821,9 +3821,28 @@ fn materialize_unity_nested_prefab_overlays(
         let mut children_valid = true;
         for child in source["children"].as_array().into_iter().flatten() {
             if let Some(value) = remap_reference(child) {
-                if key(&value).is_some_and(|child| removed_transform_keys.contains(&child)) {
+                let Some(child_key) = key(&value) else {
                     children_valid = false;
                     break;
+                };
+                if removed_transform_keys.contains(&child_key) {
+                    children_valid = false;
+                    break;
+                }
+                if child_key.0 == scene_key.0 {
+                    let child_owners = game_objects.iter().filter(|object| {
+                        key(&object["transform"]).as_ref() == Some(&child_key)
+                    }).count();
+                    if child_owners == 0
+                        && !pending_added_game_object_reference_keys.contains(&child_key)
+                    {
+                        children_valid = false;
+                        break;
+                    }
+                    if child_owners > 1 {
+                        children_valid = false;
+                        break;
+                    }
                 }
                 children.push(value);
             } else { children_valid = false; break; }
@@ -3929,6 +3948,13 @@ fn materialize_unity_nested_prefab_overlays(
             game_object.into_iter().chain(transform).chain(components)
         })
         .collect::<BTreeSet<_>>();
+    let materialized_transform_owner_counts = game_objects
+        .iter()
+        .filter_map(|object| key(&object["transform"]))
+        .fold(BTreeMap::<(String, i64), usize>::new(), |mut counts, transform| {
+            *counts.entry(transform).or_default() += 1;
+            counts
+        });
 
     for object in game_objects.iter_mut() {
         let owner = serde_json::json!({
@@ -3983,7 +4009,9 @@ fn materialize_unity_nested_prefab_overlays(
             if let Some(parent_key) = key(&transform["parent"]).filter(|target| {
                 pending_added_game_object_reference_keys.contains(target)
             }) {
-                if !materialized_scene_reference_keys.contains(&parent_key) {
+                let parent_owners = materialized_transform_owner_counts
+                    .get(&parent_key).copied().unwrap_or_default();
+                if parent_owners != 1 {
                     transform["parent_resolved"] = serde_json::Value::Bool(false);
                     unresolved_operations.push(serde_json::json!({
                         "operation": "add_game_object",
@@ -3993,7 +4021,11 @@ fn materialize_unity_nested_prefab_overlays(
                             "file_path": parent_key.0,
                             "path_id": parent_key.1
                         },
-                        "reason": "added GameObject hierarchy parent target did not materialize"
+                        "reason": if parent_owners == 0 {
+                            "added GameObject hierarchy parent target did not materialize"
+                        } else {
+                            "added GameObject hierarchy parent has multiple scene owners"
+                        }
                     }));
                 }
             }
@@ -4002,7 +4034,9 @@ fn materialize_unity_nested_prefab_overlays(
                     let Some(child_key) = key(child).filter(|target| {
                         pending_added_game_object_reference_keys.contains(target)
                     }) else { continue };
-                    if !materialized_scene_reference_keys.contains(&child_key) {
+                    let child_owners = materialized_transform_owner_counts
+                        .get(&child_key).copied().unwrap_or_default();
+                    if child_owners != 1 {
                         child["target_resolved"] = serde_json::Value::Bool(false);
                         unresolved_operations.push(serde_json::json!({
                             "operation": "add_game_object",
@@ -4012,7 +4046,11 @@ fn materialize_unity_nested_prefab_overlays(
                                 "file_path": child_key.0,
                                 "path_id": child_key.1
                             },
-                            "reason": "added GameObject hierarchy child target did not materialize"
+                            "reason": if child_owners == 0 {
+                                "added GameObject hierarchy child target did not materialize"
+                            } else {
+                                "added GameObject hierarchy child has multiple scene owners"
+                            }
                         }));
                     }
                 }
