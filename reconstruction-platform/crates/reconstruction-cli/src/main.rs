@@ -6302,6 +6302,14 @@ mod tests {
                                     "property_path":"m_Other",
                                     "target_file_path":"Assets/Batch.prefab",
                                     "target_path_id":20,"target_resolved":true
+                                },{
+                                    "property_path":"m_OtherTransform",
+                                    "target_file_path":"Assets/Batch.prefab",
+                                    "target_path_id":21,"target_resolved":true
+                                },{
+                                    "property_path":"m_OtherComponent",
+                                    "target_file_path":"Assets/Batch.prefab",
+                                    "target_path_id":22,"target_resolved":true
                                 }]
                             }]
                         }
@@ -6313,7 +6321,10 @@ mod tests {
                             "file_path":"Assets/Batch.prefab","path_id":20,
                             "name":"Second","active":true,"layer":0,"tag":"Untagged",
                             "transform":{"file_path":"Assets/Batch.prefab","path_id":21},
-                            "parent":null,"children":[],"components":[]
+                            "parent":null,"children":[],"components":[{
+                                "file_path":"Assets/Batch.prefab","path_id":22,
+                                "kind":"BoxCollider","enabled":true,"properties":[],"references":[]
+                            }]
                         }
                     }
                 ]
@@ -6330,7 +6341,9 @@ mod tests {
                 {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":20},
                  "instance_object":{"file_path":"level0","path_id":200}},
                 {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":21},
-                 "instance_object":{"file_path":"level0","path_id":201}}
+                 "instance_object":{"file_path":"level0","path_id":201}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":22},
+                 "instance_object":{"file_path":"level0","path_id":202}}
             ]
         });
 
@@ -6341,7 +6354,12 @@ mod tests {
         assert_eq!(scene[0]["components"][0]["references"][0]["target_file_path"], "level0");
         assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 200);
         assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], true);
+        assert_eq!(scene[0]["components"][0]["references"][1]["target_path_id"], 201);
+        assert_eq!(scene[0]["components"][0]["references"][1]["target_resolved"], true);
+        assert_eq!(scene[0]["components"][0]["references"][2]["target_path_id"], 202);
+        assert_eq!(scene[0]["components"][0]["references"][2]["target_resolved"], true);
         assert_eq!(scene[1]["path_id"], 200);
+        assert_eq!(scene[1]["components"][0]["path_id"], 202);
         assert_eq!(report["added_game_objects_materialized"], 2);
         assert_eq!(report["fully_materialized"], true);
         assert_eq!(report["unresolved_operation_count"], 0);
