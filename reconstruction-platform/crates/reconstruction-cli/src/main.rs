@@ -6269,6 +6269,26 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn parses_related_iostore_container_arguments() {
+        let cli = Cli::try_parse_from([
+            "reconstruction-cli",
+            "analyze-unreal-io-store",
+            "--path", "main.utoc",
+            "--related-container", "base.utoc",
+            "--related-container", "patch.utoc",
+            "--output", "analysis",
+        ]).unwrap();
+        match cli.cmd {
+            Command::AnalyzeUnrealIoStore { path, related_containers, output } => {
+                assert_eq!(path, PathBuf::from("main.utoc"));
+                assert_eq!(related_containers, vec![PathBuf::from("base.utoc"), PathBuf::from("patch.utoc")]);
+                assert_eq!(output, PathBuf::from("analysis"));
+            }
+            _ => panic!("CLI parsed the wrong subcommand"),
+        }
+    }
+
+    #[test]
     fn parses_verse_cell_export_cli_arguments() {
         let cli = Cli::try_parse_from([
             "reconstruction-cli",
