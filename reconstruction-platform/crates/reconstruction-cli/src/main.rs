@@ -2366,6 +2366,49 @@ fn reconcile_unity_scene_transform_hierarchy(
         known_parents.insert(transform_key.clone(), parent_key);
     }
 
+    // Report contradictory serialized directions before normalizing them.
+    // m_Father is authoritative for a child's single parent; m_Children is its
+    // reverse index. Keep unknown/external edges, but count and explain proven
+    // stale reverse edges rather than silently dropping them.
+    let mut stale_child_edge_conflicts = Vec::new();
+    for object in game_objects.iter() {
+        let Some((parent_file, parent_id)) = (
+            object["transform"]["path_id"].as_i64().and_then(|path_id| {
+                object["transform"]["file_path"].as_str()
+                    .or_else(|| object["file_path"].as_str())
+                    .map(|file| (file, path_id))
+            })
+        ) else { continue };
+        let current_parent = key(parent_file, parent_id);
+        let Some(children) = object["transform"]["children"].as_array() else { continue };
+        for child in children {
+            let (Some(file), Some(path_id)) =
+                (child["file_path"].as_str(), child["path_id"].as_i64()) else { continue };
+            let child_key = key(file, path_id);
+            if let Some(Some(expected_parent)) = known_parents.get(&child_key) {
+                if expected_parent != &current_parent {
+                    stale_child_edge_conflicts.push(serde_json::json!({
+                        "kind": "child_parent_conflict",
+                        "listed_under": {"file_path": parent_file, "path_id": parent_id},
+                        "child_transform": {"file_path": file, "path_id": path_id},
+                        "declared_parent": {
+                            "file_path": expected_parent.0,
+                            "path_id": expected_parent.1
+                        }
+                    }));
+                }
+            } else if matches!(known_parents.get(&child_key), Some(None)) {
+                stale_child_edge_conflicts.push(serde_json::json!({
+                    "kind": "child_listed_under_declared_root",
+                    "listed_under": {"file_path": parent_file, "path_id": parent_id},
+                    "child_transform": {"file_path": file, "path_id": path_id}
+                }));
+            }
+        }
+    }
+    let stale_child_edges_removed = stale_child_edge_conflicts.len();
+    warnings.extend(stale_child_edge_conflicts);
+
     // Remove a child edge only when the child's known parent explicitly
     // contradicts the GameObject whose child list currently contains it.
     for object in game_objects.iter_mut() {
@@ -2510,6 +2553,7 @@ fn reconcile_unity_scene_transform_hierarchy(
         "unique_transform_owner_count": unique_owners.len(),
         "ambiguous_transform_owner_count": ambiguous_owners.len(),
         "parent_child_links_rebuilt": links.len(),
+        "stale_child_edges_removed": stale_child_edges_removed,
         "cyclic_transform_count": cyclic_transforms.len(),
         "warnings": warnings
     })
@@ -5669,6 +5713,40 @@ mod tests {
         assert_eq!(report["parent_child_links_rebuilt"], 1);
         assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
         assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
+    }
+
+    #[test]
+    fn reports_and_removes_conflicting_reverse_child_edges() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0", "path_id": 1,
+                "transform": {
+                    "path_id": 10, "parent": null,
+                    "children": [{"file_path": "level0", "path_id": 20}]
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 2,
+                "transform": {
+                    "path_id": 20,
+                    "parent": {"file_path": "level0", "path_id": 30},
+                    "children": []
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 3,
+                "transform": {
+                    "path_id": 30, "parent": null, "children": []
+                }
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["stale_child_edges_removed"], 1);
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
+        assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
+        assert!(report["warnings"].as_array().unwrap().iter()
+            .any(|warning| warning["kind"] == "child_parent_conflict"));
     }
 
     #[test]
