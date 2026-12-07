@@ -21,8 +21,10 @@ Le sous-rapport `binary_inspections` de la commande `analyze` inspecte jusqu'à 
 La commande produit un rapport JSON contenant :
 - le format reconnu, l'architecture CPU, la largeur et l'endianness ;
 - les sections et symboles disponibles dans les tables analysables ;
-- les premières signatures de moteurs, runtimes, APIs graphiques, audio et physique ;
+- les signatures de familles de moteurs et les composants probables, séparés des preuves de compatibilité ;
 - les offsets des marqueurs trouvés et les limites de l'analyse.
+
+Le rapport `analyze` distingue désormais `engines` (familles détectées) de `components` (sous-systèmes présents dans les fichiers : Unity Mono/IL2CPP, Unreal IoStore/PAK, Godot GDScript/GDExtension, VPK, etc.). Chaque résultat conserve ses preuves et un niveau de confiance. La présence d'un composant ne prouve pas son chargement effectif.
 
 ## Identification multi-moteurs
 
