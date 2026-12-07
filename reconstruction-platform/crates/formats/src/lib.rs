@@ -1479,7 +1479,7 @@ fn inspect_unreal_pak_modern_index(
         return Err(pak_index_error(format!("modern index entry count {entry_count} is invalid")));
     }
     let entry_count = entry_count as usize;
-    let _path_hash_seed = pak_read_u64(&mut cursor)?;
+    let path_hash_seed = pak_read_u64(&mut cursor)?;
     let has_path_hash = pak_read_i32(&mut cursor)?;
     if !matches!(has_path_hash, 0 | 1) {
         return Err(pak_index_error("bHasPathHashIndex is not a boolean"));
@@ -1551,15 +1551,26 @@ fn inspect_unreal_pak_modern_index(
         }
         let expected_locations = paths.iter().map(|(_, location)| *location).collect::<std::collections::HashSet<_>>();
         let mut path_hash_locations = std::collections::HashSet::with_capacity(entry_count);
+        let mut path_hash_map = std::collections::HashMap::with_capacity(entry_count);
         for _ in 0..hash_count {
-            let _path_hash = pak_read_u64(&mut hash_cursor)?;
+            let path_hash = pak_read_u64(&mut hash_cursor)?;
             let location = pak_read_i32(&mut hash_cursor)?;
             if location < 0 || !expected_locations.contains(&location) || !path_hash_locations.insert(location) {
                 return Err(pak_index_error("path hash index contains an invalid, duplicate, or unreferenced entry location"));
             }
+            if path_hash_map.insert(path_hash, location).is_some() {
+                return Err(pak_index_error("path hash index contains a duplicate hash"));
+            }
         }
         if path_hash_locations.len() != expected_locations.len() {
             return Err(pak_index_error("path hash index does not cover every full-directory entry"));
+        }
+        if footer.version >= 11 {
+            for (name, location) in &paths {
+                if name.is_ascii() && path_hash_map.get(&pak_fnv64_path(name, path_hash_seed)) != Some(location) {
+                    return Err(pak_index_error(format!("path hash does not match directory path {name:?}")));
+                }
+            }
         }
         let pruned = pak_parse_directory_index(&mut hash_cursor, entry_count)?;
         if hash_cursor.position() != bytes.len() as u64 || pruned.len() > entry_count {
@@ -1998,8 +2009,57 @@ fn verify_unreal_pak_local_header(
     Ok(())
 }
 
-/// Extract only stored (uncompressed), non-encrypted entries from Unreal PAK
-/// v1–v11. Compressed/encrypted entries and unsupported index records are rejected.
+fn pak_fnv64_path(path: &str, seed: u64) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64.wrapping_add(seed);
+    for unit in path.to_lowercase().encode_utf16() {
+        for byte in unit.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x00000100000001b3);
+        }
+    }
+    hash
+}
+
+fn decode_unreal_pak_block(method: &str, compressed: &[u8], expected_size: u64) -> Result<Vec<u8>, FormatError> {
+    use std::io::Read;
+    const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+    if expected_size == 0 || expected_size > MAX_BLOCK_BYTES || compressed.len() as u64 > MAX_BLOCK_BYTES {
+        return Err(pak_index_error("compressed block exceeds the 64 MiB per-block safety limit"));
+    }
+    let expected = usize::try_from(expected_size).map_err(|_| pak_index_error("decompressed block size cannot fit in memory"))?;
+    let read_bounded = |reader: &mut dyn Read| -> Result<Vec<u8>, FormatError> {
+        let mut output = Vec::with_capacity(expected);
+        reader.take(expected_size + 1).read_to_end(&mut output)
+            .map_err(|error| pak_index_error(format!("decompression failed: {error}")))?;
+        if output.len() != expected {
+            return Err(pak_index_error(format!("decompressed block has {} bytes, expected {expected}", output.len())));
+        }
+        Ok(output)
+    };
+    if method.eq_ignore_ascii_case("zlib") {
+        let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+        read_bounded(&mut decoder)
+    } else if method.eq_ignore_ascii_case("gzip") {
+        let mut decoder = flate2::read::GzDecoder::new(compressed);
+        read_bounded(&mut decoder)
+    } else if method.eq_ignore_ascii_case("lz4") || method.eq_ignore_ascii_case("lz4hc") {
+        let output = lz4_flex::block::decompress(compressed, expected)
+            .map_err(|error| pak_index_error(format!("LZ4 decompression failed: {error}")))?;
+        if output.len() != expected {
+            return Err(pak_index_error(format!("LZ4 block has {} bytes, expected {expected}", output.len())));
+        }
+        Ok(output)
+    } else if method.eq_ignore_ascii_case("zstd") || method.eq_ignore_ascii_case("zstandard") {
+        let mut decoder = zstd::stream::read::Decoder::new(compressed)
+            .map_err(|error| pak_index_error(format!("Zstandard decoder initialization failed: {error}")))?;
+        read_bounded(&mut decoder)
+    } else {
+        Err(pak_index_error(format!("unsupported Unreal PAK compression method {method:?}; Oodle and unknown codecs are not available")))
+    }
+}
+
+/// Extract stored or supported compressed, non-encrypted entries from Unreal PAK
+/// v1–v11. Oodle, encrypted entries and unsupported index records are rejected.
 pub fn extract_unreal_pak(
     pak_path: impl AsRef<Path>,
     output_directory: impl AsRef<Path>,
@@ -2026,14 +2086,8 @@ pub fn extract_unreal_pak(
     let actual_size = source.metadata().map_err(|error| io_error(pak_path, error))?.len();
 
     for entry in &index.entries {
-        if entry.deleted || entry.encrypted || entry.compression_method_index != 0 {
-            return Err(pak_index_error(format!(
-                "entry {:?} is deleted, encrypted, or compressed; this extractor supports stored entries only",
-                entry.path
-            )));
-        }
-        if entry.compressed_size != entry.uncompressed_size {
-            return Err(pak_index_error(format!("stored entry {:?} has inconsistent sizes", entry.path)));
+        if entry.deleted || entry.encrypted {
+            return Err(pak_index_error(format!("entry {:?} is deleted or encrypted; extraction refuses partial output", entry.path)));
         }
         if entry.uncompressed_size > options.max_file_bytes {
             return Err(pak_index_error(format!("entry {:?} exceeds the per-file extraction limit", entry.path)));
@@ -2054,35 +2108,98 @@ pub fn extract_unreal_pak(
             return Err(pak_index_error(format!("payload range for {:?} overlaps the index or exceeds archive bounds", entry.path)));
         }
         verify_unreal_pak_local_header(&mut source, pak_path, index.version, entry)?;
-        planned.push((relative, entry.payload_offset, entry.uncompressed_size, entry.sha1.clone(), entry.path.clone()));
+
+        if entry.compression_method_index == 0 {
+            if entry.compressed_size != entry.uncompressed_size || !entry.compression_blocks.is_empty() {
+                return Err(pak_index_error(format!("stored entry {:?} has inconsistent sizes or compression blocks", entry.path)));
+            }
+        } else {
+            let method = entry.compression_method.as_deref()
+                .ok_or_else(|| pak_index_error(format!("entry {:?} has an unresolved compression method", entry.path)))?;
+            if entry.compression_blocks.is_empty() {
+                return Err(pak_index_error(format!("compressed entry {:?} has no compression blocks", entry.path)));
+            }
+            let block_size = u64::from(entry.compression_block_size.unwrap_or(0));
+            if block_size == 0 || block_size > 64 * 1024 * 1024 {
+                return Err(pak_index_error(format!("compressed entry {:?} has an invalid or oversized block size", entry.path)));
+            }
+            let expected_blocks = entry.uncompressed_size.div_ceil(block_size);
+            if expected_blocks != entry.compression_blocks.len() as u64 {
+                return Err(pak_index_error(format!("compressed entry {:?} has an inconsistent block count", entry.path)));
+            }
+            let mut compressed_total = 0_u64;
+            for (block_index, block) in entry.compression_blocks.iter().enumerate() {
+                if block.absolute_end <= block.absolute_start {
+                    return Err(pak_index_error(format!("compressed entry {:?} block {block_index} has an empty range", entry.path)));
+                }
+                let length = block.absolute_end - block.absolute_start;
+                if length > 64 * 1024 * 1024 || block.absolute_start < entry.payload_offset || block.absolute_end > payload_end {
+                    return Err(pak_index_error(format!("compressed entry {:?} block {block_index} exceeds its bounded payload range", entry.path)));
+                }
+                compressed_total = compressed_total.checked_add(length)
+                    .ok_or_else(|| pak_index_error("compressed block total overflows"))?;
+            }
+            if compressed_total != entry.compressed_size {
+                return Err(pak_index_error(format!("compressed block ranges for {:?} do not sum to the indexed compressed size", entry.path)));
+            }
+            if !(method.eq_ignore_ascii_case("zlib") || method.eq_ignore_ascii_case("gzip")
+                || method.eq_ignore_ascii_case("lz4") || method.eq_ignore_ascii_case("lz4hc")
+                || method.eq_ignore_ascii_case("zstd") || method.eq_ignore_ascii_case("zstandard")) {
+                return Err(pak_index_error(format!("unsupported Unreal PAK compression method {method:?} for {:?}", entry.path)));
+            }
+        }
+        planned.push((relative, entry.clone()));
     }
 
     fs::create_dir(output_directory).map_err(|error| io_error(output_directory, error))?;
     let result = (|| {
         let mut bytes_extracted = 0_u64;
-        for (relative, offset, size, expected_sha1, original_path) in &planned {
+        for (relative, entry) in &planned {
             let destination = output_directory.join(relative);
             let parent = destination.parent().ok_or_else(|| pak_index_error("invalid output parent"))?;
             fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
             let mut output = OpenOptions::new().write(true).create_new(true).open(&destination)
                 .map_err(|error| io_error(&destination, error))?;
-            source.seek(SeekFrom::Start(*offset)).map_err(|error| io_error(pak_path, error))?;
-            let mut remaining = *size;
             let mut hasher = Sha1::new();
-            let mut buffer = [0_u8; 64 * 1024];
-            while remaining > 0 {
-                let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
-                source.read_exact(&mut buffer[..wanted]).map_err(|error| io_error(pak_path, error))?;
-                output.write_all(&buffer[..wanted]).map_err(|error| io_error(&destination, error))?;
-                hasher.update(&buffer[..wanted]);
-                remaining -= wanted as u64;
+
+            if entry.compression_method_index == 0 {
+                source.seek(SeekFrom::Start(entry.payload_offset)).map_err(|error| io_error(pak_path, error))?;
+                let mut remaining = entry.uncompressed_size;
+                let mut buffer = [0_u8; 64 * 1024];
+                while remaining > 0 {
+                    let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+                    source.read_exact(&mut buffer[..wanted]).map_err(|error| io_error(pak_path, error))?;
+                    output.write_all(&buffer[..wanted]).map_err(|error| io_error(&destination, error))?;
+                    hasher.update(&buffer[..wanted]);
+                    remaining -= wanted as u64;
+                }
+            } else {
+                let method = entry.compression_method.as_deref().expect("codec checked during planning");
+                let block_size = u64::from(entry.compression_block_size.expect("block size checked during planning"));
+                let mut remaining_output = entry.uncompressed_size;
+                for (block_index, block) in entry.compression_blocks.iter().enumerate() {
+                    let compressed_len = usize::try_from(block.absolute_end - block.absolute_start)
+                        .map_err(|_| pak_index_error("compressed block cannot fit in memory"))?;
+                    let mut compressed = vec![0_u8; compressed_len];
+                    source.seek(SeekFrom::Start(block.absolute_start)).map_err(|error| io_error(pak_path, error))?;
+                    source.read_exact(&mut compressed).map_err(|error| io_error(pak_path, error))?;
+                    hasher.update(&compressed);
+                    let expected = remaining_output.min(block_size);
+                    let decoded = decode_unreal_pak_block(method, &compressed, expected)
+                        .map_err(|error| pak_index_error(format!("entry {:?} block {block_index}: {error}", entry.path)))?;
+                    output.write_all(&decoded).map_err(|error| io_error(&destination, error))?;
+                    remaining_output -= expected;
+                }
+                if remaining_output != 0 {
+                    return Err(pak_index_error(format!("decompressed entry {:?} is shorter than its declared size", entry.path)));
+                }
             }
             output.flush().map_err(|error| io_error(&destination, error))?;
             let actual_sha1 = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-            if !expected_sha1.eq_ignore_ascii_case(&actual_sha1) {
-                return Err(pak_index_error(format!("payload SHA-1 mismatch for {original_path:?}")));
+            if !entry.sha1.eq_ignore_ascii_case(&actual_sha1) {
+                return Err(pak_index_error(format!("payload SHA-1 mismatch for {:?}", entry.path)));
             }
-            bytes_extracted = bytes_extracted.checked_add(*size)
+            bytes_extracted = bytes_extracted.checked_add(entry.uncompressed_size)
                 .ok_or_else(|| pak_index_error("extracted byte count overflows"))?;
         }
         Ok(ExtractionReport { files_extracted: planned.len(), bytes_extracted, output_directory: output_directory.to_path_buf() })
@@ -2314,7 +2431,7 @@ mod tests {
 
         let mut path_hash = Vec::new();
         path_hash.extend_from_slice(&1_i32.to_le_bytes());
-        path_hash.extend_from_slice(&0x1234_u64.to_le_bytes());
+        path_hash.extend_from_slice(&pak_fnv64_path("Content/Test.uasset", 0x1234).to_le_bytes());
         path_hash.extend_from_slice(&0_i32.to_le_bytes());
         path_hash.extend_from_slice(&0_i32.to_le_bytes());
 
@@ -2385,6 +2502,30 @@ mod tests {
             assert!(index.index_sha1_verified);
             fs::remove_file(pack).unwrap();
         }
+    }
+
+    #[test]
+    fn decodes_supported_unreal_pak_compression_blocks() {
+        use std::io::Write as _;
+        let payload = b"Reconstruction Platform block codec regression test";
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(payload).unwrap();
+        let zlib = zlib.finish().unwrap();
+        assert_eq!(decode_unreal_pak_block("Zlib", &zlib, payload.len() as u64).unwrap(), payload);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(payload).unwrap();
+        let gzip = gzip.finish().unwrap();
+        assert_eq!(decode_unreal_pak_block("Gzip", &gzip, payload.len() as u64).unwrap(), payload);
+        let lz4 = lz4_flex::block::compress(payload);
+        assert_eq!(decode_unreal_pak_block("LZ4", &lz4, payload.len() as u64).unwrap(), payload);
+        let zstd = zstd::stream::encode_all(payload.as_slice(), 1).unwrap();
+        assert_eq!(decode_unreal_pak_block("Zstd", &zstd, payload.len() as u64).unwrap(), payload);
+    }
+
+    #[test]
+    fn rejects_unsupported_oodle_and_oversized_unreal_pak_blocks() {
+        assert!(decode_unreal_pak_block("Oodle", b"data", 4).is_err());
+        assert!(decode_unreal_pak_block("Zlib", b"data", 64 * 1024 * 1024 + 1).is_err());
     }
 
     #[test]
