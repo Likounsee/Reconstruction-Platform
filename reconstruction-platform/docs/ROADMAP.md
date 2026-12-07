@@ -206,7 +206,6 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Decode already extracted UE 5.3–5.6 IoStore ContainerHeader chunks: package IDs/store records, imported package IDs, shader hashes, optional-segment entries, redirect name map, localized packages, redirects and soft-package references; legacy header versions remain unsupported.
 - [x] Decode `FZenPackageVersioningInfo` (Zen/UE4/UE5/licensee versions and bounded custom-version GUID records) and imported public-export hash arrays.
 - [x] Decode the package-local Zen Name Map (bounded UTF-8/UTF-16 batch), resolve package/export `FMappedName` values and parse UE 5.6 cell import/export maps.
-- [x] Decode the imported-package NameBatch and per-name numeric suffixes from UE5 Zen package headers, with bounded UTF-8/UTF-16 parsing and malformed-number rejection.
-- [ ] Decode global ScriptObjects and their global name map; resolve script imports and package/export object identities.
+- [ ] Decode imported package names and global ScriptObjects; then resolve import/export object identities and package relationships.
 - [x] Add an automatic UE5 IoStore pass: locate/extract ContainerHeader type 6, validate container identity, resolve base package IDs to ExportBundleData type 1 chunks, extract packages, run Zen summary parsing and emit a bounded JSON dependency manifest. UE4 type 10 and optional segments are explicitly reported as unsupported in this first pass.
-- [ ] Validate Zen package metadata and dependency relationships against legal real-world fixtures from multiple Unreal Engine versions.
+- [ ] Decode Zen versioning information, local/global name maps and mapped names; then resolve import/export object identities and package relationships.

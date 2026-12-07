@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn rejects_negative_imported_package_name_number() {
         let mut b = Vec::new();
-        put_u32(&mut b, 0); put_u32(&mut b, 97); put_u64(&mut b, 0);
+        put_u32(&mut b, 0); put_u32(&mut b, 95); put_u64(&mut b, 0);
         put_u32(&mut b, 0); put_u32(&mut b, 0);
         put_i32(&mut b, 56); put_i32(&mut b, 64); put_i32(&mut b, 64);
         put_i32(&mut b, 64); put_i32(&mut b, 64); put_i32(&mut b, 64); put_i32(&mut b, 64);
@@ -673,7 +673,7 @@ mod tests {
         put_u32(&mut b, 1); put_u32(&mut b, 1); put_u64(&mut b, 0);
         b.extend_from_slice(&[0; 8]); b.extend_from_slice(&1_i16.to_be_bytes());
         b.extend_from_slice(b"X"); put_i32(&mut b, -1);
-        assert_eq!(b.len(), 97);
+        assert_eq!(b.len(), 95);
         let path = temp_file(&b);
         assert!(inspect_unreal_zen_package_summary(&path, 3).is_err());
         fs::remove_file(path).unwrap();
