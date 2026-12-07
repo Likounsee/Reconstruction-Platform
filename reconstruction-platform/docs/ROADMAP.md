@@ -83,6 +83,7 @@
 - [x] Composition des mappings de chaque niveau de variante jusqu'à l'instance concrète de scène ; les mappings absents ou multiples restent non résolus.
 - [x] Première matérialisation des overrides des variantes dans l'ordre base → variantes intermédiaires → variante dérivée → instance de scène, en réutilisant le moteur contrôlé des overlays, PPtr et opérations add/remove ; les résultats incomplets sont rapportés par niveau.
 - [x] Reconstruire les listes `m_Children` omises à partir des PPtr `m_Father` uniques et valider ce cas par fixture ; les liens ambigus, cycliques ou dont le parent est inconnu restent conservés/diagnostiqués.
+- [x] Détecter et rapporter les contradictions entre `m_Father` et `m_Children`, supprimer uniquement les arêtes inverses prouvées obsolètes et reconstruire le parent déclaré unique ; exposer le nombre d'arêtes conflictuelles supprimées.
 - [ ] Finaliser les conflits add/remove entre niveaux et les cas de réaffectation hiérarchique complexes, puis valider sur des exports Unity réels.
 - [x] Découverte récursive des PrefabInstances imbriqués à profondeur multiple et composition de chaque mapping jusqu'à l'instance de scène ; chaque parent intermédiaire doit être unique et prouvé par l'ascendance du Transform jusqu'à la racine du Prefab propriétaire. Les cycles, chaînes ambiguës ou mappings manquants bloquent la matérialisation.
 - [x] Première matérialisation des overlays, PPtr, ajouts et suppressions des Prefabs imbriqués profonds lorsque toute la chaîne de mappings est unique.
