@@ -572,6 +572,7 @@ pub fn extract_unreal_iostore_file(
 
 #[cfg(test)]
 mod tests{
+    use super::*;
     #[test]
     fn normalizes_named_iostore_paths_and_rejects_traversal() {
         assert_eq!(
