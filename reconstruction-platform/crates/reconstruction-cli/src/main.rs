@@ -3502,6 +3502,7 @@ fn materialize_unity_nested_prefab_overlays(
     // Removing a GameObject also removes its owned Transform/components and
     // descendants, then prunes stale child references from surviving parents.
     let mut removed_components_materialized = 0usize;
+    let mut removed_component_keys = BTreeSet::<(String, i64)>::new();
     let mut removed_game_objects_materialized = 0usize;
     let mut unresolved_operations = Vec::new();
     let map_operation_target = |target: &serde_json::Value| -> Option<(String, i64)> {
@@ -3539,6 +3540,7 @@ fn materialize_unity_nested_prefab_overlays(
             continue;
         }
         let (owner_index, component_index) = matches[0];
+        removed_component_keys.insert(scene_key.clone());
         if let Some(components) = game_objects[owner_index]["components"].as_array_mut() {
             components.remove(component_index);
             removed_components_materialized += 1;
@@ -3630,6 +3632,7 @@ fn materialize_unity_nested_prefab_overlays(
                             if target.as_ref().is_some_and(|target| {
                                 removed_game_object_keys.contains(target)
                                     || removed_transform_keys.contains(target)
+                                    || removed_component_keys.contains(target)
                             }) {
                                 edge["target_resolved"] = serde_json::Value::Bool(false);
                                 unresolved_operations.push(serde_json::json!({
@@ -3641,7 +3644,7 @@ fn materialize_unity_nested_prefab_overlays(
                                         "file_path": edge["target_file_path"],
                                         "path_id": edge["target_path_id"]
                                     },
-                                    "reason": "surviving component still references a removed GameObject or Transform"
+                                    "reason": "surviving component still references a removed GameObject, Transform, or component"
                                 }));
                             }
                         }
