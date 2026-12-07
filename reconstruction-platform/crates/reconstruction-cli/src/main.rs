@@ -491,8 +491,13 @@ fn zen_load_node_id(package_id: &str, export_kind: &str, export_index: u64, comm
 /// excluded from ordering; they never become fabricated nodes.
 fn build_container_dependency_load_order(
     packages: &[serde_json::Value],
+    missing_package_chunk_count: usize,
     max_nodes: usize,
 ) -> serde_json::Value {
+    let package_count = packages.len() as u64;
+    let unparsed_package_count = packages.iter()
+        .filter(|package| package["zen"]["parsed"] != true)
+        .count() as u64;
     // Preflight the node budget before allocating graph nodes or dependency arcs.
     let mut total_node_count = 0_u64;
     for package in packages {
@@ -504,7 +509,10 @@ fn build_container_dependency_load_order(
                 "status": "skipped_node_count_overflow",
                 "total_node_count": null,
                 "ordered_node_ids": [],
-                "blocked_node_ids": []
+                "blocked_node_ids": [],
+                "package_count": package_count,
+                "unparsed_package_count": unparsed_package_count,
+                "missing_package_chunk_count": missing_package_chunk_count
             });
         };
         let Some(next_total) = total_node_count.checked_add(package_nodes) else {
@@ -527,7 +535,10 @@ fn build_container_dependency_load_order(
             "dependency_edge_count": 0,
             "resolved_external_dependency_count": 0,
             "unresolved_dependency_count": 0,
-            "script_import_dependency_count": 0
+            "script_import_dependency_count": 0,
+            "package_count": package_count,
+            "unparsed_package_count": unparsed_package_count,
+            "missing_package_chunk_count": missing_package_chunk_count
         });
     }
 
@@ -685,6 +696,8 @@ fn build_container_dependency_load_order(
     let blocked_node_ids = blocked_indices.iter().map(|index| ordered_ids[*index].clone()).collect::<Vec<_>>();
     let status = if !blocked_node_ids.is_empty() {
         "cycle_detected"
+    } else if unparsed_package_count > 0 || missing_package_chunk_count > 0 {
+        "incomplete_package_coverage"
     } else if unresolved_dependency_count > 0 {
         "incomplete_external_dependencies"
     } else {
@@ -698,7 +711,11 @@ fn build_container_dependency_load_order(
         "dependency_edge_count": unique_arcs.len(),
         "resolved_external_dependency_count": resolved_external_dependency_count,
         "unresolved_dependency_count": unresolved_dependency_count,
-        "script_import_dependency_count": script_import_dependency_count
+        "script_import_dependency_count": script_import_dependency_count,
+        "package_count": package_count,
+        "parsed_package_count": package_count.saturating_sub(unparsed_package_count),
+        "unparsed_package_count": unparsed_package_count,
+        "missing_package_chunk_count": missing_package_chunk_count
     })
 }
 
@@ -1006,7 +1023,7 @@ fn analyze_unreal_iostore(
             "packages": package_reports,
             "container_dependency_edge_count": container_dependency_edges.len(),
             "container_dependency_edges": container_dependency_edges,
-            "container_dependency_load_order": build_container_dependency_load_order(&package_reports, 1_000_000),
+            "container_dependency_load_order": build_container_dependency_load_order(&package_reports, missing_chunks.len(), 1_000_000),
             "warnings": warnings,
             "limitations": [
                 "UE4 legacy ContainerHeader chunk type 10 is not handled by this UE5 pipeline",
@@ -9148,7 +9165,7 @@ mod tests {
             graph_package("0000000000000001", 1, 0, vec![edge]),
             graph_package("0000000000000002", 1, 0, vec![])
         ];
-        let result = build_container_dependency_load_order(&packages, 100);
+        let result = build_container_dependency_load_order(&packages, 0, 100);
         assert_eq!(result["status"], "complete");
         assert_eq!(result["total_node_count"], 4);
         let order = result["ordered_node_ids"].as_array().unwrap()
@@ -9164,7 +9181,7 @@ mod tests {
         let edge = graph_edge(1, "cell_export", "serialize", "create", "cell_export", Some(0),
             serde_json::json!({"resolved": false}));
         let packages = vec![graph_package("0000000000000001", 1, 1, vec![edge])];
-        let result = build_container_dependency_load_order(&packages, 100);
+        let result = build_container_dependency_load_order(&packages, 0, 100);
         assert_eq!(result["status"], "complete");
         let order = result["ordered_node_ids"].as_array().unwrap()
             .iter().map(|value| value.as_str().unwrap()).collect::<Vec<_>>();
@@ -9192,14 +9209,14 @@ mod tests {
             graph_package("0000000000000001", 1, 0, vec![a_to_b]),
             graph_package("0000000000000002", 1, 0, vec![b_to_a])
         ];
-        let cycle = build_container_dependency_load_order(&packages, 100);
+        let cycle = build_container_dependency_load_order(&packages, 0, 100);
         assert_eq!(cycle["status"], "cycle_detected");
         assert!(!cycle["blocked_node_ids"].as_array().unwrap().is_empty());
 
         let missing = graph_edge(0, "export", "serialize", "create", "import", Some(0),
             serde_json::json!({"resolved": false, "kind": "package_import", "reason": "target package absent"}));
         let incomplete = build_container_dependency_load_order(
-            &[graph_package("0000000000000003", 1, 0, vec![missing])], 100);
+            &[graph_package("0000000000000003", 1, 0, vec![missing])], 0, 100);
         assert_eq!(incomplete["status"], "incomplete_external_dependencies");
         assert_eq!(incomplete["unresolved_dependency_count"], 1);
     }
@@ -9212,7 +9229,7 @@ mod tests {
                 "object_name": "Abs", "resolution_source": "known_native_verse_intrinsic"
             }));
         let result = build_container_dependency_load_order(
-            &[graph_package("0000000000000001", 1, 0, vec![cell_import])], 100);
+            &[graph_package("0000000000000001", 1, 0, vec![cell_import])], 0, 100);
         assert_eq!(result["status"], "complete");
         assert_eq!(result["script_import_dependency_count"], 1);
         assert_eq!(result["unresolved_dependency_count"], 0);
@@ -9226,15 +9243,32 @@ mod tests {
                 "reason": "global ScriptCells metadata unavailable"
             }));
         let result = build_container_dependency_load_order(
-            &[graph_package("0000000000000001", 1, 0, vec![cell_import])], 100);
+            &[graph_package("0000000000000001", 1, 0, vec![cell_import])], 0, 100);
         assert_eq!(result["status"], "incomplete_external_dependencies");
         assert_eq!(result["unresolved_dependency_count"], 1);
     }
 
     #[test]
+    fn reports_incomplete_package_coverage_in_global_order() {
+        let packages = vec![
+            graph_package("0000000000000001", 1, 0, vec![]),
+            serde_json::json!({"package_id":"0000000000000002","zen":{"parsed":false,"error":"malformed"}})
+        ];
+        let unparsed = build_container_dependency_load_order(&packages, 0, 100);
+        assert_eq!(unparsed["status"], "incomplete_package_coverage");
+        assert_eq!(unparsed["unparsed_package_count"], 1);
+        assert_eq!(unparsed["parsed_package_count"], 1);
+
+        let missing_chunk = build_container_dependency_load_order(
+            &[graph_package("0000000000000001", 1, 0, vec![])], 2, 100);
+        assert_eq!(missing_chunk["status"], "incomplete_package_coverage");
+        assert_eq!(missing_chunk["missing_package_chunk_count"], 2);
+    }
+
+    #[test]
     fn skips_global_order_when_node_budget_is_exceeded() {
         let result = build_container_dependency_load_order(
-            &[graph_package("0000000000000001", 1, 1, vec![])], 3);
+            &[graph_package("0000000000000001", 1, 1, vec![])], 0, 3);
         assert_eq!(result["status"], "skipped_node_limit");
         assert_eq!(result["total_node_count"], 4);
         assert!(result["ordered_node_ids"].as_array().unwrap().is_empty());
