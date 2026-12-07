@@ -6004,7 +6004,8 @@ mod tests {
         let base_report = materialize_unity_nested_prefab_overlays(
             &base_removal,&base_mapping,&mut scene
         );
-        assert_eq!((base_report["fully_materialized"],scene[0]["path_id"]), (false,200));
+        assert_eq!(base_report["fully_materialized"],false);
+        assert_eq!(scene[0]["path_id"],200);
         assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"],false);
 
         let derived_readd_and_override = serde_json::json!({
