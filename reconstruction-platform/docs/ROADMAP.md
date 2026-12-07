@@ -201,6 +201,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [ ] Validate against legal real-world TOC/UCAS fixtures from multiple Unreal Engine versions and game-specific variants.
 - [ ] Add supported AES key-input handling only for user-provided keys; never bypass container protection.
 - [x] Extract a selected unencrypted IoStore chunk directly from `.utoc`/`.ucas`: partition-aware block reads, bounded Zlib/Gzip/LZ4/LZ4HC/Zstandard decompression, exact chunk slicing, create-new output and per-block SHA-1 checks when TOC block hashes are present. Encrypted containers, Oodle and unknown codecs are refused.
+- [x] Resolve and extract one named file through the decoded IoStore directory index, accepting mount-relative/full paths while rejecting traversal, absolute paths and ambiguous matches; keep the output destination explicit and exclusive.
 - [ ] Validate chunk extraction against legal real-world TOC/UCAS fixtures from multiple Unreal Engine versions and game-specific variants.
 - [x] Parse bounded Zen package summaries and validate import/export maps, export bundle entries, dependency bundle headers and dependency references when the package chunk has already been extracted; mapped names remain raw until the name maps/global data are decoded.
 - [x] Decode already extracted UE 5.3–5.6 IoStore ContainerHeader chunks: package IDs/store records, imported package IDs, shader hashes, optional-segment entries, redirect name map, localized packages, redirects and soft-package references; legacy header versions remain unsupported.
