@@ -8,7 +8,7 @@ const MAX_SCRIPT_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_NAMES: u32 = 1_000_000;
 const MAX_SCRIPT_OBJECTS: u32 = 4_000_000;
 const MAX_NAME_BYTES: usize = 64 * 1024 * 1024;
-const SCRIPT_OBJECT_ENTRY_SIZE: usize = 24;
+const SCRIPT_OBJECT_ENTRY_SIZE: usize = 32;
 const GLOBAL_NAME_KIND: u32 = 2;
 
 fn invalid(reason: impl Into<String>) -> FormatError {
