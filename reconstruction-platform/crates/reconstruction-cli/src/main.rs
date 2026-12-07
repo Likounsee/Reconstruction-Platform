@@ -1425,6 +1425,11 @@ fn analyze_unreal_iostore(
         }
 
         let related_container_count = related_container_reports.len();
+        let optional_segment_parse_failures = optional_segment_reports.iter()
+            .filter(|segment| segment["zen"]["parsed"] != true)
+            .count();
+        let incomplete_package_chunk_count = missing_chunks.len()
+            .saturating_add(optional_segment_parse_failures);
         let report = serde_json::json!({
             "format": "Unreal Engine 5 IoStore automatic analysis",
             "toc_version": toc.version,
@@ -1458,7 +1463,8 @@ fn analyze_unreal_iostore(
             "packages": package_reports,
             "container_dependency_edge_count": container_dependency_edges.len(),
             "container_dependency_edges": container_dependency_edges,
-            "container_dependency_load_order": build_container_dependency_load_order(&graph_packages, missing_chunks.len(), 1_000_000),
+            "container_dependency_load_order": build_container_dependency_load_order(&graph_packages, incomplete_package_chunk_count, 1_000_000),
+            "optional_segment_parse_failures": optional_segment_parse_failures,
             "warnings": warnings,
             "limitations": [
                 "UE4 legacy ContainerHeader chunk type 10 is not handled by this UE5 pipeline",
