@@ -5795,7 +5795,9 @@ mod tests {
         let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
         assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 0);
         assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
-        assert_eq!(report["warnings"].as_array().unwrap().len(), 0);
+        assert_eq!(report["stale_child_edges_removed"], 1);
+        assert!(report["warnings"].as_array().unwrap().iter()
+            .any(|warning| warning["kind"] == "child_parent_conflict"));
 
         objects[0]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":30});
         objects[2]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":10});
