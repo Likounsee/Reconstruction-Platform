@@ -2411,6 +2411,82 @@ mod tests {
         bytes
     }
 
+
+    fn unreal_pak_compressed_v9_fixture(payload: &[u8], corrupt_hash: bool) -> Vec<u8> {
+        use sha1::{Digest, Sha1};
+        use std::io::Write as _;
+
+        let mut encoder = flate2::write::ZlibEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        );
+        encoder.write_all(payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let entry_offset = 64_u64;
+        let local_header_size = 73_u64;
+        let payload_offset = entry_offset + local_header_size;
+        let block_start = local_header_size;
+        let block_end = block_start + compressed.len() as u64;
+        let index_offset = payload_offset + compressed.len() as u64;
+        let digest = if corrupt_hash {
+            [0xA5; 20]
+        } else {
+            let digest = Sha1::digest(&compressed);
+            let mut value = [0_u8; 20];
+            value.copy_from_slice(&digest);
+            value
+        };
+
+        let mut local_header = Vec::new();
+        local_header.extend_from_slice(&0_i64.to_le_bytes());
+        local_header.extend_from_slice(&(compressed.len() as i64).to_le_bytes());
+        local_header.extend_from_slice(&(payload.len() as i64).to_le_bytes());
+        local_header.extend_from_slice(&1_i32.to_le_bytes());
+        local_header.extend_from_slice(&digest);
+        local_header.extend_from_slice(&1_i32.to_le_bytes());
+        local_header.extend_from_slice(&(block_start as i64).to_le_bytes());
+        local_header.extend_from_slice(&(block_end as i64).to_le_bytes());
+        local_header.push(0);
+        local_header.extend_from_slice(&65536_u32.to_le_bytes());
+        assert_eq!(local_header.len() as u64, local_header_size);
+
+        let mut index = Vec::new();
+        pak_write_fstring("../../../Test/", &mut index);
+        index.extend_from_slice(&1_i32.to_le_bytes());
+        pak_write_fstring("Content/Compressed.uasset", &mut index);
+        index.extend_from_slice(&(entry_offset as i64).to_le_bytes());
+        index.extend_from_slice(&(compressed.len() as i64).to_le_bytes());
+        index.extend_from_slice(&(payload.len() as i64).to_le_bytes());
+        index.extend_from_slice(&1_i32.to_le_bytes());
+        index.extend_from_slice(&digest);
+        index.extend_from_slice(&1_i32.to_le_bytes());
+        index.extend_from_slice(&(block_start as i64).to_le_bytes());
+        index.extend_from_slice(&(block_end as i64).to_le_bytes());
+        index.push(0);
+        index.extend_from_slice(&65536_u32.to_le_bytes());
+        let index_hash = Sha1::digest(&index);
+
+        let mut bytes = vec![0_u8; entry_offset as usize];
+        bytes.extend_from_slice(&local_header);
+        bytes.extend_from_slice(&compressed);
+        bytes.extend_from_slice(&index);
+        bytes.extend_from_slice(&[0_u8; 16]);
+        bytes.push(0);
+        bytes.extend_from_slice(&UNREAL_PAK_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&9_u32.to_le_bytes());
+        bytes.extend_from_slice(&index_offset.to_le_bytes());
+        bytes.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&index_hash);
+        bytes.push(0); // bIndexIsFrozen
+        for method in ["Zlib", "Gzip", "Oodle", "LZ4", "Zstd"] {
+            let mut slot = [0_u8; 32];
+            slot[..method.len()].copy_from_slice(method.as_bytes());
+            bytes.extend_from_slice(&slot);
+        }
+        bytes
+    }
+
     fn unreal_pak_modern_fixture(version: u32) -> Vec<u8> {
         use sha1::{Digest, Sha1};
         let payload = b"modern pak fixture";
@@ -2526,6 +2602,30 @@ mod tests {
     fn rejects_unsupported_oodle_and_oversized_unreal_pak_blocks() {
         assert!(decode_unreal_pak_block("Oodle", b"data", 4).is_err());
         assert!(decode_unreal_pak_block("Zlib", b"data", 64 * 1024 * 1024 + 1).is_err());
+    }
+
+
+    #[test]
+    fn extracts_compressed_unreal_pak_v9_zlib_entries_and_rolls_back_hash_failures() {
+        let payload = b"end-to-end compressed Unreal PAK extraction fixture";
+        let pack = temp_file("unreal-pak-zlib-extract", &unreal_pak_compressed_v9_fixture(payload, false));
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output = std::env::temp_dir().join(format!("reconstruction-pak-zlib-output-{nonce}"));
+        let report = extract_unreal_pak(&pack, &output, &ExtractionOptions::default()).unwrap();
+        assert_eq!(report.files_extracted, 1);
+        assert_eq!(report.bytes_extracted, payload.len() as u64);
+        assert_eq!(fs::read(output.join("Content/Compressed.uasset")).unwrap(), payload);
+        fs::remove_dir_all(&output).unwrap();
+        fs::remove_file(&pack).unwrap();
+
+        let bad_pack = temp_file(
+            "unreal-pak-zlib-bad-hash",
+            &unreal_pak_compressed_v9_fixture(payload, true),
+        );
+        let bad_output = std::env::temp_dir().join(format!("reconstruction-pak-zlib-bad-{nonce}"));
+        assert!(extract_unreal_pak(&bad_pack, &bad_output, &ExtractionOptions::default()).is_err());
+        assert!(!bad_output.exists());
+        fs::remove_file(bad_pack).unwrap();
     }
 
     #[test]
