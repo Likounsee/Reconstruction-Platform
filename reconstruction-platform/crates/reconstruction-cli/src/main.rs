@@ -1013,7 +1013,7 @@ fn analyze_unreal_iostore(
                 "ContainerHeader versions 3–5 only",
                 "optional segment package chunks are inventoried but not extracted",
                 "encrypted containers and Oodle compression are unsupported",
-                "global ScriptObjects are parsed only when a sibling global.utoc (or the selected TOC itself) contains exactly one unencrypted type-5 chunk; Verse ScriptCell imports and cross-container references remain unresolved",
+                "global ScriptObjects are parsed only when a sibling global.utoc (or the selected TOC itself) contains exactly one unencrypted type-5 chunk; four known native Verse VM intrinsics are resolved by exact CityHash identity, while unknown ScriptCell hashes and cross-container references remain unresolved",
                 "UObject property serialization, unversioned property mappings and bulk-data payload semantics are not yet decoded",
                 "the public-key signature over the TOC is not verified",
             ],
@@ -8956,14 +8956,20 @@ mod tests {
 
     #[test]
     fn resolves_known_native_verse_script_cells_by_cityhash_identity() {
-        let verse_path = "(/Verse.org/Verse/(/Verse.org/Verse:)Abs:)Native";
-        let hash: u64 = cityhasher::hash(verse_path.as_bytes());
-        let raw = (1_u64 << 62) | (hash & ((1_u64 << 62) - 1));
-        let result = resolve_zen_imports(&[raw], "cell_import", &[], &[], &[], &[]);
-        assert_eq!(result[0]["resolved"], true);
-        assert_eq!(result[0]["object_name"], "Abs");
-        assert_eq!(result[0]["associated_package_name"], "/Script/CoreUObject");
-        assert_eq!(result[0]["resolution_source"], "known_native_verse_intrinsic");
+        for (verse_path, expected_name) in [
+            ("(/Verse.org/Verse/(/Verse.org/Verse:)Abs:)Native", "Abs"),
+            ("(/Verse.org/Verse/(/Verse.org/Verse:)Ceil:)Native", "Ceil"),
+            ("(/Verse.org/Verse/(/Verse.org/Verse:)Floor:)Native", "Floor"),
+            ("(/Verse.org/Verse/(/Verse.org/Verse:)ConcatenateMaps:)Native", "ConcatenateMaps"),
+        ] {
+            let hash: u64 = cityhasher::hash(verse_path.as_bytes());
+            let raw = (1_u64 << 62) | (hash & ((1_u64 << 62) - 1));
+            let result = resolve_zen_imports(&[raw], "cell_import", &[], &[], &[], &[]);
+            assert_eq!(result[0]["resolved"], true);
+            assert_eq!(result[0]["object_name"], expected_name);
+            assert_eq!(result[0]["associated_package_name"], "/Script/CoreUObject");
+            assert_eq!(result[0]["resolution_source"], "known_native_verse_intrinsic");
+        }
 
         let unknown = resolve_zen_imports(&[(1_u64 << 62) | 0x12345], "cell_import", &[], &[], &[], &[]);
         assert_eq!(unknown[0]["resolved"], false);
@@ -9196,6 +9202,20 @@ mod tests {
             &[graph_package("0000000000000003", 1, 0, vec![missing])], 100);
         assert_eq!(incomplete["status"], "incomplete_external_dependencies");
         assert_eq!(incomplete["unresolved_dependency_count"], 1);
+    }
+
+    #[test]
+    fn accepts_resolved_native_script_cells_as_known_external_nodes() {
+        let cell_import = graph_edge(0, "export", "serialize", "create", "cell_import", Some(0),
+            serde_json::json!({
+                "resolved": true, "kind": "script_cell_import",
+                "object_name": "Abs", "resolution_source": "known_native_verse_intrinsic"
+            }));
+        let result = build_container_dependency_load_order(
+            &[graph_package("0000000000000001", 1, 0, vec![cell_import])], 100);
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["script_import_dependency_count"], 1);
+        assert_eq!(result["unresolved_dependency_count"], 0);
     }
 
     #[test]
