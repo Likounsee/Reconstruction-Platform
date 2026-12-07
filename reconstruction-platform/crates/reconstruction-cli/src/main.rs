@@ -3681,6 +3681,23 @@ fn materialize_unity_nested_prefab_overlays(
         })
     }
 
+    // Added GameObjects can reference other objects added by the same prefab
+    // level. Pre-index their uniquely mapped identities so the result does not
+    // depend on the serialized operation order; existence is checked again
+    // after the full batch has been processed.
+    let pending_added_game_object_keys = operations["added_game_objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|operation| {
+            let intermediate = map_operation_target(&operation["target"])?;
+            if duplicate_intermediates.contains(&intermediate) {
+                return None;
+            }
+            intermediate_to_scene.get(&intermediate).cloned()
+        })
+        .collect::<BTreeSet<_>>();
+
     let mut added_game_objects_materialized = 0usize;
     let mut added_components_materialized = 0usize;
     for operation in operations["added_game_objects"].as_array().into_iter().flatten() {
@@ -3817,7 +3834,9 @@ fn materialize_unity_nested_prefab_overlays(
                     if let Some(mapped) = remap_reference(&target) {
                         if !mapped.is_null() {
                             if let Some(mapped_key) = key(&mapped) {
-                                if !scene_contains_reference(game_objects, &mapped_key) {
+                                if !scene_contains_reference(game_objects, &mapped_key)
+                                    && !pending_added_game_object_keys.contains(&mapped_key)
+                                {
                                     components_valid = false;
                                     break;
                                 }
@@ -3864,6 +3883,51 @@ fn materialize_unity_nested_prefab_overlays(
             "skinning":[]
         }));
         added_game_objects_materialized += 1;
+    }
+
+    // Resolve deferred intra-batch references only after every added
+    // GameObject had a chance to materialize. A mapped identity alone is not
+    // enough: if its owner failed to materialize, keep the PPtr explicitly
+    // unresolved and report the incomplete operation.
+    for object in game_objects.iter_mut() {
+        let owner = serde_json::json!({
+            "file_path": object["file_path"],
+            "path_id": object["path_id"]
+        });
+        if let Some(components) = object["components"].as_array_mut() {
+            for component in components {
+                let component_identity = serde_json::json!({
+                    "file_path": component["file_path"],
+                    "path_id": component["path_id"]
+                });
+                if let Some(references) = component["references"].as_array_mut() {
+                    for edge in references {
+                        let target = key(&serde_json::json!({
+                            "file_path": edge["target_file_path"],
+                            "path_id": edge["target_path_id"]
+                        }));
+                        if let Some(target) = target.filter(|target| {
+                            pending_added_game_object_keys.contains(target)
+                        }) {
+                            if !scene_contains_reference(game_objects, &target) {
+                                edge["target_resolved"] = serde_json::Value::Bool(false);
+                                unresolved_operations.push(serde_json::json!({
+                                    "operation": "add_game_object",
+                                    "owner": owner,
+                                    "component": component_identity,
+                                    "property_path": edge["property_path"],
+                                    "unresolved_target": {
+                                        "file_path": edge["target_file_path"],
+                                        "path_id": edge["target_path_id"]
+                                    },
+                                    "reason": "added GameObject reference targets another added object that did not materialize"
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     for operation in operations["added_components"].as_array().into_iter().flatten() {
