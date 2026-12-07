@@ -104,15 +104,20 @@ pub struct GodotPckEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UnrealPakFooter {
     pub version: u32,
+    /// Start of the complete serialized footer, including fields preceding the magic.
     pub footer_offset: u64,
+    /// Number of version-specific bytes serialized before the common magic/header.
+    pub version_prefix_size: u32,
     pub index_offset: u64,
     pub index_size: u64,
     pub index_sha1: String,
     pub common_prefix_size: u32,
     pub bytes_after_common_prefix: u64,
     pub index_range_valid: bool,
-    /// Encryption state is not inferred from the common footer prefix.
+    /// None for versions predating the index-encryption flag.
     pub index_encrypted: Option<bool>,
+    /// Serialized Unreal GUID bytes in on-disk order, hex encoded.
+    pub encryption_key_guid: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -1033,9 +1038,9 @@ pub fn extract_unityfs(
     result
 }
 
-/// Read and validate the stable 44-byte common prefix of an Unreal PAK footer.
-/// The footer may be followed by a signing trailer, so a bounded tail scan is used.
-/// This does not parse the index or claim to know version-specific encryption flags.
+/// Read and validate the common PAK footer fields while accounting for the
+/// version-dependent fields serialized before the magic. The index itself is
+/// deliberately not decoded here.
 pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFooter, FormatError> {
     let path = path.as_ref();
     let mut file = File::open(path).map_err(|error| io_error(path, error))?;
@@ -1055,27 +1060,51 @@ pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFoot
 
     let mut valid = Vec::new();
     if tail.len() >= UNREAL_PAK_COMMON_FOOTER_BYTES {
-        for position in (0..=tail.len() - UNREAL_PAK_COMMON_FOOTER_BYTES).rev() {
-            let magic = u32::from_le_bytes(tail[position..position + 4].try_into().expect("fixed slice"));
+        for magic_position in (0..=tail.len() - UNREAL_PAK_COMMON_FOOTER_BYTES).rev() {
+            let magic = u32::from_le_bytes(tail[magic_position..magic_position + 4].try_into().expect("fixed slice"));
             if magic != UNREAL_PAK_MAGIC {
                 continue;
             }
-            let version = u32::from_le_bytes(tail[position + 4..position + 8].try_into().expect("fixed slice"));
+            let version = u32::from_le_bytes(tail[magic_position + 4..magic_position + 8].try_into().expect("fixed slice"));
             if !(1..=11).contains(&version) {
                 continue;
             }
-            let index_offset = u64::from_le_bytes(tail[position + 8..position + 16].try_into().expect("fixed slice"));
-            let index_size = u64::from_le_bytes(tail[position + 16..position + 24].try_into().expect("fixed slice"));
+
+            // Unreal serializes newly added FPakInfo fields before Magic to
+            // preserve the offsets of the original fields in older versions.
+            let version_prefix_size = if version >= 7 { 17_usize } else if version >= 4 { 1 } else { 0 };
+            let Some(footer_start_in_tail) = magic_position.checked_sub(version_prefix_size) else {
+                continue;
+            };
+            let footer_offset = scan_start + footer_start_in_tail as u64;
+            let index_offset = u64::from_le_bytes(tail[magic_position + 8..magic_position + 16].try_into().expect("fixed slice"));
+            let index_size = u64::from_le_bytes(tail[magic_position + 16..magic_position + 24].try_into().expect("fixed slice"));
             let index_end = match index_offset.checked_add(index_size) {
                 Some(end) => end,
                 None => continue,
             };
-            let footer_offset = scan_start + position as u64;
             if index_offset == 0 || index_size == 0 || index_end > footer_offset {
                 continue;
             }
 
-            let hash_bytes = &tail[position + 24..position + 44];
+            let index_encrypted = if version >= 4 {
+                Some(tail[magic_position - 1] != 0)
+            } else {
+                None
+            };
+            let encryption_key_guid = if version >= 7 {
+                let guid = &tail[magic_position - 17..magic_position - 1];
+                let mut encoded = String::with_capacity(32);
+                for byte in guid {
+                    use std::fmt::Write as _;
+                    let _ = write!(encoded, "{byte:02x}");
+                }
+                Some(encoded)
+            } else {
+                None
+            };
+
+            let hash_bytes = &tail[magic_position + 24..magic_position + 44];
             let mut index_sha1 = String::with_capacity(40);
             for byte in hash_bytes {
                 use std::fmt::Write as _;
@@ -1084,13 +1113,15 @@ pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFoot
             valid.push(UnrealPakFooter {
                 version,
                 footer_offset,
+                version_prefix_size: version_prefix_size as u32,
                 index_offset,
                 index_size,
                 index_sha1,
                 common_prefix_size: UNREAL_PAK_COMMON_FOOTER_BYTES as u32,
-                bytes_after_common_prefix: actual_size - (footer_offset + UNREAL_PAK_COMMON_FOOTER_BYTES as u64),
+                bytes_after_common_prefix: actual_size - (scan_start + magic_position as u64 + UNREAL_PAK_COMMON_FOOTER_BYTES as u64),
                 index_range_valid: true,
-                index_encrypted: None,
+                index_encrypted,
+                encryption_key_guid,
             });
         }
     }
@@ -1161,6 +1192,12 @@ mod tests {
 
     fn unreal_pak_footer_fixture(version: u32, index_offset: u64, index_size: u64, trailer: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0x41; 128];
+        if version >= 7 {
+            bytes.extend_from_slice(&[0x11; 16]);
+            bytes.push(1);
+        } else if version >= 4 {
+            bytes.push(1);
+        }
         bytes.extend_from_slice(&UNREAL_PAK_MAGIC.to_le_bytes());
         bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&index_offset.to_le_bytes());
@@ -1177,13 +1214,37 @@ mod tests {
         let footer = inspect_unreal_pak_footer(&path).unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!(footer.version, 11);
+        assert_eq!(footer.version_prefix_size, 17);
+        assert_eq!(footer.encryption_key_guid.as_deref(), Some("11".repeat(16).as_str()));
         assert_eq!(footer.footer_offset, 128);
         assert_eq!(footer.index_offset, 64);
         assert_eq!(footer.index_size, 32);
         assert_eq!(footer.index_sha1, "ab".repeat(20));
         assert_eq!(footer.bytes_after_common_prefix, 9);
-        assert_eq!(footer.index_encrypted, None);
+        assert_eq!(footer.index_encrypted, Some(true));
         assert!(footer.index_range_valid);
+    }
+
+    #[test]
+    fn parses_legacy_unreal_pak_footer_without_version_prefix() {
+        let bytes = unreal_pak_footer_fixture(3, 64, 32, b"");
+        let path = temp_file("unreal-pak-v3", &bytes);
+        let footer = inspect_unreal_pak_footer(&path).unwrap();
+        assert_eq!(footer.version_prefix_size, 0);
+        assert_eq!(footer.index_encrypted, None);
+        assert_eq!(footer.encryption_key_guid, None);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn parses_unreal_pak_index_encryption_flag_before_magic() {
+        let bytes = unreal_pak_footer_fixture(5, 64, 32, b"");
+        let path = temp_file("unreal-pak-v5", &bytes);
+        let footer = inspect_unreal_pak_footer(&path).unwrap();
+        assert_eq!(footer.version_prefix_size, 1);
+        assert_eq!(footer.index_encrypted, Some(true));
+        assert_eq!(footer.encryption_key_guid, None);
+        let _ = fs::remove_file(path);
     }
 
     #[test]
