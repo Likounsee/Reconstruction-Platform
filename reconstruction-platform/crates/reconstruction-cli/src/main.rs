@@ -360,11 +360,20 @@ fn resolve_known_verse_script_cell(raw: u64) -> Option<(&'static str, &'static s
 struct ZenImportResolver<'a> {
     script_objects: HashMap<u64, Vec<&'a str>>,
     package_ids: HashSet<u64>,
+    optional_segment_package_ids: HashSet<u64>,
     exports_by_package_hash: HashMap<(u64, u64), Vec<&'a ParsedZenExportIdentity>>,
 }
 
 impl<'a> ZenImportResolver<'a> {
     fn new(packages: &'a [ParsedZenPackageLink], script_objects: &'a [(u64, String)]) -> Self {
+        Self::new_with_optional_segments(packages, script_objects, &[])
+    }
+
+    fn new_with_optional_segments(
+        packages: &'a [ParsedZenPackageLink],
+        script_objects: &'a [(u64, String)],
+        optional_segment_package_ids: &[u64],
+    ) -> Self {
         let mut script_object_index = HashMap::<u64, Vec<&str>>::new();
         for (identity, name) in script_objects {
             script_object_index.entry(*identity).or_default().push(name.as_str());
@@ -383,6 +392,7 @@ impl<'a> ZenImportResolver<'a> {
         Self {
             script_objects: script_object_index,
             package_ids,
+            optional_segment_package_ids: optional_segment_package_ids.iter().copied().collect(),
             exports_by_package_hash,
         }
     }
@@ -467,6 +477,8 @@ impl<'a> ZenImportResolver<'a> {
                             "package-import package index is outside the ContainerHeader imported-package list"
                         } else if public_hash.is_none() {
                             "public-export-hash index is outside the package hash table"
+                        } else if self.optional_segment_package_ids.contains(&target_package_id.unwrap()) {
+                            "target package is listed in the ContainerHeader optional-segment table; optional-segment chunks are not extracted"
                         } else if !self.package_ids.contains(&target_package_id.unwrap()) {
                             "target package is not present or could not be parsed in the analyzed container"
                         } else if hash_matches.is_empty() {
@@ -895,6 +907,8 @@ fn analyze_unreal_iostore(
             }
         }
         let known_package_ids: HashSet<u64> = header.packages.iter().map(|package| package.package_id).collect();
+        let optional_segment_package_ids: HashSet<u64> = header.optional_segment_packages
+            .iter().map(|package| package.package_id).collect();
         let mut planned = Vec::with_capacity(header.packages.len());
         let mut total_bytes = header_location.length;
         let mut missing_chunks = Vec::new();
@@ -952,7 +966,10 @@ fn analyze_unreal_iostore(
                         exports: export_identities,
                     });
                     let unresolved_imports: Vec<String> = imported_ids.iter()
-                        .filter(|id| !known_package_ids.contains(id))
+                        .filter(|id| !known_package_ids.contains(id) && !optional_segment_package_ids.contains(id))
+                        .map(|id| format!("{id:016x}")).collect();
+                    let optional_segment_imports: Vec<String> = imported_ids.iter()
+                        .filter(|id| optional_segment_package_ids.contains(id))
                         .map(|id| format!("{id:016x}")).collect();
                     serde_json::json!({
                         "parsed": true,
@@ -975,6 +992,7 @@ fn analyze_unreal_iostore(
                         "cell_exports": summary.cell_exports,
                         "warnings": summary.warnings,
                         "unresolved_container_imports": unresolved_imports,
+                        "optional_segment_container_imports": optional_segment_imports,
                     })
                 }
                 Err(error) => {
@@ -996,9 +1014,12 @@ fn analyze_unreal_iostore(
         // import's package/hash identity is the same packed FPackageImportReference,
         // but ScriptCell imports remain explicitly unresolved until global ScriptCells
         // metadata is decoded.
-        let import_resolver = ZenImportResolver::new(
+        let import_resolver = ZenImportResolver::new_with_optional_segments(
             &parsed_package_links,
             &global_script_objects_data,
+            &header.optional_segment_packages.iter()
+                .map(|package| package.package_id)
+                .collect::<Vec<_>>(),
         );
         for package_report in &mut package_reports {
             let source_id = package_report["package_id"].as_str()
@@ -1067,6 +1088,13 @@ fn analyze_unreal_iostore(
                 "version": header.version,
                 "package_count": header.package_count,
                 "optional_segment_package_count": header.optional_segment_package_count,
+                "optional_segment_packages": header.optional_segment_packages.iter().map(|package| serde_json::json!({
+                    "package_id": format!("{:016x}", package.package_id),
+                    "imported_package_ids": package.imported_package_ids.iter()
+                        .map(|id| format!("{id:016x}")).collect::<Vec<_>>(),
+                    "shader_map_hash_count": package.shader_map_hashes.len(),
+                    "chunk_present": chunk_lookup.contains_key(&(package.package_id, 0, UE5_EXPORT_BUNDLE_DATA)),
+                })).collect::<Vec<_>>(),
                 "redirect_name_count": header.redirect_names.len(),
                 "localized_package_count": header.localized_packages.len(),
                 "package_redirect_count": header.package_redirects.len(),
@@ -9062,6 +9090,26 @@ mod tests {
         (2_u64 << 62) | (u64::from(package_index) << 32) | u64::from(hash_index)
     }
     fn script_import(index: u64) -> u64 { (1_u64 << 62) | index }
+
+    #[test]
+    fn indexed_zen_import_resolver_distinguishes_unextracted_optional_segments() {
+        let resolver = ZenImportResolver::new_with_optional_segments(
+            &[],
+            &[],
+            &[0xCAFE],
+        );
+        let result = resolver.resolve(
+            &[package_import(0, 0)],
+            "import",
+            &[0xCAFE],
+            &[0xBEEF],
+        );
+        assert_eq!(result[0]["resolved"], false);
+        assert_eq!(
+            result[0]["reason"],
+            "target package is listed in the ContainerHeader optional-segment table; optional-segment chunks are not extracted"
+        );
+    }
 
     #[test]
     fn indexed_zen_import_resolver_preserves_exact_and_ambiguous_matches() {
