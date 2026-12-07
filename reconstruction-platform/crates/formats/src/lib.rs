@@ -1522,7 +1522,7 @@ fn inspect_unreal_pak_modern_index(
         return Err(pak_index_error("full directory index overlaps the primary index or footer"));
     }
     let full_bytes = pak_read_region(&mut file, path, full_offset, full_size, footer.footer_offset, "full directory index")?;
-    if Sha1::digest(&full_bytes).as_slice() != full_hash {
+    if Sha1::digest(&full_bytes).as_slice() != full_hash.as_slice() {
         return Err(pak_index_error("full directory index SHA-1 mismatch"));
     }
     let mut full_cursor = std::io::Cursor::new(full_bytes.as_slice());
@@ -1533,11 +1533,13 @@ fn inspect_unreal_pak_modern_index(
 
     if let Some((offset, size, expected_hash)) = path_hash_region {
         let end = offset.checked_add(size).ok_or_else(|| pak_index_error("path hash range overflows"))?;
-        if offset < full_end || end > footer.footer_offset {
-            return Err(pak_index_error("path hash index overlaps another index region or footer"));
+        let primary_end = footer.index_offset.checked_add(footer.index_size)
+            .ok_or_else(|| pak_index_error("primary index range overflows"))?;
+        if offset < primary_end || end > full_offset {
+            return Err(pak_index_error("path hash index overlaps the primary index or full directory index"));
         }
         let bytes = pak_read_region(&mut file, path, offset, size, footer.footer_offset, "path hash index")?;
-        if Sha1::digest(&bytes).as_slice() != expected_hash {
+        if Sha1::digest(&bytes).as_slice() != expected_hash.as_slice() {
             return Err(pak_index_error("path hash index SHA-1 mismatch"));
         }
         let mut hash_cursor = std::io::Cursor::new(bytes.as_slice());
