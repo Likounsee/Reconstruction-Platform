@@ -133,7 +133,7 @@ fn parse_iostore_directory_index(bytes: &[u8], chunks: &[IoStoreChunkId]) -> Res
     let mut c = Cursor::new(bytes);
     let raw_mount = read_iostore_fstring(&mut c)?;
     let mount = raw_mount.strip_prefix("../../..").ok_or_else(|| invalid("mount point does not start with the expected Unreal prefix"))?;
-    if !mount.starts_with('/') || raw_mount.contains('\\\\') || raw_mount.contains('\\0') {
+    if !mount.starts_with('/') || raw_mount.contains('\\') {
         return Err(invalid("directory index mount point is invalid"));
     }
     let mount_point = mount.trim_matches('/').to_owned();
