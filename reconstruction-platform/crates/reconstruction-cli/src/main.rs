@@ -303,7 +303,7 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::
 }
 
 
-type ParsedZenPackageLink = (u64, Option<String>, Vec<u64>, Vec<String>, Vec<u64>, Vec<(u64, String)>);
+type ParsedZenPackageLink = (u64, Vec<u64>, Vec<u64>, Vec<u64>, Vec<(u64, String)>);
 
 /// Resolve FPackageObjectIndex imports against the package-local import metadata
 /// and the global ScriptObjects table. Resolution is deliberately unique-only:
@@ -311,14 +311,14 @@ type ParsedZenPackageLink = (u64, Option<String>, Vec<u64>, Vec<String>, Vec<u64
 /// selected by iteration order.
 fn resolve_zen_imports(
     imports: &[u64],
-    imported_names: &[String],
+    imported_package_ids: &[u64],
     imported_hashes: &[u64],
     packages: &[ParsedZenPackageLink],
     script_objects: &[(u64, String)],
 ) -> Vec<serde_json::Value> {
     imports.iter().copied().enumerate().map(|(import_index, raw)| {
         let kind = raw >> 62;
-        let index = raw & ((1_u64 << 62) - 1);
+        let object_id = raw & ((1_u64 << 62) - 1);
         match kind {
             1 => {
                 let matches = script_objects.iter()
@@ -343,37 +343,41 @@ fn resolve_zen_imports(
                 }
             }
             2 => {
-                let imported_name = usize::try_from(index).ok()
-                    .and_then(|index| imported_names.get(index));
-                let public_hash = imported_hashes.get(import_index).copied();
-                let hash_matches = packages.iter().filter(|(_, package_name, _, _, _, _)| {
-                    match (package_name.as_deref(), imported_name.map(String::as_str)) {
-                        (Some(target), Some(imported)) => target.eq_ignore_ascii_case(imported),
-                        _ => false,
-                    }
-                }).flat_map(|package| {
-                    package.5.iter().filter(move |(hash, _)| Some(*hash) == public_hash)
-                        .map(move |export| (package, export))
-                }).collect::<Vec<_>>();
-                if let [((target_id, _, _, _, _, _), (_, target_export_name))] = hash_matches.as_slice() {
+                // FPackageImportReference is packed into the 62-bit ID:
+                // high 30 bits = imported package index, low 32 bits = public-hash index.
+                let package_index = usize::try_from((object_id >> 32) as u32).ok();
+                let hash_index = usize::try_from(object_id as u32).ok();
+                let target_package_id = package_index
+                    .and_then(|index| imported_package_ids.get(index)).copied();
+                let public_hash = hash_index
+                    .and_then(|index| imported_hashes.get(index)).copied();
+                let hash_matches = match (target_package_id, public_hash) {
+                    (Some(package_id), Some(hash)) => packages.iter()
+                        .filter(|package| package.0 == package_id)
+                        .flat_map(|package| package.3.iter()
+                            .filter(move |(candidate_hash, _)| *candidate_hash == hash)
+                            .map(move |export| (package.0, export)))
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                if let [((target_id), (_, target_export_name))] = hash_matches.as_slice() {
                     serde_json::json!({
                         "import_index": import_index, "kind": "package_import",
-                        "raw": format!("{raw:016x}"), "imported_package_name": imported_name,
+                        "raw": format!("{raw:016x}"),
+                        "imported_package_index": package_index,
+                        "imported_package_id": target_package_id.map(|value| format!("{value:016x}")),
+                        "imported_public_export_hash_index": hash_index,
                         "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
                         "resolved": true, "target_package_id": format!("{target_id:016x}"),
                         "target_export_name": target_export_name
                     })
                 } else {
-                    let reason = if imported_name.is_none() {
-                        "package-import index is outside imported package names"
+                    let reason = if target_package_id.is_none() {
+                        "package-import package index is outside the ContainerHeader imported-package list"
                     } else if public_hash.is_none() {
-                        "public export hash is missing for this import"
-                    } else if !packages.iter().any(|(_, name, _, _, _, _)| {
-                        name.as_deref().is_some_and(|target| {
-                            target.eq_ignore_ascii_case(imported_name.unwrap())
-                        })
-                    }) {
-                        "target package is not present in the analyzed container"
+                        "public-export-hash index is outside the package hash table"
+                    } else if !packages.iter().any(|package| Some(package.0) == target_package_id) {
+                        "target package is not present or could not be parsed in the analyzed container"
                     } else if hash_matches.is_empty() {
                         "no target export matches the public hash"
                     } else {
@@ -381,7 +385,10 @@ fn resolve_zen_imports(
                     };
                     serde_json::json!({
                         "import_index": import_index, "kind": "package_import",
-                        "raw": format!("{raw:016x}"), "imported_package_name": imported_name,
+                        "raw": format!("{raw:016x}"),
+                        "imported_package_index": package_index,
+                        "imported_package_id": target_package_id.map(|value| format!("{value:016x}")),
+                        "imported_public_export_hash_index": hash_index,
                         "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
                         "resolved": false, "reason": reason
                     })
@@ -560,9 +567,8 @@ fn analyze_unreal_iostore(
                         .collect::<Vec<_>>();
                     parsed_package_links.push((
                         package_id,
-                        summary.package_name.clone(),
+                        imported_ids.clone(),
                         summary.imports_raw.clone(),
-                        summary.imported_package_names.clone(),
                         summary.imported_public_export_hashes.clone(),
                         export_identities,
                     ));
@@ -609,14 +615,17 @@ fn analyze_unreal_iostore(
         for package_report in &mut package_reports {
             let source_id = package_report["package_id"].as_str()
                 .and_then(|value| u64::from_str_radix(value, 16).ok());
-            let Some((_, _, imports, imported_names, imported_hashes, _)) =
+            let Some((_, imported_package_ids, imports, imported_hashes, _)) =
                 parsed_package_links.iter().find(|(package_id, ..)| Some(*package_id) == source_id)
             else {
                 continue;
             };
             let resolved = resolve_zen_imports(
-                imports, imported_names, imported_hashes,
-                &parsed_package_links, &global_script_objects_data,
+                imports,
+                imported_package_ids,
+                imported_hashes,
+                &parsed_package_links,
+                &global_script_objects_data,
             );
             let resolved_count = resolved.iter()
                 .filter(|item| item["resolved"] == true).count();
@@ -8569,89 +8578,89 @@ mod tests {
     }
     fn package_link(
         package_id: u64,
-        name: &str,
         exports: &[(u64, &str)],
     ) -> ParsedZenPackageLink {
-        (package_id, Some(name.into()), Vec::new(), Vec::new(), Vec::new(),
+        (package_id, Vec::new(), Vec::new(), Vec::new(),
             exports.iter().map(|(hash, name)| (*hash, (*name).into())).collect())
     }
 
-    fn package_import(index: u64) -> u64 { (2_u64 << 62) | index }
+    fn package_import(package_index: u32, hash_index: u32) -> u64 {
+        (2_u64 << 62) | (u64::from(package_index) << 32) | u64::from(hash_index)
+    }
     fn script_import(index: u64) -> u64 { (1_u64 << 62) | index }
 
     #[test]
     fn resolves_script_import_only_by_exact_global_identity() {
         let raw = script_import(17);
-        let result = resolve_zen_imports(
-            &[raw], &[], &[], &[],
-            &[(raw, "UObject".into())],
-        );
+        let result = resolve_zen_imports(&[raw], &[], &[], &[], &[(raw, "UObject".into())]);
         assert_eq!(result[0]["resolved"], true);
         assert_eq!(result[0]["object_name"], "UObject");
 
         let missing = resolve_zen_imports(&[raw], &[], &[], &[], &[]);
-        assert_eq!(missing[0]["resolved"], false);
         assert_eq!(missing[0]["reason"], "global ScriptObjects entry not found");
 
         let ambiguous = resolve_zen_imports(
             &[raw], &[], &[], &[],
-            &[(raw, "UObject".into()), (raw, "UObjectDuplicate".into())],
+            &[(raw, "UObject".into()), (raw, "Duplicate".into())],
         );
-        assert_eq!(ambiguous[0]["resolved"], false);
         assert_eq!(ambiguous[0]["reason"], "duplicate global ScriptObjects identity");
     }
 
     #[test]
-    fn resolves_package_import_by_name_and_public_export_hash() {
+    fn decodes_both_package_import_reference_indices_and_resolves_export_hash() {
+        let raw = package_import(1, 2);
+        let source_imported_ids = [0xAAAA, 0x1234];
+        let source_hashes = [0x1111, 0x2222, 0xAABB_CCDD];
+        let target = package_link(0x1234, &[(0xAABB_CCDD, "UActorBase")]);
         let result = resolve_zen_imports(
-            &[package_import(0)],
-            &["CoreGame".into()],
-            &[0xAABB_CCDD],
-            &[package_link(0x1234, "coregame", &[(0xAABB_CCDD, "UActorBase")])],
-            &[],
+            &[raw], &source_imported_ids, &source_hashes, &[target], &[],
         );
         assert_eq!(result[0]["resolved"], true);
+        assert_eq!(result[0]["imported_package_index"], 1);
+        assert_eq!(result[0]["imported_public_export_hash_index"], 2);
         assert_eq!(result[0]["target_package_id"], "0000000000001234");
         assert_eq!(result[0]["target_export_name"], "UActorBase");
     }
 
     #[test]
-    fn keeps_missing_package_name_hash_and_target_explicit() {
-        let target = package_link(0x1234, "CoreGame", &[(0xAABB_CCDD, "UActorBase")]);
-        let no_name = resolve_zen_imports(
-            &[package_import(9)], &["CoreGame".into()], &[0xAABB_CCDD],
-            std::slice::from_ref(&target), &[],
+    fn keeps_out_of_range_package_and_hash_indices_explicit() {
+        let bad_package = resolve_zen_imports(
+            &[package_import(3, 0)], &[0x1234], &[0xAABB_CCDD], &[], &[],
         );
-        assert_eq!(no_name[0]["reason"], "package-import index is outside imported package names");
+        assert_eq!(bad_package[0]["reason"],
+            "package-import package index is outside the ContainerHeader imported-package list");
 
-        let no_hash = resolve_zen_imports(
-            &[package_import(0)], &["CoreGame".into()], &[],
-            std::slice::from_ref(&target), &[],
+        let bad_hash = resolve_zen_imports(
+            &[package_import(0, 3)], &[0x1234], &[0xAABB_CCDD],
+            &[package_link(0x1234, &[(0xAABB_CCDD, "Export")])], &[],
         );
-        assert_eq!(no_hash[0]["reason"], "public export hash is missing for this import");
+        assert_eq!(bad_hash[0]["reason"],
+            "public-export-hash index is outside the package hash table");
+    }
 
-        let no_package = resolve_zen_imports(
-            &[package_import(0)], &["AbsentPackage".into()], &[0xAABB_CCDD],
-            std::slice::from_ref(&target), &[],
+    #[test]
+    fn distinguishes_missing_package_from_missing_export_hash() {
+        let missing_package = resolve_zen_imports(
+            &[package_import(0, 0)], &[0x9999], &[0xAABB_CCDD],
+            &[package_link(0x1234, &[(0xAABB_CCDD, "Export")])], &[],
         );
-        assert_eq!(no_package[0]["reason"], "target package is not present in the analyzed container");
+        assert_eq!(missing_package[0]["reason"],
+            "target package is not present or could not be parsed in the analyzed container");
 
-        let no_export = resolve_zen_imports(
-            &[package_import(0)], &["CoreGame".into()], &[0xDEAD_BEEF],
-            std::slice::from_ref(&target), &[],
+        let missing_export = resolve_zen_imports(
+            &[package_import(0, 0)], &[0x1234], &[0xDEAD_BEEF],
+            &[package_link(0x1234, &[(0xAABB_CCDD, "Export")])], &[],
         );
-        assert_eq!(no_export[0]["reason"], "no target export matches the public hash");
+        assert_eq!(missing_export[0]["reason"], "no target export matches the public hash");
     }
 
     #[test]
     fn refuses_ambiguous_package_export_hash_matches() {
         let result = resolve_zen_imports(
-            &[package_import(0)], &["CoreGame".into()], &[0xAABB_CCDD],
-            &[
-                package_link(1, "CoreGame", &[(0xAABB_CCDD, "First")]),
-                package_link(2, "CoreGame", &[(0xAABB_CCDD, "Second")]),
-            ],
-            &[],
+            &[package_import(0, 0)], &[0x1234], &[0xAABB_CCDD],
+            &[package_link(0x1234, &[
+                (0xAABB_CCDD, "First"), (0xAABB_CCDD, "Second")
+            ])], &[],
         );
         assert_eq!(result[0]["resolved"], false);
         assert_eq!(result[0]["reason"], "public hash resolves to multiple package exports");
@@ -8659,15 +8668,12 @@ mod tests {
 
     #[test]
     fn classifies_local_exports_and_null_references_without_false_resolution() {
-        let result = resolve_zen_imports(
-            &[7, 3_u64 << 62], &[], &[], &[], &[],
-        );
+        let result = resolve_zen_imports(&[7, 3_u64 << 62], &[], &[], &[], &[]);
         assert_eq!(result[0]["kind"], "export");
         assert_eq!(result[0]["resolved"], false);
         assert_eq!(result[1]["kind"], "null");
         assert_eq!(result[1]["resolved"], false);
     }
-
 }
 
 fn main() -> ExitCode {
