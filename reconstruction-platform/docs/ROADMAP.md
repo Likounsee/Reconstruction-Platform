@@ -197,7 +197,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 
 - [x] Parse bounded IoStore TOC versions 1–9, including chunk IDs, chunk locations, compression blocks, method names, signature/directory-index boundaries, chunk metadata and UCAS partition mapping.
 - [x] Validate chunk-to-block ranges and block-to-partition payload bounds; report missing UCAS partitions without pretending the data is readable.
-- [ ] Decode the IoStore directory index into filenames and package paths.
+- [x] Decode unencrypted IoStore directory indexes: FString mount point/string pool, directory/file tables, validated linked traversal, path-to-chunk-slot and `FIoChunkId` resolution; encrypted indexes remain opaque until explicit user-key support.
 - [ ] Validate against legal real-world TOC/UCAS fixtures from multiple Unreal Engine versions and game-specific variants.
 - [ ] Add supported AES key-input handling only for user-provided keys; never bypass container protection.
 - [ ] Add per-block decompression and chunk reconstruction after real-container validation.

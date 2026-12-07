@@ -35,10 +35,26 @@ pub struct IoStoreTocReport {
     pub indexed: bool, pub on_demand: bool, pub partition_count: u32, pub partition_size: u64,
     pub compression_methods: Vec<String>, pub chunks: Vec<IoStoreChunkId>,
     pub chunk_locations: Vec<IoStoreChunkLocation>, pub compression_blocks: Vec<IoStoreCompressionBlock>,
-    pub directory_index_size: u32, pub chunk_metadata_present: bool,
+    pub directory_index_size: u32, pub directory_index: Option<IoStoreDirectoryIndex>, pub chunk_metadata_present: bool,
     pub chunk_metadata_record_size: Option<u32>, pub on_demand_metadata_present: bool,
     pub ucas_partitions: Vec<IoStorePartition>, pub warnings: Vec<String>, pub trailing_bytes: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IoStoreDirectoryEntry { pub name: u32, pub first_child_entry: u32, pub next_sibling_entry: u32, pub first_file_entry: u32 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IoStoreFileEntry { pub name: u32, pub next_file_entry: u32, pub user_data: u32 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IoStoreIndexedFile { pub path: String, pub chunk_index: u32, pub chunk_id: IoStoreChunkId }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IoStoreDirectoryIndex {
+    pub mount_point: String,
+    pub directories: Vec<IoStoreDirectoryEntry>,
+    pub files: Vec<IoStoreFileEntry>,
+    pub string_table: Vec<String>,
+    pub resolved_files: Vec<IoStoreIndexedFile>,
+}
+
 fn invalid(reason: impl Into<String>) -> FormatError {
     FormatError::InvalidHeader { format: "Unreal IoStore TOC", reason: reason.into() }
 }
@@ -76,6 +92,130 @@ fn partition_path(toc_path:&Path,index:u32)->PathBuf{
     toc_path.with_file_name(format!("{stem}_s{index}.ucas"))
 }
 
+
+const INVALID_INDEX: u32 = u32::MAX;
+const MAX_DIRECTORY_ENTRIES: u32 = 1_000_000;
+const MAX_FILE_ENTRIES: u32 = 1_000_000;
+const MAX_STRING_ENTRIES: u32 = 2_000_000;
+const MAX_FSTRING_BYTES: usize = 1024 * 1024;
+fn read_iostore_fstring(c: &mut Cursor<'_>) -> Result<String, FormatError> {
+    let raw_len = c.u32_le()? as i32;
+    if raw_len == 0 { return Ok(String::new()); }
+    let byte_len = if raw_len > 0 {
+        usize::try_from(raw_len).map_err(|_| invalid("FString length overflows"))?
+    } else {
+        usize::try_from(raw_len.checked_neg().ok_or_else(|| invalid("FString length overflows"))?)
+            .map_err(|_| invalid("FString length overflows"))?
+            .checked_mul(2).ok_or_else(|| invalid("FString length overflows"))?
+    };
+    if byte_len == 0 || byte_len > MAX_FSTRING_BYTES { return Err(invalid("FString exceeds 1 MiB limit")); }
+    let bytes = c.take(byte_len)?;
+    if raw_len > 0 {
+        if bytes.last() != Some(&0) { return Err(invalid("UTF-8 FString is missing its terminator")); }
+        let value = std::str::from_utf8(&bytes[..bytes.len()-1]).map_err(|_| invalid("FString is not valid UTF-8"))?;
+        if value.contains('\0') { return Err(invalid("FString contains an embedded NUL")); }
+        Ok(value.to_owned())
+    } else {
+        if bytes.len() < 2 || bytes[bytes.len()-2..] != [0,0] { return Err(invalid("UTF-16 FString is missing its terminator")); }
+        let units: Vec<u16> = bytes[..bytes.len()-2].chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let value = String::from_utf16(&units).map_err(|_| invalid("FString contains invalid UTF-16"))?;
+        if value.contains('\0') { return Err(invalid("FString contains an embedded NUL")); }
+        Ok(value)
+    }
+}
+fn read_index_count(c: &mut Cursor<'_>, cap: u32, label: &str) -> Result<u32, FormatError> {
+    let count = c.u32_le()? as i32;
+    if count < 0 || count as u32 > cap { return Err(invalid(format!("{label} count is negative or exceeds its limit"))); }
+    Ok(count as u32)
+}
+fn parse_iostore_directory_index(bytes: &[u8], chunks: &[IoStoreChunkId]) -> Result<IoStoreDirectoryIndex, FormatError> {
+    let mut c = Cursor::new(bytes);
+    let raw_mount = read_iostore_fstring(&mut c)?;
+    let mount = if let Some(rest) = raw_mount.strip_prefix("../../..") { rest } else { "" };
+    let mount = mount.trim_start_matches('/');
+    if mount.is_empty() || raw_mount.contains('\\') || raw_mount.contains('\0') {
+        return Err(invalid("directory index mount point is invalid"));
+    }
+    let mount_point = mount.to_owned();
+    if mount_point.len() > 4096 { return Err(invalid("mount point exceeds 4096 bytes")); }
+
+    let dir_count = read_index_count(&mut c, MAX_DIRECTORY_ENTRIES, "directory entry")?;
+    let dir_bytes = (dir_count as usize).checked_mul(16).ok_or_else(|| invalid("directory entry size overflows"))?;
+    if dir_bytes > c.remaining() { return Err(invalid("directory entry array is truncated")); }
+    let mut directories = Vec::with_capacity(dir_count as usize);
+    for _ in 0..dir_count {
+        directories.push(IoStoreDirectoryEntry { name:c.u32_le()?, first_child_entry:c.u32_le()?, next_sibling_entry:c.u32_le()?, first_file_entry:c.u32_le()? });
+    }
+    let file_count = read_index_count(&mut c, MAX_FILE_ENTRIES, "file entry")?;
+    let file_bytes = (file_count as usize).checked_mul(12).ok_or_else(|| invalid("file entry size overflows"))?;
+    if file_bytes > c.remaining() { return Err(invalid("file entry array is truncated")); }
+    let mut files = Vec::with_capacity(file_count as usize);
+    for _ in 0..file_count {
+        files.push(IoStoreFileEntry { name:c.u32_le()?, next_file_entry:c.u32_le()?, user_data:c.u32_le()? });
+    }
+    let string_count = read_index_count(&mut c, MAX_STRING_ENTRIES, "string table")?;
+    if string_count as usize > c.remaining()/4 { return Err(invalid("string table count cannot fit in remaining directory index")); }
+    let mut string_table = Vec::with_capacity(string_count as usize);
+    for _ in 0..string_count { string_table.push(read_iostore_fstring(&mut c)?); }
+    if c.remaining()!=0 { return Err(invalid(format!("directory index has {} trailing bytes",c.remaining()))); }
+    if directories.is_empty() { return Err(invalid("directory index has no root entry")); }
+    for (i,d) in directories.iter().enumerate() {
+        if d.name != INVALID_INDEX && d.name >= string_count { return Err(invalid(format!("directory {i} has an invalid name index"))); }
+        for (v,limit,label) in [(d.first_child_entry,dir_count,"child"),(d.next_sibling_entry,dir_count,"sibling"),(d.first_file_entry,file_count,"first file")] {
+            if v != INVALID_INDEX && v >= limit { return Err(invalid(format!("directory {i} has an out-of-range {label} link"))); }
+        }
+    }
+    for (i,f) in files.iter().enumerate() {
+        if f.name == INVALID_INDEX || f.name >= string_count { return Err(invalid(format!("file {i} has an invalid name index"))); }
+        if f.next_file_entry != INVALID_INDEX && f.next_file_entry >= file_count { return Err(invalid(format!("file {i} has an out-of-range next-file link"))); }
+        if f.user_data as usize >= chunks.len() { return Err(invalid(format!("file {i} references a missing chunk slot"))); }
+    }
+    for (i,name) in string_table.iter().enumerate() {
+        if name.is_empty() || name=="." || name==".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
+            return Err(invalid(format!("string-table entry {i} is not a safe path component")));
+        }
+    }
+    let mut resolved_files = Vec::with_capacity(files.len());
+    let mut seen_dirs = vec![false; directories.len()];
+    let mut seen_files = vec![false; files.len()];
+    let mut stack = vec![(0_u32, mount_point.clone())];
+    while let Some((dir_idx, parent_path)) = stack.pop() {
+        let d = directories.get(dir_idx as usize).ok_or_else(|| invalid("directory traversal escaped its table"))?;
+        if std::mem::replace(&mut seen_dirs[dir_idx as usize], true) { return Err(invalid("directory index contains a cycle or shared directory node")); }
+        let current_path = if d.name == INVALID_INDEX { parent_path } else {
+            let name=&string_table[d.name as usize];
+            if parent_path.is_empty() { name.clone() } else { format!("{parent_path}/{name}") }
+        };
+        let mut file_idx=d.first_file_entry;
+        while file_idx != INVALID_INDEX {
+            let f=&files[file_idx as usize];
+            if std::mem::replace(&mut seen_files[file_idx as usize],true) { return Err(invalid("directory index contains a file-list cycle or duplicate link")); }
+            let name=&string_table[f.name as usize];
+            let path=if current_path.is_empty(){name.clone()}else{format!("{current_path}/{name}")};
+            resolved_files.push(IoStoreIndexedFile{path,chunk_index:f.user_data,chunk_id:chunks[f.user_data as usize].clone()});
+            file_idx=f.next_file_entry;
+        }
+        let mut children=Vec::new();
+        let mut sibling_seen=std::collections::HashSet::new();
+        let mut child=d.first_child_entry;
+        while child!=INVALID_INDEX {
+            if !sibling_seen.insert(child) { return Err(invalid("directory sibling chain contains a cycle")); }
+            children.push(child);
+            child=directories[child as usize].next_sibling_entry;
+        }
+        for child in children.into_iter().rev(){stack.push((child,current_path.clone()));}
+    }
+    if seen_dirs.iter().any(|v| !v) || seen_files.iter().any(|v| !v) {
+        return Err(invalid("directory index contains unreachable directory or file entries"));
+    }
+    resolved_files.sort_by(|a,b|a.path.cmp(&b.path));
+    for pair in resolved_files.windows(2) {
+        if pair[0].path.eq_ignore_ascii_case(&pair[1].path) { return Err(invalid("directory index contains duplicate or case-colliding paths")); }
+    }
+    Ok(IoStoreDirectoryIndex{mount_point:mount_point,directories,files,string_table,resolved_files})
+}
+
 /// Inspect a .utoc and validate its chunk/block map against matching .ucas partitions.
 /// Supports TOC versions 1–9. Newer encryption-layout variants are rejected explicitly.
 pub fn inspect_unreal_iostore_toc(path:impl AsRef<Path>)->Result<IoStoreTocReport,FormatError>{
@@ -104,7 +244,7 @@ pub fn inspect_unreal_iostore_toc(path:impl AsRef<Path>)->Result<IoStoreTocRepor
     if directory_size>MAX_DIRECTORY_INDEX_BYTES{return Err(invalid("directory index exceeds 64 MiB limit"));}
     if perfect_hash_count>MAX_HASH_SEEDS||overflow_count>MAX_CHUNKS{return Err(invalid("perfect-hash metadata count exceeds limits"));}
     let indexed=flags&8!=0; let encrypted=flags&2!=0; let signed=flags&4!=0; let on_demand=flags&16!=0;
-    if indexed&&(version<2||directory_size==0){return Err(invalid("Indexed flag requires TOC v2+ and a non-empty directory index"));}
+    if indexed&&version<2{return Err(invalid("Indexed flag requires TOC v2+"));}
     if !indexed&&directory_size!=0{return Err(invalid("directory index size is non-zero without Indexed flag"));}
     let partition_count=if version>=3{partition_count_raw}else{1};
     let partition_size=if version>=3{partition_size_raw}else{u64::MAX};
@@ -142,7 +282,7 @@ pub fn inspect_unreal_iostore_toc(path:impl AsRef<Path>)->Result<IoStoreTocRepor
             .ok_or_else(||invalid("signature section size overflows"))?;
         c.take(size)?;
     }
-    if indexed{c.take(directory_size as usize)?;}
+    let directory_index_bytes = if indexed && directory_size > 0 { Some(c.take(directory_size as usize)?.to_vec()) } else { None };
     let metadata_record_size=if version>=8{24_usize}else{33_usize};
     let on_demand_bytes=if version==6&&on_demand{
         (chunk_count as usize).checked_add(block_count as usize).and_then(|n|n.checked_mul(20))
@@ -162,7 +302,10 @@ pub fn inspect_unreal_iostore_toc(path:impl AsRef<Path>)->Result<IoStoreTocRepor
     let mut warnings=Vec::new();
     if encrypted{warnings.push("Container is encrypted; payload decryption is not attempted".into());}
     if signed{warnings.push("Container signatures are present; signature verification is not implemented".into());}
-    if indexed{warnings.push("Directory index is bounded and skipped; filename tree decoding is not implemented".into());}
+    let directory_index = if let Some(raw) = directory_index_bytes.as_deref() {
+        if encrypted { warnings.push("Directory index is encrypted; provide a trusted key to enable filename decoding".into()); None }
+        else { Some(parse_iostore_directory_index(raw, &chunks)?) }
+    } else { None };
     if !metadata_present{warnings.push("Per-chunk metadata records are absent".into());}
     if ucas_partitions.iter().any(|p|!p.exists){warnings.push("One or more matching UCAS partitions are missing".into());}
 
@@ -200,7 +343,7 @@ pub fn inspect_unreal_iostore_toc(path:impl AsRef<Path>)->Result<IoStoreTocRepor
         compression_block_entry_size:block_entry_size,compression_block_size:block_size,container_id,
         encryption_key_guid:guid.iter().map(|b|format!("{b:02x}")).collect(),container_flags:flags,
         encrypted,signed,indexed,on_demand,partition_count,partition_size,compression_methods:methods,
-        chunks,chunk_locations,compression_blocks:blocks,directory_index_size:directory_size,
+        chunks,chunk_locations,compression_blocks:blocks,directory_index_size:directory_size,directory_index,
         chunk_metadata_present:metadata_present,chunk_metadata_record_size:if metadata_present{Some(metadata_record_size as u32)}else{None},
         on_demand_metadata_present:on_demand_bytes>0,ucas_partitions,warnings,trailing_bytes})
 }
@@ -233,6 +376,35 @@ mod tests{
         assert_eq!(r.compression_blocks[0].compressed_size,1024);assert_eq!(r.compression_blocks[0].uncompressed_size,4096);
         assert_eq!(r.compression_blocks[0].partition_index,0);fs::remove_file(path).unwrap();
     }
+
+    fn minimal_directory_index()->Vec<u8>{
+        let mut b=Vec::new();
+        b.extend_from_slice(&23_i32.to_le_bytes());b.extend_from_slice(b"../../../Demo/Content/\0");
+        b.extend_from_slice(&2_i32.to_le_bytes());
+        for v in [u32::MAX,1,u32::MAX,u32::MAX, 0,u32::MAX,u32::MAX,0] { b.extend_from_slice(&v.to_le_bytes()); }
+        b.extend_from_slice(&1_i32.to_le_bytes());
+        for v in [1,u32::MAX,0] { b.extend_from_slice(&v.to_le_bytes()); }
+        b.extend_from_slice(&2_i32.to_le_bytes());
+        for value in ["Game","Foo.uasset"] { b.extend_from_slice(&((value.len()+1) as i32).to_le_bytes());b.extend_from_slice(value.as_bytes());b.push(0); }
+        b
+    }
+    #[test]
+    fn decodes_iostore_directory_index_and_resolves_chunk_path(){
+        let mut toc=minimal_v3_toc();
+        let dir=minimal_directory_index();
+        toc[48..52].copy_from_slice(&(dir.len() as u32).to_le_bytes());
+        toc[80]=8;
+        toc.splice(144..144,&dir);
+        let path=temp_file(&toc);
+        let report=inspect_unreal_iostore_toc(&path).unwrap();
+        let index=report.directory_index.unwrap();
+        assert_eq!(index.mount_point,"Demo/Content");
+        assert_eq!(index.resolved_files.len(),1);
+        assert_eq!(index.resolved_files[0].path,"Demo/Content/Game/Foo.uasset");
+        assert_eq!(index.resolved_files[0].chunk_index,0);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn rejects_invalid_iostore_magic_and_unsupported_encryption_layout_version(){
         let mut b=minimal_v3_toc();b[0]=0;let p=temp_file(&b);
