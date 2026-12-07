@@ -3668,7 +3668,7 @@ fn materialize_unity_nested_prefab_overlays(
     ) -> bool {
         let reference_key = |reference: &serde_json::Value| -> Option<(String, i64)> {
             Some((
-                reference["file_path"].as_str()?.replace('\\\\', "/").trim_start_matches("./").to_ascii_lowercase(),
+                reference["file_path"].as_str()?.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(),
                 reference["path_id"].as_i64()?,
             ))
         };
