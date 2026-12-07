@@ -403,16 +403,16 @@ fn build_dependency_load_order(
     }
 
     for edge in edges {
-        let Some(source_command) = match edge.source_command_type.as_str() {
-            "create" => Some(0_usize),
-            "serialize" => Some(1_usize),
-            _ => None,
-        } else { continue };
-        let Some(dependency_command) = match edge.dependency_command_type.as_str() {
-            "create" => Some(0_usize),
-            "serialize" => Some(1_usize),
-            _ => None,
-        } else { continue };
+        let source_command = match edge.source_command_type.as_str() {
+            "create" => 0_usize,
+            "serialize" => 1_usize,
+            _ => continue,
+        };
+        let dependency_command = match edge.dependency_command_type.as_str() {
+            "create" => 0_usize,
+            "serialize" => 1_usize,
+            _ => continue,
+        };
         let source_export = edge.source_export_index as usize;
         if source_export >= total_exports as usize { continue; }
         let target_export = match (edge.target_kind.as_str(), edge.target_index) {
