@@ -400,6 +400,8 @@ fn analyze_unreal_iostore(
                         "export_bundle_entry_count": summary.export_bundle_entry_count,
                         "dependency_bundle_header_count": summary.dependency_bundle_header_count,
                         "dependency_entry_count": summary.dependency_entry_count,
+                        "versioning_info": summary.versioning_info,
+                        "imported_public_export_hashes": summary.imported_public_export_hashes,
                         "warnings": summary.warnings,
                         "unresolved_container_imports": unresolved_imports,
                     })

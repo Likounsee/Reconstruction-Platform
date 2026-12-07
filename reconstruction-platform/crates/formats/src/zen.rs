@@ -11,6 +11,7 @@ const EXPORT_ENTRY_SIZE: usize = 72;
 const EXPORT_BUNDLE_ENTRY_SIZE: usize = 8;
 const DEPENDENCY_BUNDLE_HEADER_SIZE: usize = 20;
 const DEPENDENCY_ENTRY_SIZE: usize = 4;
+const MAX_CUSTOM_VERSIONS: usize = 65_536;
 
 fn invalid(reason: impl Into<String>) -> FormatError {
     FormatError::InvalidHeader { format: "Unreal Zen package", reason: reason.into() }
@@ -62,9 +63,28 @@ pub struct ZenDependencyBundleHeader {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenCustomVersion {
+    /// FGuid serialized bytes, preserved in on-disk byte order.
+    pub guid: [u8; 16],
+    pub version: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenPackageVersioningInfo {
+    /// EZenPackageVersion raw value. Unknown future values are retained.
+    pub zen_version: u32,
+    pub package_file_version_ue4: i32,
+    pub package_file_version_ue5: i32,
+    pub licensee_version: i32,
+    pub custom_versions: Vec<ZenCustomVersion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZenPackageSummaryReport {
     pub container_header_version: u32,
     pub has_versioning_info: bool,
+    pub versioning_info: Option<ZenPackageVersioningInfo>,
+    pub imported_public_export_hashes: Vec<u64>,
     pub header_size: u32,
     pub name_raw: u64,
     pub source_name_raw: Option<u64>,
@@ -165,6 +185,42 @@ pub fn inspect_unreal_zen_package_summary(
         Some(size)
     } else { None };
     let summary_size = c.pos;
+    let versioning_info = if has_versioning_info {
+        let zen_version = c.u32()?;
+        let package_file_version_ue4 = c.i32()?;
+        let package_file_version_ue5 = c.i32()?;
+        let licensee_version = c.i32()?;
+        let custom_count_raw = c.i32()?;
+        let custom_count = usize::try_from(custom_count_raw)
+            .map_err(|_| invalid("custom-version count is negative"))?;
+        if custom_count > MAX_CUSTOM_VERSIONS {
+            return Err(invalid(format!("custom-version count {custom_count} exceeds the safety limit")));
+        }
+        let custom_bytes = custom_count.checked_mul(20)
+            .ok_or_else(|| invalid("custom-version byte size overflows"))?;
+        if c.pos.checked_add(custom_bytes).is_none_or(|end| end > bytes.len()) {
+            return Err(invalid("custom-version table exceeds the package"));
+        }
+        let mut custom_versions = Vec::with_capacity(custom_count);
+        for _ in 0..custom_count {
+            let guid: [u8; 16] = c.take(16)?.try_into()
+                .map_err(|_| invalid("invalid custom-version GUID"))?;
+            let version = c.i32()?;
+            custom_versions.push(ZenCustomVersion { guid, version });
+        }
+        Some(ZenPackageVersioningInfo {
+            zen_version,
+            package_file_version_ue4,
+            package_file_version_ue5,
+            licensee_version,
+            custom_versions,
+        })
+    } else {
+        None
+    };
+    if c.pos > header_size as usize || header_size as usize > bytes.len() {
+        return Err(invalid("versioning information extends beyond the declared package header"));
+    }
     if graph_data_size_raw.is_some_and(|size| size < 0) { return Err(invalid("legacy graph-data size is negative")); }
     if container_header_version <= 0 {
         let graph_offset = graph_data_offset_raw.ok_or_else(|| invalid("legacy graph-data offset is missing"))?;
@@ -194,6 +250,25 @@ pub fn inspect_unreal_zen_package_summary(
         }
     }
     let import_map_offset = checked_offset(import_map_offset_raw, "import-map offset", bytes.len())?;
+    let imported_public_export_hashes = if let Some(offset) = imported_hashes_offset {
+        let start = checked_offset(offset, "imported public-export hashes offset", bytes.len())?;
+        if start < summary_size || start > import_map_offset {
+            return Err(invalid("imported public-export hashes overlap the summary or import map"));
+        }
+        let byte_len = import_map_offset - start;
+        if byte_len % 8 != 0 {
+            return Err(invalid("imported public-export hash table is not aligned to 8 bytes"));
+        }
+        let count = byte_len / 8;
+        if count > MAX_TABLE_ENTRIES as usize {
+            return Err(invalid("imported public-export hash count exceeds the safety limit"));
+        }
+        bytes[start..import_map_offset].chunks_exact(8)
+            .map(|record| u64::from_le_bytes(record.try_into().expect("fixed-width chunk")))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let export_map_offset = checked_offset(export_map_offset_raw, "export-map offset", bytes.len())?;
     let export_bundle_entries_offset = checked_offset(export_bundle_entries_offset_raw, "export-bundle offset", bytes.len())?;
     if import_map_offset < summary_size || (header_size as usize) > bytes.len() || (header_size as usize) < export_bundle_entries_offset {
@@ -293,12 +368,12 @@ pub fn inspect_unreal_zen_package_summary(
         } else { (0, Vec::new(), 0, Vec::new()) };
 
     let mut warnings = Vec::new();
-    if has_versioning_info { warnings.push("Versioning information follows the summary; it is not decoded by this inspection pass".into()); }
+    if versioning_info.as_ref().is_some_and(|info| info.zen_version > 3) { warnings.push("Zen package version is newer than the currently known enum values; raw value was preserved".into()); }
     if container_header_version >= 5 { warnings.push("UE 5.6 cell import/export map offsets follow versioning information and are not decoded by this summary-only pass".into()); }
     if container_header_version < 3 { warnings.push("Legacy graph-data records are not decoded; only the summary and package maps are inspected".into()); }
 
     Ok(ZenPackageSummaryReport {
-        container_header_version, has_versioning_info, header_size, name_raw, source_name_raw,
+        container_header_version, has_versioning_info, versioning_info, imported_public_export_hashes, header_size, name_raw, source_name_raw,
         package_flags, cooked_header_size,
         imported_public_export_hashes_offset: imported_hashes_offset.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
         name_map_names_offset: name_map_names_offset.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
@@ -355,6 +430,57 @@ mod tests {
         assert_eq!(report.exports[0].object_name_raw, 0x22);
         assert_eq!(report.export_bundle_entry_count, 1);
         assert_eq!(report.dependency_bundle_header_count, 1);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parses_zen_versioning_info_and_imported_public_export_hashes() {
+        let mut b = Vec::new();
+        // UE5 ContainerHeader v3 summary (52 bytes).
+        put_u32(&mut b, 1); put_u32(&mut b, 156); put_u64(&mut b, 0x1122);
+        put_u32(&mut b, 0); put_u32(&mut b, 64); put_i32(&mut b, 112);
+        put_i32(&mut b, 128); put_i32(&mut b, 136); put_i32(&mut b, 136);
+        put_i32(&mut b, 136); put_i32(&mut b, 156); put_i32(&mut b, 156);
+        assert_eq!(b.len(), 52);
+        put_u32(&mut b, 3); put_i32(&mut b, 522); put_i32(&mut b, 1008);
+        put_i32(&mut b, 7); put_i32(&mut b, 1);
+        b.extend_from_slice(&[0x11; 16]); put_i32(&mut b, 42);
+        b.resize(112, 0);
+        put_u64(&mut b, 0x0102_0304_0506_0708);
+        put_u64(&mut b, 0x1112_1314_1516_1718);
+        put_u64(&mut b, 0xAABBCCDD);
+        put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); }
+        assert_eq!(b.len(), 156);
+        b.resize(176, 0);
+        let path = temp_file(&b);
+        let report = inspect_unreal_zen_package_summary(&path, 3).unwrap();
+        let versioning = report.versioning_info.unwrap();
+        assert_eq!(versioning.zen_version, 3);
+        assert_eq!(versioning.package_file_version_ue4, 522);
+        assert_eq!(versioning.package_file_version_ue5, 1008);
+        assert_eq!(versioning.licensee_version, 7);
+        assert_eq!(versioning.custom_versions.len(), 1);
+        assert_eq!(versioning.custom_versions[0].guid, [0x11; 16]);
+        assert_eq!(versioning.custom_versions[0].version, 42);
+        assert_eq!(report.imported_public_export_hashes, vec![
+            0x0102_0304_0506_0708, 0x1112_1314_1516_1718
+        ]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_truncated_zen_custom_version_records() {
+        let mut b = Vec::new();
+        put_u32(&mut b, 1); put_u32(&mut b, 128); put_u64(&mut b, 0);
+        put_u32(&mut b, 0); put_u32(&mut b, 64); put_i32(&mut b, 0);
+        put_i32(&mut b, 64); put_i32(&mut b, 64); put_i32(&mut b, 64);
+        put_i32(&mut b, 64); put_i32(&mut b, 64); put_i32(&mut b, 64);
+        put_u32(&mut b, 3); put_i32(&mut b, 522); put_i32(&mut b, 1008);
+        put_i32(&mut b, 0); put_i32(&mut b, 1);
+        b.extend_from_slice(&[0xAA; 8]);
+        b.resize(80, 0);
+        let path = temp_file(&b);
+        assert!(inspect_unreal_zen_package_summary(&path, 3).is_err());
         fs::remove_file(path).unwrap();
     }
 

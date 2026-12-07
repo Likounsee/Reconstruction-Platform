@@ -204,6 +204,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [ ] Validate chunk extraction against legal real-world TOC/UCAS fixtures from multiple Unreal Engine versions and game-specific variants.
 - [x] Parse bounded Zen package summaries and validate import/export maps, export bundle entries, dependency bundle headers and dependency references when the package chunk has already been extracted; mapped names remain raw until the name maps/global data are decoded.
 - [x] Decode already extracted UE 5.3–5.6 IoStore ContainerHeader chunks: package IDs/store records, imported package IDs, shader hashes, optional-segment entries, redirect name map, localized packages, redirects and soft-package references; legacy header versions remain unsupported.
-- [ ] Decode Zen versioning information, local/global name maps and mapped names; then resolve import/export object identities and package relationships.
+- [x] Decode `FZenPackageVersioningInfo` (Zen/UE4/UE5/licensee versions and bounded custom-version GUID records) and imported public-export hash arrays.
+- [ ] Decode local/global Name Maps and `FMappedName`; then resolve import/export object identities and package relationships.
 - [x] Add an automatic UE5 IoStore pass: locate/extract ContainerHeader type 6, validate container identity, resolve base package IDs to ExportBundleData type 1 chunks, extract packages, run Zen summary parsing and emit a bounded JSON dependency manifest. UE4 type 10 and optional segments are explicitly reported as unsupported in this first pass.
 - [ ] Decode Zen versioning information, local/global name maps and mapped names; then resolve import/export object identities and package relationships.
