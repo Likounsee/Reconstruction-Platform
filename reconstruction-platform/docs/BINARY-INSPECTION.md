@@ -28,10 +28,14 @@ Le rapport `analyze` distingue désormais `engines` (familles détectées) de `c
 
 ## Unreal PAK
 
-La commande `inspect-unreal-pak` recherche le footer dans les derniers 1 Mio et valide les champs communs (magic, version 1–11, offset/taille de l’index et SHA-1), ainsi que le drapeau d’index chiffré (v4+) et le GUID de clé (v7+). Les footers ambigus sont refusés. `inspect-unreal-pak-index` décode le format d’index plat non chiffré v1–v7 : FString ANSI/UTF-16, entrées, offsets, tailles, timestamps v1, SHA-1 par entrée, blocs de compression, flags chiffré/supprimé et offsets de blocs absolus (v3–v4) ou relatifs (v5–v7). Le SHA-1 de l’index est recalculé et vérifié avant tout parsing. Les entrées chiffrées sont signalées mais jamais déchiffrées. Les index chiffrés et les formats v8+ (compression par FName, index gelé et index encodé v10+) sont refusés explicitement. Aucun contenu n’est encore extrait ; ce n’est pas une prise en charge complète des PAK.
+La commande `inspect-unreal-pak` recherche le footer dans les derniers 1 Mio et valide les champs communs (magic, version 1–11, offset/taille de l’index et SHA-1), ainsi que le drapeau d’index chiffré (v4+) et le GUID de clé (v7+). Les footers ambigus sont refusés. `inspect-unreal-pak-index` décode le format d’index plat non chiffré v1–v7 : FString ANSI/UTF-16, entrées, offsets, tailles, timestamps v1, SHA-1 par entrée, blocs de compression, flags chiffré/supprimé et offsets de blocs absolus (v3–v4) ou relatifs (v5–v7). Le SHA-1 de l’index est recalculé et vérifié avant tout parsing. Les entrées chiffrées sont signalées mais jamais déchiffrées. Les index chiffrés et les formats v8+ (compression par FName, index gelé et index encodé v10+) sont refusés explicitement.
+
+`extract-unreal-pak` extrait uniquement les entrées stockées (CompressionMethodIndex=0) des PAK v1–v7. Avant de créer la destination, il valide tous les chemins, les collisions, les budgets de fichiers/octets et les headers FPakEntry locaux ; les offsets locaux doivent être nuls et leurs tailles, méthode, hash, flags et métadonnées doivent correspondre à l’index. Les octets extraits sont ensuite vérifiés par SHA-1. Le répertoire de destination doit être absent. En cas d’erreur pendant l’écriture ou de hash incorrect, le staging est supprimé. Les entrées compressées, chiffrées ou supprimées provoquent un refus de l’archive entière : elles ne sont ni ignorées ni partiellement exportées. Les codecs de compression, les index v8+ et IoStore ne sont pas encore pris en charge ; cela ne constitue donc pas une prise en charge complète des PAK.
 
 ```sh
 cargo run -p reconstruction-cli -- inspect-unreal-pak --path path/to/pakchunk0-Windows.pak
+cargo run -p reconstruction-cli -- inspect-unreal-pak-index --path path/to/pakchunk0-Windows.pak
+cargo run -p reconstruction-cli -- extract-unreal-pak --path path/to/pakchunk0-Windows.pak --output ./pak-extracted
 ```
 
 ## Identification multi-moteurs

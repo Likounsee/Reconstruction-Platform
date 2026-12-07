@@ -12,7 +12,6 @@ thiserror.workspace = true
 lz4_flex.workspace = true
 lzma-rust2.workspace = true
 md-5.workspace = true
-sha1.workspace = true
 
 [dev-dependencies]
 lzma-rust2 = { workspace = true, features = ["encoder"] }
