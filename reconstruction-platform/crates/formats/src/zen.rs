@@ -2,7 +2,7 @@
 //! The parser reads metadata tables only; it never deserializes UObject payloads.
 use crate::FormatError;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TABLE_ENTRIES: u32 = 4_000_000;
@@ -14,6 +14,7 @@ const DEPENDENCY_ENTRY_SIZE: usize = 4;
 const MAX_CUSTOM_VERSIONS: usize = 65_536;
 const MAX_ZEN_NAME_COUNT: usize = 1_000_000;
 const MAX_ZEN_NAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DEPENDENCY_GRAPH_NODES: usize = 1_000_000;
 
 fn invalid(reason: impl Into<String>) -> FormatError {
     FormatError::InvalidHeader { format: "Unreal Zen package", reason: reason.into() }
@@ -77,6 +78,18 @@ pub struct ZenDependencyEdge {
     pub target_raw_index: i32,
     pub target_package_object_kind: Option<String>,
     pub target_package_object_raw: Option<u64>,
+}
+
+/// Deterministic package-local order for Create/Serialize nodes. Node IDs encode
+/// (extended export index * 2) + command (0 = Create, 1 = Serialize).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenDependencyLoadOrder {
+    pub status: String,
+    pub total_node_count: u32,
+    pub ordered_node_ids: Vec<u32>,
+    pub blocked_node_ids: Vec<u32>,
+    pub external_package_dependency_count: u32,
+    pub script_import_dependency_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +162,7 @@ pub struct ZenPackageSummaryReport {
     pub dependency_entry_count: u32,
     pub dependency_entries_raw: Vec<i32>,
     pub dependency_edges: Vec<ZenDependencyEdge>,
+    pub dependency_load_order: ZenDependencyLoadOrder,
     pub imported_package_names: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -343,6 +357,99 @@ fn build_dependency_edges(
         return Err(invalid("dependency bundle entries contain unreferenced trailing records"));
     }
     Ok(edges)
+}
+
+
+fn build_dependency_load_order(
+    edges: &[ZenDependencyEdge],
+    export_count: u32,
+    cell_export_count: u32,
+) -> ZenDependencyLoadOrder {
+    let total_exports = export_count.saturating_add(cell_export_count);
+    let total_nodes = total_exports.saturating_mul(2);
+    let mut external_package_dependency_count = 0_u32;
+    let mut script_import_dependency_count = 0_u32;
+    for edge in edges {
+        match edge.target_package_object_kind.as_deref() {
+            Some("package_import") => external_package_dependency_count = external_package_dependency_count.saturating_add(1),
+            Some("script_import") => script_import_dependency_count = script_import_dependency_count.saturating_add(1),
+            _ => {}
+        }
+    }
+    if total_nodes as usize > MAX_DEPENDENCY_GRAPH_NODES {
+        return ZenDependencyLoadOrder {
+            status: "skipped_node_limit".into(),
+            total_node_count: total_nodes,
+            ordered_node_ids: Vec::new(),
+            blocked_node_ids: Vec::new(),
+            external_package_dependency_count,
+            script_import_dependency_count,
+        };
+    }
+
+    let node_count = total_nodes as usize;
+    let mut indegree = vec![0_u32; node_count];
+    let mut dependants = vec![Vec::<u32>::new(); node_count];
+    let mut add_dependency = |dependent: usize, prerequisite: usize| {
+        if dependent != prerequisite {
+            indegree[dependent] = indegree[dependent].saturating_add(1);
+            dependants[prerequisite].push(dependent as u32);
+        }
+    };
+
+    // Every export's Serialize command necessarily follows its Create command.
+    for export_index in 0..total_exports as usize {
+        add_dependency(export_index * 2 + 1, export_index * 2);
+    }
+
+    for edge in edges {
+        let Some(source_command) = match edge.source_command_type.as_str() {
+            "create" => Some(0_usize),
+            "serialize" => Some(1_usize),
+            _ => None,
+        } else { continue };
+        let Some(dependency_command) = match edge.dependency_command_type.as_str() {
+            "create" => Some(0_usize),
+            "serialize" => Some(1_usize),
+            _ => None,
+        } else { continue };
+        let source_export = edge.source_export_index as usize;
+        if source_export >= total_exports as usize { continue; }
+        let target_export = match (edge.target_kind.as_str(), edge.target_index) {
+            ("export", Some(index)) if index < export_count => Some(index as usize),
+            ("cell_export", Some(index)) if index < cell_export_count => Some(export_count as usize + index as usize),
+            _ => None,
+        };
+        let Some(target_export) = target_export else { continue };
+        let dependent = source_export * 2 + source_command;
+        let prerequisite = target_export * 2 + dependency_command;
+        add_dependency(dependent, prerequisite);
+    }
+
+    let mut ready = BTreeSet::new();
+    for (node_id, count) in indegree.iter().enumerate() {
+        if *count == 0 { ready.insert(node_id as u32); }
+    }
+    let mut ordered_node_ids = Vec::with_capacity(node_count);
+    while let Some(node_id) = ready.pop_first() {
+        ordered_node_ids.push(node_id);
+        for &dependent in &dependants[node_id as usize] {
+            let count = &mut indegree[dependent as usize];
+            *count -= 1;
+            if *count == 0 { ready.insert(dependent); }
+        }
+    }
+    let blocked_node_ids = indegree.iter().enumerate()
+        .filter_map(|(node_id, count)| (*count > 0).then_some(node_id as u32))
+        .collect::<Vec<_>>();
+    ZenDependencyLoadOrder {
+        status: if blocked_node_ids.is_empty() { "complete" } else { "cycle_detected" }.into(),
+        total_node_count: total_nodes,
+        ordered_node_ids,
+        blocked_node_ids,
+        external_package_dependency_count,
+        script_import_dependency_count,
+    }
 }
 
 /// Inspect an already extracted Zen package chunk. The version argument is the
@@ -704,6 +811,10 @@ pub fn inspect_unreal_zen_package_summary(
         Vec::new()
     };
 
+    let dependency_load_order = build_dependency_load_order(
+        &dependency_edges, export_count, cell_exports.len() as u32,
+    );
+
     let imported_package_names = if let Some(offset) = imported_package_names_offset {
         decode_imported_package_names(&bytes, offset as usize, header_size as usize)?
     } else {
@@ -734,7 +845,7 @@ pub fn inspect_unreal_zen_package_summary(
         imported_package_names_offset, summary_size: summary_size as u32, import_count, imports_raw,
         export_count, exports, export_bundle_entry_count, export_bundle_entries,
         dependency_bundle_header_count, dependency_bundle_headers, dependency_entry_count,
-        dependency_entries_raw, dependency_edges, imported_package_names, warnings,
+        dependency_entries_raw, dependency_edges, dependency_load_order, imported_package_names, warnings,
     })
 }
 
@@ -940,6 +1051,65 @@ mod tests {
         assert_eq!((edges[3].source_command_type.as_str(), edges[3].dependency_command_type.as_str()), ("serialize", "serialize"));
         assert_eq!(edges[3].target_kind, "cell_import");
         assert_eq!(edges[3].target_package_object_kind.as_deref(), Some("package_import"));
+    }
+
+    #[test]
+    fn computes_deterministic_create_serialize_load_order() {
+        let edges = vec![ZenDependencyEdge {
+            source_export_index: 0,
+            source_export_kind: "export".into(),
+            source_command_type: "create".into(),
+            dependency_command_type: "create".into(),
+            target_kind: "export".into(),
+            target_index: Some(1),
+            target_raw_index: 2,
+            target_package_object_kind: None,
+            target_package_object_raw: None,
+        }, ZenDependencyEdge {
+            source_export_index: 0,
+            source_export_kind: "export".into(),
+            source_command_type: "serialize".into(),
+            dependency_command_type: "create".into(),
+            target_kind: "import".into(),
+            target_index: Some(0),
+            target_raw_index: -1,
+            target_package_object_kind: Some("package_import".into()),
+            target_package_object_raw: Some((2_u64 << 62) | 9),
+        }];
+        let order = build_dependency_load_order(&edges, 2, 0);
+        assert_eq!(order.status, "complete");
+        assert_eq!(order.ordered_node_ids, vec![2, 0, 1, 3]);
+        assert_eq!(order.external_package_dependency_count, 1);
+    }
+
+    #[test]
+    fn reports_dependency_cycles_and_nodes_blocked_behind_them() {
+        let edges = vec![
+            ZenDependencyEdge {
+                source_export_index: 0, source_export_kind: "export".into(),
+                source_command_type: "create".into(), dependency_command_type: "create".into(),
+                target_kind: "export".into(), target_index: Some(1), target_raw_index: 2,
+                target_package_object_kind: None, target_package_object_raw: None,
+            },
+            ZenDependencyEdge {
+                source_export_index: 1, source_export_kind: "export".into(),
+                source_command_type: "create".into(), dependency_command_type: "create".into(),
+                target_kind: "export".into(), target_index: Some(0), target_raw_index: 1,
+                target_package_object_kind: None, target_package_object_raw: None,
+            },
+        ];
+        let order = build_dependency_load_order(&edges, 2, 0);
+        assert_eq!(order.status, "cycle_detected");
+        assert!(order.ordered_node_ids.is_empty());
+        assert_eq!(order.blocked_node_ids, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn skips_topological_order_above_bounded_node_budget() {
+        let order = build_dependency_load_order(&[], 500_001, 0);
+        assert_eq!(order.status, "skipped_node_limit");
+        assert_eq!(order.total_node_count, 1_000_002);
+        assert!(order.ordered_node_ids.is_empty());
     }
 
     #[test]

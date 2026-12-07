@@ -209,7 +209,8 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Decode imported package names and the UE5 self-contained global ScriptObjects chunk, including its global NameBatch, mapped names and raw global/outer/CDO object indices.
 - [x] Join UE5 ScriptImport indices to global ScriptObjects and resolve PackageImport references through the two packed FPackageImportReference indices, ContainerHeader imported package IDs and indexed public-export hashes; keep missing/ambiguous targets explicit.
 - [x] Materialize Zen dependency-bundle tables into typed per-export Create/Serialize edges, including regular and UE 5.6 Verse Cell imports/exports; validate contiguous entry ownership and combined FPackageIndex bounds.
-- [ ] Build deterministic topological load orders across Create/Serialize nodes, detect dependency cycles and resolve external package dependency targets across the analyzed container set.
+- [x] Build deterministic package-local topological load orders across Create/Serialize nodes, report cycle-blocked nodes, and count external PackageImport/ScriptImport dependencies under a one-million-node graph budget.
+- [ ] Resolve external package dependency targets across the analyzed container set, including Verse Cell import identity and cross-container references.
 - [ ] Support legacy separate-name ScriptObjects layouts, optional-segment/cross-container import resolution and validate identity joins against legal real-world UE5 package corpora.
 - [x] Add an automatic UE5 IoStore pass: locate/extract ContainerHeader type 6, validate container identity, resolve base package IDs to ExportBundleData type 1 chunks, extract packages, run Zen summary parsing and emit a bounded JSON dependency manifest. UE4 type 10 and optional segments are explicitly reported as unsupported in this first pass.
 - [ ] Resolve remaining cross-package object identities, legacy ScriptObjects layouts and UObject property serialization.
