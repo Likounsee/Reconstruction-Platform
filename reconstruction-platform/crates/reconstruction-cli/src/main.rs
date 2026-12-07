@@ -334,6 +334,7 @@ fn analyze_unreal_iostore(
     fs::create_dir(output_dir)?;
     let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let options = ExtractionOptions::default();
+        let mut global_script_objects_data: Vec<(u64, String)> = Vec::new();
         let mut global_script_objects_report = serde_json::json!({
             "available": false,
             "reason": "global.utoc was not found beside the selected container"
@@ -445,7 +446,6 @@ fn analyze_unreal_iostore(
         fs::create_dir(&packages_dir)?;
         let mut package_reports = Vec::with_capacity(planned.len());
         let mut parsed_package_links: Vec<(u64, Option<String>, Vec<u64>, Vec<String>, Vec<u64>, Vec<(u64, String)>)> = Vec::new();
-        let mut global_script_objects_data: Vec<(u64, String)> = Vec::new();
         let mut warnings = Vec::new();
         if !missing_chunks.is_empty() {
             warnings.push(format!("{} package IDs have no matching UE5 ExportBundleData chunk (type 1, index 0)", missing_chunks.len()));
