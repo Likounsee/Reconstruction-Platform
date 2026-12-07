@@ -120,6 +120,12 @@ The read-only IoStore inspector validates the fixed 144-byte TOC header and pars
 Commands:
 
 ```powershell
+cargo run -p reconstruction-cli -- inspect-unreal-container-header --path ".\\ContainerHeader.bin"
+```
+
+The ContainerHeader command parses an already extracted UE 5.3–5.6 ContainerHeader chunk. It validates the container ID, package-store records, imported package IDs, shader-map hashes, optional-segment package entries, redirect name map, localized package records, package redirects and soft-package references. It checks all serialized counts and relative array ranges. Redirect names are decoded from their bounded UTF-8/UTF-16 name batch. Earlier ContainerHeader versions (UE4/early UE5) are explicitly unsupported by this first pass.
+
+```powershell
 cargo run -p reconstruction-cli -- inspect-unreal-io-store --path "C:\Games\Example\Content\Paks\pakchunk0-Windows.utoc"
 cargo run -p reconstruction-cli -- inspect-unreal-zen-package --path ".\ExportBundleData.zen" --container-header-version 3
 ```

@@ -3,7 +3,7 @@ use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BIN
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, inspect_unreal_zen_package_summary, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
 use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -73,6 +73,11 @@ enum Command {
         /// EIoContainerHeaderVersion from the matching IoStore ContainerHeader (0–5).
         #[arg(long)]
         container_header_version: u32,
+    },
+    /// Inspect an already extracted Unreal IoStore ContainerHeader chunk (versions 3–5).
+    InspectUnrealContainerHeader {
+        #[arg(long)]
+        path: PathBuf,
     },
     /// Inspect a Unity SerializedFile header and metadata prefix.
     InspectUnitySerialized {
@@ -333,6 +338,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::InspectUnrealZenPackage { path, container_header_version } => {
             let report = inspect_unreal_zen_package_summary(path, container_header_version)?;
+            print_json(&report)?;
+        }
+        Command::InspectUnrealContainerHeader { path } => {
+            let report = inspect_unreal_iostore_container_header(path)?;
             print_json(&report)?;
         }
         Command::InspectUnitySerialized { path } => {

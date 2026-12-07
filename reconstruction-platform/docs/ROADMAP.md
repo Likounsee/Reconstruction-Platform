@@ -202,6 +202,6 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [ ] Add supported AES key-input handling only for user-provided keys; never bypass container protection.
 - [ ] Add per-block decompression and chunk reconstruction after real-container validation.
 - [x] Parse bounded Zen package summaries and validate import/export maps, export bundle entries, dependency bundle headers and dependency references when the package chunk has already been extracted; mapped names remain raw until the name maps/global data are decoded.
-- [ ] Decode IoStore ContainerHeader chunks and package-store entries, including package IDs, optional segments, imported package IDs and export-bundle metadata.
+- [x] Decode already extracted UE 5.3–5.6 IoStore ContainerHeader chunks: package IDs/store records, imported package IDs, shader hashes, optional-segment entries, redirect name map, localized packages, redirects and soft-package references; legacy header versions remain unsupported.
 - [ ] Decode Zen versioning information, local/global name maps and mapped names; then resolve import/export object identities and package relationships.
 - [ ] Add UCAS block decompression and chunk reconstruction so ContainerHeader and Zen package chunks can be read directly from .utoc/.ucas pairs.
