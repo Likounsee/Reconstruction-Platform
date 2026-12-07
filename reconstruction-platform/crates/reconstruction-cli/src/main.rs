@@ -997,8 +997,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 let mut record = StreamExport {
-                    file_path: &resource.file_path,
-                    path_id: resource.path_id,
+                    file_path: &resource.file_path,                    path_id: resource.path_id,
                     kind: resource.kind,
                     source_stream: Some(stream_path_value.to_owned()),
                     offset: Some(offset_value),
@@ -1997,8 +1996,7 @@ fn build_unity_prefab_instance_export(
                     "property_path": property_path,
                     "reason": "override contains neither a scalar value nor an object reference"
                 }));
-            }
-            continue;
+            }            continue;
         };
         let state = &mut overlay["instance_state"];
         let applied = if is_transform {
@@ -2997,8 +2995,7 @@ fn compose_unity_recursive_nested_prefab_mappings(
                         "reason":"ancestor mapping is ambiguous"
                     }));
                     entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
-                }
-                None => {
+                }                None => {
                     unresolved.push(serde_json::json!({
                         "source_object":entry["source_object"],
                         "intermediate_instance_object":entry["instance_object"],
@@ -3684,6 +3681,10 @@ fn materialize_unity_nested_prefab_overlays(
             unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"mapped added GameObject already occurs more than once in scene"}));
             continue;
         }
+        if removed_game_object_keys.contains(&scene_key) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject conflicts with a removal of the same scene object"}));
+            continue;
+        }
         let source = &operation["game_object"];
         let Some(source_transform) = key(&source["transform"]) else {
             unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has no valid Transform reference"}));
@@ -3697,6 +3698,10 @@ fn materialize_unity_nested_prefab_overlays(
             unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject Transform has no composed scene mapping"}));
             continue;
         };
+        if removed_transform_keys.contains(scene_transform) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject Transform was removed by another operation"}));
+            continue;
+        }
         let source_file = operation["target"]["file_path"].as_str().unwrap_or_default()
             .replace('\\', "/").to_ascii_lowercase();
         let remap_reference = |reference: &serde_json::Value| -> Option<serde_json::Value> {
@@ -3715,11 +3720,20 @@ fn materialize_unity_nested_prefab_overlays(
                 continue;
             }
         };
+        if key(&parent).is_some_and(|parent| removed_transform_keys.contains(&parent)) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"parent":parent,"reason":"added GameObject parent was removed by another operation"}));
+            continue;
+        }
         let mut children = Vec::new();
         let mut children_valid = true;
         for child in source["children"].as_array().into_iter().flatten() {
-            if let Some(value) = remap_reference(child) { children.push(value); }
-            else { children_valid = false; break; }
+            if let Some(value) = remap_reference(child) {
+                if key(&value).is_some_and(|child| removed_transform_keys.contains(&child)) {
+                    children_valid = false;
+                    break;
+                }
+                children.push(value);
+            } else { children_valid = false; break; }
         }
         if !children_valid {
             unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"one or more added GameObject child Transforms have no unique scene mapping"}));
@@ -3818,6 +3832,10 @@ fn materialize_unity_nested_prefab_overlays(
             unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"mapped added component already occurs more than once in scene"}));
             continue;
         }
+        if removed_component_keys.contains(&scene_component_key) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component conflicts with a removal of the same scene component"}));
+            continue;
+        }
         let source = &operation["component"];
         let Some(owner_intermediate) = key(&source["owner"]) else {
             unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner reference is invalid"}));
@@ -3831,6 +3849,10 @@ fn materialize_unity_nested_prefab_overlays(
             unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner has no composed scene mapping"}));
             continue;
         };
+        if removed_game_object_keys.contains(owner_scene) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"owner":owner_scene,"reason":"added component owner was removed by another operation"}));
+            continue;
+        }
         let Some(owner_index) = game_objects.iter().position(|object| {
             key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(owner_scene)
         }) else {
@@ -3997,8 +4019,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     candidate["composed_instance_mapping"] = compose_unity_recursive_nested_prefab_mappings(
                         prefab, nested, &graph.prefab_instances, &graph.game_objects,
                         &graph.prefab_object_mappings
-                    );
-                    let composition = &candidate["composed_instance_mapping"];
+                    );                    let composition = &candidate["composed_instance_mapping"];
                     nested_prefab_mapping_composed_count += composition["composed_count"]
                         .as_u64().unwrap_or_default() as usize;
                     nested_prefab_mapping_unresolved_count += composition["unresolved_count"]
@@ -4997,8 +5018,7 @@ mod tests {
     }
 
     #[test]
-    fn exports_skinned_mesh_bone_references_without_guessing_owners() {
-        let component = serde_json::json!({
+    fn exports_skinned_mesh_bone_references_without_guessing_owners() {        let component = serde_json::json!({
             "file_path":"level0","path_id":50,"kind":"SkinnedMeshRenderer",
             "references":[
                 {"property_path":"m_RootBone","target_file_path":"level0","target_path_id":20,"target_resolved":true},
@@ -5659,6 +5679,57 @@ mod tests {
     }
 
     #[test]
+    fn refuses_added_nested_game_object_when_its_parent_was_removed() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "target":{"file_path":"assets/source.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components": [],
+                "added_game_objects": [{
+                    "target":{"file_path":"assets/source.prefab","path_id":50},
+                    "resolved":true,
+                    "game_object":{
+                        "file_path":"assets/source.prefab","path_id":50,
+                        "name":"Orphaned addition","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"assets/source.prefab","path_id":51},
+                        "local_position":[0.0,0.0,0.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":{"file_path":"assets/source.prefab","path_id":11},
+                        "children":[],"components":[]
+                    }
+                }],
+                "added_components": []
+            }
+        });
+        let composed = serde_json::json!({
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":11},"instance_object":{"file_path":"level0","path_id":101}},
+                {"intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":50},"instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":51},"instance_object":{"file_path":"level0","path_id":501}}
+            ]
+        });
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert!(scene.is_empty());
+        assert_eq!(report["removed_game_objects_materialized"], 1);
+        assert_eq!(report["added_game_objects_materialized"], 0);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
+            operation["reason"] == "added GameObject parent was removed by another operation"
+        }));
+    }
+
+    #[test]
     fn refuses_nested_prefab_scalar_overlay_when_scene_mapping_is_missing() {
         let nested_export = serde_json::json!({
             "instance_snapshot": {"objects":[{
@@ -5997,8 +6068,7 @@ mod tests {
             class_id: Some(class_id), type_index: 0, type_name: Some(type_name.into()),
             script_type_index: None, script_id: None, type_tree_format_version: None,
             payload_offset: 0, payload_size: 0, properties: Vec::new(),
-        };
-        let graph = Graph {
+        };        let graph = Graph {
             files: Vec::new(), objects: vec![
                 object_node(&instance_go, 1, "GameObject"),
                 object_node(&instance_transform, 4, "Transform"),
