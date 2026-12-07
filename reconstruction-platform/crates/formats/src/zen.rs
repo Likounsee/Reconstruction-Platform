@@ -313,7 +313,7 @@ pub fn inspect_unreal_zen_package_summary(
     } else {
         (Vec::new(), None)
     };
-    if c.pos > header_size as usize || header_size as usize > bytes.len() {
+    if container_header_version > 0 && (c.pos > header_size as usize || header_size as usize > bytes.len()) {
         return Err(invalid("versioning info or name map extends beyond the declared package header"));
     }
     if graph_data_size_raw.is_some_and(|size| size < 0) { return Err(invalid("legacy graph-data size is negative")); }
@@ -325,7 +325,7 @@ pub fn inspect_unreal_zen_package_summary(
     }
 
     if let Some(offset) = imported_hashes_offset {
-        let start = checked_offset(offset, "imported public-export hashes offset", bytes.len())?;
+        checked_offset(offset, "imported public-export hashes offset", bytes.len())?;
         if import_map_offset_raw < 0 || offset > import_map_offset_raw {
             return Err(invalid("imported public-export hashes overlap the import map"));
         }
