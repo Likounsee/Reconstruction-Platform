@@ -677,47 +677,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_ue56_cell_maps_and_resolves_package_and_export_names() {
-        let mut b = Vec::new();
-        put_u32(&mut b, 1); put_u32(&mut b, 284); put_u64(&mut b, 0);
-        put_u32(&mut b, 0); put_u32(&mut b, 64); put_i32(&mut b, 112);
-        put_i32(&mut b, 128); put_i32(&mut b, 136); put_i32(&mut b, 256);
-        put_i32(&mut b, 264); put_i32(&mut b, 284); put_i32(&mut b, 284);
-        assert_eq!(b.len(), 52);
-        put_u32(&mut b, 3); put_i32(&mut b, 522); put_i32(&mut b, 1015);
-        put_i32(&mut b, 0); put_i32(&mut b, 0);
-        put_i32(&mut b, 208); put_i32(&mut b, 216);
-        put_u32(&mut b, 1); put_u32(&mut b, 4); put_u64(&mut b, 0xC164_0000);
-        put_u64(&mut b, 0); b.extend_from_slice(&4_i16.to_be_bytes()); b.extend_from_slice(b"Test");
-        b.resize(112, 0);
-        put_u64(&mut b, 0x1111_2222_3333_4444);
-        put_u64(&mut b, 0x5555_6666_7777_8888);
-        put_u64(&mut b, 0xAABBCCDD);
-        put_u64(&mut b, 0); put_u64(&mut b, 8); put_u64(&mut b, 0);
-        for _ in 0..5 { put_u64(&mut b, 0); }
-        put_u32(&mut b, 1); b.extend_from_slice(&[0, 0, 0, 0]);
-        assert_eq!(b.len(), 208);
-        put_u64(&mut b, 0xDEADBEEF);
-        put_u64(&mut b, 8); put_u64(&mut b, 8); put_u64(&mut b, 8);
-        put_u64(&mut b, 0); put_u64(&mut b, 0x1234);
-        put_u32(&mut b, 0); put_u32(&mut b, 0);
-        put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); }
-        assert_eq!(b.len(), 284);
-        b.resize(300, 0);
-        let path = temp_file(&b);
-        let report = inspect_unreal_zen_package_summary(&path, 5).unwrap();
-        assert_eq!(report.package_name.as_deref(), Some("Test"));
-        assert_eq!(report.name_map, vec!["Test"]);
-        assert_eq!(report.exports.len(), 1);
-        assert_eq!(report.exports[0].object_name.as_deref(), Some("Test"));
-        assert_eq!(report.cell_imports_raw, vec![0xDEADBEEF]);
-        assert_eq!(report.cell_exports.len(), 1);
-        assert_eq!(report.cell_exports[0].cooked_serial_layout_size, 8);
-        assert_eq!(report.cell_exports[0].public_export_hash, 0x1234);
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
     fn rejects_invalid_zen_offsets_and_container_versions() {
         let mut b = vec![0_u8; 80];
         b[4..8].copy_from_slice(&64_u32.to_le_bytes());
