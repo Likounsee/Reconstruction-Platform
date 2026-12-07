@@ -357,6 +357,150 @@ fn resolve_known_verse_script_cell(raw: u64) -> Option<(&'static str, &'static s
     })
 }
 
+struct ZenImportResolver<'a> {
+    script_objects: HashMap<u64, Vec<&'a str>>,
+    package_ids: HashSet<u64>,
+    exports_by_package_hash: HashMap<(u64, u64), Vec<&'a ParsedZenExportIdentity>>,
+}
+
+impl<'a> ZenImportResolver<'a> {
+    fn new(packages: &'a [ParsedZenPackageLink], script_objects: &'a [(u64, String)]) -> Self {
+        let mut script_object_index = HashMap::<u64, Vec<&str>>::new();
+        for (identity, name) in script_objects {
+            script_object_index.entry(*identity).or_default().push(name.as_str());
+        }
+        let mut package_ids = HashSet::with_capacity(packages.len());
+        let mut exports_by_package_hash = HashMap::<(u64, u64), Vec<&ParsedZenExportIdentity>>::new();
+        for package in packages {
+            package_ids.insert(package.package_id);
+            for export in &package.exports {
+                exports_by_package_hash
+                    .entry((package.package_id, export.public_export_hash))
+                    .or_default()
+                    .push(export);
+            }
+        }
+        Self {
+            script_objects: script_object_index,
+            package_ids,
+            exports_by_package_hash,
+        }
+    }
+
+    fn resolve(
+        &self,
+        imports: &[u64],
+        map_kind: &str,
+        imported_package_ids: &[u64],
+        imported_hashes: &[u64],
+    ) -> Vec<serde_json::Value> {
+        imports.iter().copied().enumerate().map(|(import_index, raw)| {
+            let kind = raw >> 62;
+            let object_id = raw & ((1_u64 << 62) - 1);
+            match kind {
+                1 if map_kind == "cell_import" => {
+                    if let Some((verse_path, object_name)) = resolve_known_verse_script_cell(raw) {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "script_cell_import", "raw": format!("{raw:016x}"),
+                            "resolved": true, "associated_package_name": "/Script/CoreUObject",
+                            "verse_path": verse_path, "object_name": object_name,
+                            "resolution_source": "known_native_verse_intrinsic"
+                        })
+                    } else {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "script_cell_import", "raw": format!("{raw:016x}"),
+                            "resolved": false,
+                            "reason": "Verse ScriptCell hash is not in the known native intrinsic catalog; package-specific ScriptCells metadata is unavailable"
+                        })
+                    }
+                },
+                1 => {
+                    let matches = self.script_objects.get(&raw).map(Vec::as_slice).unwrap_or(&[]);
+                    if let [object_name] = matches {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "script_import", "raw": format!("{raw:016x}"),
+                            "resolved": true, "object_name": object_name
+                        })
+                    } else {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "script_import", "raw": format!("{raw:016x}"),
+                            "resolved": false,
+                            "reason": if matches.is_empty() {
+                                "global ScriptObjects entry not found"
+                            } else {
+                                "duplicate global ScriptObjects identity"
+                            }
+                        })
+                    }
+                }
+                2 => {
+                    // FPackageImportReference packs the imported-package index in
+                    // the high 30 bits and public-export-hash index in the low 32.
+                    let package_index = ((object_id >> 32) & 0x3fff_ffff) as usize;
+                    let hash_index = object_id as u32 as usize;
+                    let target_package_id = imported_package_ids.get(package_index).copied();
+                    let public_hash = imported_hashes.get(hash_index).copied();
+                    let hash_matches = match (target_package_id, public_hash) {
+                        (Some(package_id), Some(hash)) => self.exports_by_package_hash
+                            .get(&(package_id, hash)).map(Vec::as_slice).unwrap_or(&[]),
+                        _ => &[],
+                    };
+                    if let [target_export] = hash_matches {
+                        let target_id = target_package_id.expect("matched package ID is present");
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "package_import", "raw": format!("{raw:016x}"),
+                            "imported_package_index": package_index,
+                            "imported_package_id": target_package_id.map(|value| format!("{value:016x}")),
+                            "imported_public_export_hash_index": hash_index,
+                            "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
+                            "resolved": true, "target_package_id": format!("{target_id:016x}"),
+                            "target_export_kind": target_export.kind,
+                            "target_export_index": target_export.index,
+                            "target_export_name": target_export.name
+                        })
+                    } else {
+                        let reason = if target_package_id.is_none() {
+                            "package-import package index is outside the ContainerHeader imported-package list"
+                        } else if public_hash.is_none() {
+                            "public-export-hash index is outside the package hash table"
+                        } else if !self.package_ids.contains(&target_package_id.unwrap()) {
+                            "target package is not present or could not be parsed in the analyzed container"
+                        } else if hash_matches.is_empty() {
+                            "no target export or cell export matches the public hash"
+                        } else {
+                            "public hash resolves to multiple package exports or cell exports"
+                        };
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "package_import", "raw": format!("{raw:016x}"),
+                            "imported_package_index": package_index,
+                            "imported_package_id": target_package_id.map(|value| format!("{value:016x}")),
+                            "imported_public_export_hash_index": hash_index,
+                            "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
+                            "resolved": false, "reason": reason
+                        })
+                    }
+                }
+                0 => serde_json::json!({
+                    "import_index": import_index, "map_kind": map_kind,
+                    "kind": "export", "raw": format!("{raw:016x}"),
+                    "resolved": false, "reason": "package-local export references are not import-map targets"
+                }),
+                _ => serde_json::json!({
+                    "import_index": import_index, "map_kind": map_kind,
+                    "kind": "null", "raw": format!("{raw:016x}"),
+                    "resolved": false, "reason": "null object reference"
+                }),
+            }
+        }).collect()
+    }
+}
+
 fn resolve_zen_imports(
     imports: &[u64],
     map_kind: &str,
@@ -365,115 +509,8 @@ fn resolve_zen_imports(
     packages: &[ParsedZenPackageLink],
     script_objects: &[(u64, String)],
 ) -> Vec<serde_json::Value> {
-    imports.iter().copied().enumerate().map(|(import_index, raw)| {
-        let kind = raw >> 62;
-        let object_id = raw & ((1_u64 << 62) - 1);
-        match kind {
-            1 if map_kind == "cell_import" => {
-                if let Some((verse_path, object_name)) = resolve_known_verse_script_cell(raw) {
-                    serde_json::json!({
-                        "import_index": import_index, "map_kind": map_kind,
-                        "kind": "script_cell_import", "raw": format!("{raw:016x}"),
-                        "resolved": true, "associated_package_name": "/Script/CoreUObject",
-                        "verse_path": verse_path, "object_name": object_name,
-                        "resolution_source": "known_native_verse_intrinsic"
-                    })
-                } else {
-                    serde_json::json!({
-                        "import_index": import_index, "map_kind": map_kind,
-                        "kind": "script_cell_import", "raw": format!("{raw:016x}"),
-                        "resolved": false,
-                        "reason": "Verse ScriptCell hash is not in the known native intrinsic catalog; package-specific ScriptCells metadata is unavailable"
-                    })
-                }
-            },
-            1 => {
-                let matches = script_objects.iter()
-                    .filter(|(global_raw, _)| *global_raw == raw)
-                    .collect::<Vec<_>>();
-                if let [(_, object_name)] = matches.as_slice() {
-                    serde_json::json!({
-                        "import_index": import_index, "map_kind": map_kind,
-                        "kind": "script_import", "raw": format!("{raw:016x}"),
-                        "resolved": true, "object_name": object_name
-                    })
-                } else {
-                    serde_json::json!({
-                        "import_index": import_index, "map_kind": map_kind,
-                        "kind": "script_import", "raw": format!("{raw:016x}"),
-                        "resolved": false,
-                        "reason": if matches.is_empty() {
-                            "global ScriptObjects entry not found"
-                        } else {
-                            "duplicate global ScriptObjects identity"
-                        }
-                    })
-                }
-            }
-            2 => {
-                // FPackageImportReference packs the imported-package index in
-                // the high 30 bits and public-export-hash index in the low 32.
-                let package_index = ((object_id >> 32) & 0x3fff_ffff) as usize;
-                let hash_index = object_id as u32 as usize;
-                let target_package_id = imported_package_ids.get(package_index).copied();
-                let public_hash = imported_hashes.get(hash_index).copied();
-                let hash_matches = match (target_package_id, public_hash) {
-                    (Some(package_id), Some(hash)) => packages.iter()
-                        .filter(|package| package.package_id == package_id)
-                        .flat_map(|package| package.exports.iter()
-                            .filter(move |candidate| candidate.public_export_hash == hash)
-                            .map(move |candidate| (package.package_id, candidate)))
-                        .collect::<Vec<_>>(),
-                    _ => Vec::new(),
-                };
-                if let [((target_id), target_export)] = hash_matches.as_slice() {
-                    serde_json::json!({
-                        "import_index": import_index, "map_kind": map_kind,
-                        "kind": "package_import", "raw": format!("{raw:016x}"),
-                        "imported_package_index": package_index,
-                        "imported_package_id": target_package_id.map(|value| format!("{value:016x}")),
-                        "imported_public_export_hash_index": hash_index,
-                        "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
-                        "resolved": true, "target_package_id": format!("{target_id:016x}"),
-                        "target_export_kind": target_export.kind,
-                        "target_export_index": target_export.index,
-                        "target_export_name": target_export.name
-                    })
-                } else {
-                    let reason = if target_package_id.is_none() {
-                        "package-import package index is outside the ContainerHeader imported-package list"
-                    } else if public_hash.is_none() {
-                        "public-export-hash index is outside the package hash table"
-                    } else if !packages.iter().any(|package| Some(package.package_id) == target_package_id) {
-                        "target package is not present or could not be parsed in the analyzed container"
-                    } else if hash_matches.is_empty() {
-                        "no target export or cell export matches the public hash"
-                    } else {
-                        "public hash resolves to multiple package exports or cell exports"
-                    };
-                    serde_json::json!({
-                        "import_index": import_index, "map_kind": map_kind,
-                        "kind": "package_import", "raw": format!("{raw:016x}"),
-                        "imported_package_index": package_index,
-                        "imported_package_id": target_package_id.map(|value| format!("{value:016x}")),
-                        "imported_public_export_hash_index": hash_index,
-                        "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
-                        "resolved": false, "reason": reason
-                    })
-                }
-            }
-            0 => serde_json::json!({
-                "import_index": import_index, "map_kind": map_kind,
-                "kind": "export", "raw": format!("{raw:016x}"),
-                "resolved": false, "reason": "package-local export references are not import-map targets"
-            }),
-            _ => serde_json::json!({
-                "import_index": import_index, "map_kind": map_kind,
-                "kind": "null", "raw": format!("{raw:016x}"),
-                "resolved": false, "reason": "null object reference"
-            }),
-        }
-    }).collect()
+    ZenImportResolver::new(packages, script_objects)
+        .resolve(imports, map_kind, imported_package_ids, imported_hashes)
 }
 
 fn resolve_zen_dependency_edges(
@@ -960,6 +997,10 @@ fn analyze_unreal_iostore(
         // import's package/hash identity is the same packed FPackageImportReference,
         // but ScriptCell imports remain explicitly unresolved until global ScriptCells
         // metadata is decoded.
+        let import_resolver = ZenImportResolver::new(
+            &parsed_package_links,
+            &global_script_objects_data,
+        );
         for package_report in &mut package_reports {
             let source_id = package_report["package_id"].as_str()
                 .and_then(|value| u64::from_str_radix(value, 16).ok());
@@ -968,15 +1009,13 @@ fn analyze_unreal_iostore(
             else {
                 continue;
             };
-            let resolved = resolve_zen_imports(
+            let resolved = import_resolver.resolve(
                 &source.imports, "import",
                 &source.imported_package_ids, &source.imported_hashes,
-                &parsed_package_links, &global_script_objects_data,
             );
-            let resolved_cells = resolve_zen_imports(
+            let resolved_cells = import_resolver.resolve(
                 &source.cell_imports, "cell_import",
                 &source.imported_package_ids, &source.imported_hashes,
-                &parsed_package_links, &global_script_objects_data,
             );
             let resolved_count = resolved.iter()
                 .chain(resolved_cells.iter())
