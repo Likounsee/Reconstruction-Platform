@@ -997,8 +997,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 let mut record = StreamExport {
-                    file_path: &resource.file_path,                    path_id: resource.path_id,
-                    kind: resource.kind,
+                    file_path: &resource.file_path,                    path_id: resource.path_id,                    kind: resource.kind,
                     source_stream: Some(stream_path_value.to_owned()),
                     offset: Some(offset_value),
                     size: Some(size_value),
@@ -1997,8 +1996,7 @@ fn build_unity_prefab_instance_export(
                     "reason": "override contains neither a scalar value nor an object reference"
                 }));
             }            continue;
-        };
-        let state = &mut overlay["instance_state"];
+        };        let state = &mut overlay["instance_state"];
         let applied = if is_transform {
             apply_unity_transform_override(state, property_path, value)
         } else {
@@ -2997,8 +2995,7 @@ fn compose_unity_recursive_nested_prefab_mappings(
                     entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
                 }                None => {
                     unresolved.push(serde_json::json!({
-                        "source_object":entry["source_object"],
-                        "intermediate_instance_object":entry["instance_object"],
+                        "source_object":entry["source_object"],                        "intermediate_instance_object":entry["instance_object"],
                         "reason":"ancestor mapping is missing"
                     }));
                     entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
@@ -3596,6 +3593,20 @@ fn materialize_unity_nested_prefab_overlays(
     }
     removed_game_objects_materialized = removed_game_object_keys.len();
     if !removed_game_object_keys.is_empty() {
+        // Removing a GameObject also removes every component it owns. Track
+        // those component identities so surviving PPtrs cannot appear valid.
+        for object in game_objects.iter().filter(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]}))
+                .is_some_and(|object_key| removed_game_object_keys.contains(&object_key))
+        }) {
+            for component in object["components"].as_array().into_iter().flatten() {
+                if let Some(component_key) = key(component) {
+                    if removed_component_keys.insert(component_key) {
+                        removed_components_materialized += 1;
+                    }
+                }
+            }
+        }
         for object in game_objects.iter_mut() {
             if let Some(children) = object["transform"]["children"].as_array_mut() {
                 children.retain(|child| key(child).is_none_or(|child| !removed_transform_keys.contains(&child)));
@@ -3997,8 +4008,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             );
             // For every proven nested owner, attach the same isolated instance
             // snapshot used by top-level Prefabs. This exposes its overrides,
-            // added/removed objects and unresolved operations without claiming
-            // that the nested hierarchy has already been flattened into the scene.
+            // added/removed objects and unresolved operations without claiming            // that the nested hierarchy has already been flattened into the scene.
             for candidate in &mut candidates {
                 let reference = &candidate["prefab_instance"];
                 let (Some(file_path), Some(path_id)) = (
@@ -4997,7 +5007,6 @@ mod tests {
         assert_eq!(skin_b.joints[0].name, "RigB");
         assert_ne!(skin_a.joints[0].translation, skin_b.joints[0].translation);
     }
-
     #[test]
     fn refuses_unresolved_bones_and_parents_missing_from_the_skin() {
         let component = serde_json::json!({
@@ -5413,8 +5422,8 @@ mod tests {
         let mut scene = vec![
             serde_json::json!({
                 "file_path":"level0","path_id":2,
-                "transform":{"file_path":"level0","path_id":20,"parent":null,"children":[]},
-                "components":[]
+                "transform":{"file_path":"level0","path_id":22,"parent":null,"children":[]},
+                "components":[{"file_path":"level0","path_id":21}]
             }),
             serde_json::json!({
                 "file_path":"level0","path_id":3,
@@ -5426,6 +5435,11 @@ mod tests {
                         "target_file_path":"level0",
                         "target_path_id":2,
                         "target_resolved":true
+                    },{
+                        "property_path":"m_ComponentTarget",
+                        "target_file_path":"level0",
+                        "target_path_id":21,
+                        "target_resolved":true
                     }]
                 }]
             })
@@ -5435,9 +5449,12 @@ mod tests {
         assert_eq!(scene.len(), 1);
         assert_eq!(scene[0]["path_id"], 3);
         assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], false);
+        assert_eq!(scene[0]["components"][0]["references"][1]["target_resolved"], false);
+        assert_eq!(report["removed_components_materialized"], 1);
         assert_eq!(report["fully_materialized"], false);
         assert!(report["unresolved_operations"].as_array().unwrap().iter()
-            .any(|operation| operation["reason"] == "surviving component still references a removed GameObject, Transform, or component"));
+            .any(|operation| operation["removed_target"]["path_id"] == 21
+                && operation["reason"] == "surviving component still references a removed GameObject, Transform, or component"));
     }
 
     #[test]
@@ -5997,8 +6014,7 @@ mod tests {
         assert!(warnings.iter().any(|warning| warning["kind"] == "ambiguous_parent_transform_owner"));
         // No new parent/child edge is invented while the parent owner is ambiguous.
         assert_eq!(report["parent_child_links_rebuilt"], 0);
-        // Existing references are retained because the data is ambiguous, not proven stale.
-        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 11);
+        // Existing references are retained because the data is ambiguous, not proven stale.        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 11);
         assert!(objects[2]["transform"]["children"].as_array().unwrap().is_empty());
         assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 10);
         assert_eq!(objects[1]["transform"]["parent"]["path_id"], 10);
