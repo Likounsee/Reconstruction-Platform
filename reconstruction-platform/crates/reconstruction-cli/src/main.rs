@@ -1230,22 +1230,35 @@ fn analyze_unreal_iostore(
                                     name: None,
                                     segment_index: Some(*segment_index),
                                 }));
+                            let import_count = summary.import_count;
+                            let export_count = summary.export_count;
+                            let cell_export_count = summary.cell_exports.len();
+                            let cell_import_count = summary.cell_imports_raw.len();
+                            let dependency_edges = summary.dependency_edges.clone();
+                            let dependency_load_order = summary.dependency_load_order.clone();
+                            let summary_size = summary.summary_size;
+                            let warnings = summary.warnings.clone();
                             parsed_package_links.push(ParsedZenPackageLink {
                                 package_id: optional_package.package_id,
                                 imported_package_ids: optional_package.imported_package_ids.clone(),
                                 imports: summary.imports_raw,
                                 cell_imports: summary.cell_imports_raw,
-                                imported_hashes: summary.imported_public_export_hashes,
+                                imported_hashes: summary.imported_public_export_hashes.clone(),
                                 exports,
                             });
                             serde_json::json!({
                                 "parsed": true,
-                                "summary_size": summary.summary_size,
-                                "import_count": summary.import_count,
-                                "export_count": summary.export_count,
-                                "cell_export_count": summary.cell_exports.len(),
+                                "summary_size": summary_size,
+                                "import_count": import_count,
+                                "export_count": export_count,
+                                "cell_import_count": cell_import_count,
+                                "cell_export_count": cell_export_count,
+                                "dependency_edges": dependency_edges,
+                                "dependency_edge_count": dependency_edges.len(),
+                                "dependency_load_order": dependency_load_order,
+                                "imported_public_export_hashes": summary.imported_public_export_hashes,
                                 "indexed_as_import_target": true,
-                                "warnings": summary.warnings,
+                                "warnings": warnings,
                             })
                         }
                         Err(error) => serde_json::json!({
