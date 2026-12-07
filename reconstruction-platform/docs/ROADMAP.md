@@ -13,8 +13,10 @@
 - [x] Score de confiance conservateur : un marqueur fort domine, les indices secondaires ne peuvent ajouter qu'un bonus plafonné.
 - [x] Rapport d'analyse séparant les familles de moteurs des fingerprints de composants (Mono/IL2CPP, Unreal IoStore/PAK, Godot GDScript/GDExtension, Source VPK, etc.) avec preuves et limites explicites.
 - [x] Lecture structurée des descripteurs Unreal `.uproject` et `.uplugin` : version de schéma, association moteur, modules, types/phases de chargement, plugins activés/désactivés et plateformes cibles, avec diagnostics et limite de taille.
-- [x] Inspection du préfixe commun des footers Unreal PAK (versions 1–11), empreinte SHA-1 de l’index, recherche bornée en fin de fichier et validation des offsets/plages ; les champs version-spécifiques restent opaques.
-- [ ] Décodage de l’index Unreal PAK, des entrées, blocs de compression et métadonnées de chiffrement, puis extraction sûre ; IoStore (TOC/chunks) reste également à implémenter.
+- [x] Inspection bornée des footers Unreal PAK v1–v11 : recherche du magic, validation des plages, drapeau d’index chiffré (v4+) et GUID de clé (v7+) ; les layouts version-spécifiques non compris restent conservés comme inconnus.
+- [x] Décodage du format d’index plat non chiffré Unreal PAK v1–v7 : FString ANSI/UTF-16, entrées, tailles/offsets, timestamp v1, hashes d’entrée, blocs de compression et flags ; vérification SHA-1 de l’index et validation bornée des plages.
+- [ ] Index Unreal PAK v8/v9 : variantes FName compression, méthodes de compression du footer et index gelé ; index v10/v11 : bit-packing, path-hash/full-directory secondary indexes.
+- [ ] Extraction sûre Unreal PAK (headers locaux, compression, hashes de payload) ; IoStore (TOC/chunks) reste également à implémenter.
 - [ ] Détection multi-fichiers des versions exactes, des backends réellement chargés et des composants réellement utilisés, avec corroboration des métadonnées et inspection du contenu des fichiers.
 - [x] Analyse indépendante des tranches d'architectures Mach-O FAT/FAT64, avec budgets globaux de désassemblage ; parsing des variantes FAT_CIGAM/FAT_CIGAM_64 little-endian couvert par test.
 - [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.

@@ -28,6 +28,10 @@ const MAX_PCK_ENTRIES: u32 = 250_000;
 const MAX_PCK_PATH_BYTES: u32 = 16 * 1024;
 const MAX_PCK_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_UNREAL_PAK_FOOTER_SCAN_BYTES: u64 = 1024 * 1024;
+const MAX_UNREAL_PAK_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_UNREAL_PAK_ENTRIES: i32 = 250_000;
+const MAX_UNREAL_PAK_BLOCKS_PER_ENTRY: i32 = 65_536;
+const MAX_UNREAL_PAK_PATH_BYTES: usize = 16 * 1024;
 const UNREAL_PAK_MAGIC: u32 = 0x5A6F12E1;
 const UNREAL_PAK_COMMON_FOOTER_BYTES: usize = 44;
 
@@ -98,9 +102,52 @@ pub struct GodotPckEntry {
     pub removal: bool,
 }
 
-/// Validated common prefix of an Unreal Engine PAK footer.
-/// Version-specific fields after the common 44-byte prefix are deliberately
-/// left opaque until their exact layout is selected by the format version.
+/// One serialized compressed block in a classic Unreal PAK entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealPakCompressionBlock {
+    /// Serialized start offset. Relative to the entry offset from PAK version 5 onward.
+    pub start: u64,
+    /// Serialized end offset. Relative to the entry offset from PAK version 5 onward.
+    pub end: u64,
+    /// Absolute start after applying the version-specific offset convention.
+    pub absolute_start: u64,
+    /// Absolute end after applying the version-specific offset convention.
+    pub absolute_end: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealPakEntry {
+    pub path: String,
+    /// Offset to the per-file FPakEntry header, not directly to the payload.
+    pub offset: u64,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub compression_method_index: u32,
+    pub timestamp: Option<i64>,
+    pub sha1: String,
+    pub compression_blocks: Vec<UnrealPakCompressionBlock>,
+    pub encrypted: bool,
+    pub deleted: bool,
+    pub compression_block_size: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealPakIndex {
+    pub version: u32,
+    pub mount_point: String,
+    pub entry_count: u32,
+    pub entries: Vec<UnrealPakEntry>,
+    pub encrypted_entry_count: u32,
+    pub deleted_entry_count: u32,
+    pub total_uncompressed_size: u64,
+    pub index_sha1: String,
+    pub index_sha1_verified: bool,
+    pub trailing_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Validated common fields of an Unreal Engine PAK footer.
+/// Version-specific fields not yet interpreted by the selected parser remain opaque.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UnrealPakFooter {
     pub version: u32,
@@ -1139,6 +1186,260 @@ pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFoot
     }
 }
 
+fn pak_index_error(reason: impl Into<String>) -> FormatError {
+    FormatError::InvalidHeader { format: "Unreal PAK index", reason: reason.into() }
+}
+
+fn pak_read_i32(cursor: &mut std::io::Cursor<&[u8]>) -> Result<i32, FormatError> {
+    let mut bytes = [0_u8; 4];
+    cursor.read_exact(&mut bytes).map_err(|error| pak_index_error(format!("truncated index while reading i32: {error}")))?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
+fn pak_read_i64(cursor: &mut std::io::Cursor<&[u8]>) -> Result<i64, FormatError> {
+    let mut bytes = [0_u8; 8];
+    cursor.read_exact(&mut bytes).map_err(|error| pak_index_error(format!("truncated index while reading i64: {error}")))?;
+    Ok(i64::from_le_bytes(bytes))
+}
+
+fn pak_read_u32(cursor: &mut std::io::Cursor<&[u8]>) -> Result<u32, FormatError> {
+    let mut bytes = [0_u8; 4];
+    cursor.read_exact(&mut bytes).map_err(|error| pak_index_error(format!("truncated index while reading u32: {error}")))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn pak_read_fstring(cursor: &mut std::io::Cursor<&[u8]>) -> Result<String, FormatError> {
+    let length = pak_read_i32(cursor)?;
+    if length == 0 {
+        return Ok(String::new());
+    }
+    if length == i32::MIN {
+        return Err(pak_index_error("FString length is i32::MIN"));
+    }
+    if length > 0 {
+        let byte_count = length as usize;
+        if byte_count > MAX_UNREAL_PAK_PATH_BYTES || byte_count < 1 {
+            return Err(pak_index_error(format!("ANSI FString length {byte_count} exceeds the limit")));
+        }
+        let mut bytes = vec![0_u8; byte_count];
+        cursor.read_exact(&mut bytes).map_err(|error| pak_index_error(format!("truncated ANSI FString: {error}")))?;
+        if bytes.last() != Some(&0) || bytes[..bytes.len() - 1].contains(&0) {
+            return Err(pak_index_error("ANSI FString is not correctly NUL-terminated"));
+        }
+        String::from_utf8(bytes[..bytes.len() - 1].to_vec())
+            .map_err(|_| pak_index_error("ANSI FString is not valid UTF-8"))
+    } else {
+        let units = length.unsigned_abs() as usize;
+        let byte_count = units.checked_mul(2).ok_or_else(|| pak_index_error("UTF-16 FString length overflow"))?;
+        if byte_count > MAX_UNREAL_PAK_PATH_BYTES || units < 1 {
+            return Err(pak_index_error(format!("UTF-16 FString length {byte_count} exceeds the limit")));
+        }
+        let mut bytes = vec![0_u8; byte_count];
+        cursor.read_exact(&mut bytes).map_err(|error| pak_index_error(format!("truncated UTF-16 FString: {error}")))?;
+        let last = bytes.len() - 2;
+        if bytes[last..] != [0, 0] {
+            return Err(pak_index_error("UTF-16 FString is not NUL-terminated"));
+        }
+        let words = bytes[..last].chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        String::from_utf16(&words.collect::<Vec<_>>())
+            .map_err(|_| pak_index_error("UTF-16 FString contains invalid surrogate data"))
+    }
+}
+
+/// Decode the classic flat Unreal PAK index used by versions 1–7.
+/// Encrypted indexes and newer FName/bit-packed index layouts are rejected.
+pub fn inspect_unreal_pak_index(path: impl AsRef<Path>) -> Result<UnrealPakIndex, FormatError> {
+    use sha1::{Digest, Sha1};
+
+    let path = path.as_ref();
+    let footer = inspect_unreal_pak_footer(path)?;
+    if !(1..=7).contains(&footer.version) {
+        return Err(FormatError::UnsupportedVersion { format: "Unreal PAK classic index", version: footer.version });
+    }
+    if footer.index_encrypted == Some(true) {
+        return Err(pak_index_error("index is encrypted; no decryption is attempted"));
+    }
+    if footer.index_size > MAX_UNREAL_PAK_INDEX_BYTES {
+        return Err(pak_index_error(format!("index size {} exceeds the {} byte limit", footer.index_size, MAX_UNREAL_PAK_INDEX_BYTES)));
+    }
+    let index_end = footer.index_offset.checked_add(footer.index_size)
+        .ok_or_else(|| pak_index_error("index offset + size overflows"))?;
+    if footer.index_size == 0 || index_end > footer.footer_offset {
+        return Err(pak_index_error("index range is empty or overlaps the footer"));
+    }
+
+    let index_len = usize::try_from(footer.index_size).map_err(|_| pak_index_error("index cannot fit in memory"))?;
+    let mut index_bytes = vec![0_u8; index_len];
+    let mut file = File::open(path).map_err(|error| io_error(path, error))?;
+    file.seek(SeekFrom::Start(footer.index_offset)).map_err(|error| io_error(path, error))?;
+    file.read_exact(&mut index_bytes).map_err(|error| io_error(path, error))?;
+
+    let digest = Sha1::digest(&index_bytes);
+    let actual_sha1 = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    if !actual_sha1.eq_ignore_ascii_case(&footer.index_sha1) {
+        return Err(pak_index_error(format!("index SHA-1 mismatch: footer {}, calculated {}", footer.index_sha1, actual_sha1)));
+    }
+
+    let mut cursor = std::io::Cursor::new(index_bytes.as_slice());
+    let mount_point = pak_read_fstring(&mut cursor)?;
+    let entry_count = pak_read_i32(&mut cursor)?;
+    if !(0..=MAX_UNREAL_PAK_ENTRIES).contains(&entry_count) {
+        return Err(pak_index_error(format!("entry count {entry_count} is outside 0..={MAX_UNREAL_PAK_ENTRIES}")));
+    }
+
+    let mut entries = Vec::with_capacity(entry_count as usize);
+    let mut encrypted_entry_count = 0_u32;
+    let mut deleted_entry_count = 0_u32;
+    let mut total_uncompressed_size = 0_u64;
+
+    for entry_index in 0..entry_count {
+        let relative_path = pak_read_fstring(&mut cursor)?;
+        if relative_path.is_empty() {
+            return Err(pak_index_error(format!("entry {entry_index} has an empty path")));
+        }
+
+        let raw_offset = pak_read_i64(&mut cursor)?;
+        let raw_compressed_size = pak_read_i64(&mut cursor)?;
+        let raw_uncompressed_size = pak_read_i64(&mut cursor)?;
+        let raw_compression_method = pak_read_i32(&mut cursor)?;
+        if raw_offset < 0 || raw_compressed_size < 0 || raw_uncompressed_size < 0 || raw_compression_method < 0 {
+            return Err(pak_index_error(format!("entry {entry_index} contains a negative offset, size, or compression method")));
+        }
+        let offset = raw_offset as u64;
+        let compressed_size = raw_compressed_size as u64;
+        let uncompressed_size = raw_uncompressed_size as u64;
+        let compression_method_index = raw_compression_method as u32;
+        if offset > footer.index_offset {
+            return Err(pak_index_error(format!("entry {entry_index} header offset exceeds the data region")));
+        }
+
+        let timestamp = if footer.version == 1 { Some(pak_read_i64(&mut cursor)?) } else { None };
+        let mut hash = [0_u8; 20];
+        cursor.read_exact(&mut hash).map_err(|error| pak_index_error(format!("entry {entry_index} SHA-1 is truncated: {error}")))?;
+        let sha1 = hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+
+        let mut compression_blocks = Vec::new();
+        let mut encrypted = false;
+        let mut deleted = false;
+        let mut compression_block_size = None;
+        if footer.version >= 3 {
+            if compression_method_index != 0 {
+                let block_count = pak_read_i32(&mut cursor)?;
+                if !(0..=MAX_UNREAL_PAK_BLOCKS_PER_ENTRY).contains(&block_count) {
+                    return Err(pak_index_error(format!("entry {entry_index} block count {block_count} is invalid")));
+                }
+                compression_blocks.reserve(block_count as usize);
+                let mut previous_end = 0_u64;
+                for block_index in 0..block_count {
+                    let raw_start = pak_read_i64(&mut cursor)?;
+                    let raw_end = pak_read_i64(&mut cursor)?;
+                    if raw_start < 0 || raw_end <= raw_start {
+                        return Err(pak_index_error(format!("entry {entry_index} block {block_index} has an invalid range")));
+                    }
+                    let start = raw_start as u64;
+                    let end = raw_end as u64;
+                    let (absolute_start, absolute_end) = if footer.version >= 5 {
+                        (offset.checked_add(start), offset.checked_add(end))
+                    } else {
+                        (Some(start), Some(end))
+                    };
+                    let absolute_start = absolute_start.ok_or_else(|| pak_index_error(format!("entry {entry_index} block start overflows")))?;
+                    let absolute_end = absolute_end.ok_or_else(|| pak_index_error(format!("entry {entry_index} block end overflows")))?;
+                    if absolute_end > footer.index_offset || (block_index > 0 && absolute_start < previous_end) {
+                        return Err(pak_index_error(format!("entry {entry_index} block {block_index} overlaps or exceeds the data region")));
+                    }
+                    previous_end = absolute_end;
+                    compression_blocks.push(UnrealPakCompressionBlock { start, end, absolute_start, absolute_end });
+                }
+            }
+            let flags = {
+                let mut byte = [0_u8; 1];
+                cursor.read_exact(&mut byte).map_err(|error| pak_index_error(format!("entry {entry_index} flags are truncated: {error}")))?;
+                byte[0]
+            };
+            encrypted = flags & 0x01 != 0;
+            deleted = footer.version >= 6 && flags & 0x02 != 0;
+            let block_size = pak_read_u32(&mut cursor)?;
+            compression_block_size = Some(block_size);
+            if !compression_blocks.is_empty() && block_size == 0 {
+                return Err(pak_index_error(format!("entry {entry_index} has compressed blocks but a zero block size")));
+            }
+        }
+
+        // Offset points to the duplicated FPakEntry header immediately before
+        // the payload. Validate the complete local header + payload range.
+        let local_header_size = 48_u64
+            + if timestamp.is_some() { 8 } else { 0 }
+            + if footer.version >= 3 {
+                5 + if compression_method_index != 0 { 4 + compression_blocks.len() as u64 * 16 } else { 0 }
+            } else {
+                0
+            };
+        let payload_start = offset.checked_add(local_header_size)
+            .ok_or_else(|| pak_index_error(format!("entry {entry_index} local header range overflows")))?;
+        let payload_end = payload_start.checked_add(compressed_size)
+            .ok_or_else(|| pak_index_error(format!("entry {entry_index} payload range overflows")))?;
+        if !deleted && payload_end > footer.index_offset {
+            return Err(pak_index_error(format!("entry {entry_index} local header/payload overlaps the index")));
+        }
+        for (block_index, block) in compression_blocks.iter().enumerate() {
+            if block.absolute_start < payload_start || block.absolute_end > payload_end {
+                return Err(pak_index_error(format!("entry {entry_index} block {block_index} lies outside its compressed payload")));
+            }
+        }
+
+        if encrypted { encrypted_entry_count += 1; }
+        if deleted { deleted_entry_count += 1; }
+        if !deleted {
+            total_uncompressed_size = total_uncompressed_size.checked_add(uncompressed_size)
+                .ok_or_else(|| pak_index_error("total uncompressed size overflows"))?;
+        }
+        entries.push(UnrealPakEntry {
+            path: relative_path,
+            offset,
+            compressed_size,
+            uncompressed_size,
+            compression_method_index,
+            timestamp,
+            sha1,
+            compression_blocks,
+            encrypted,
+            deleted,
+            compression_block_size,
+        });
+    }
+
+    let trailing_bytes = index_bytes.len() as u64 - cursor.position();
+    if trailing_bytes != 0 {
+        return Err(pak_index_error(format!("{trailing_bytes} unexpected trailing bytes remain after the classic index")));
+    }
+
+    let mut warnings = Vec::new();
+    if encrypted_entry_count > 0 {
+        warnings.push(format!("{encrypted_entry_count} entries are encrypted; their payloads will not be decrypted"));
+    }
+    if deleted_entry_count > 0 {
+        warnings.push(format!("{deleted_entry_count} entries are deletion records and do not contain extractable payloads"));
+    }
+    if footer.version >= 5 {
+        warnings.push("compression block offsets are relative to each entry offset".into());
+    }
+    Ok(UnrealPakIndex {
+        version: footer.version,
+        mount_point,
+        entry_count: entries.len() as u32,
+        entries,
+        encrypted_entry_count,
+        deleted_entry_count,
+        total_uncompressed_size,
+        index_sha1: actual_sha1,
+        index_sha1_verified: true,
+        trailing_bytes,
+        warnings,
+    })
+}
+
 /// Inspect only validated container metadata. No file contents are extracted.
 pub fn inspect_container(path: impl AsRef<Path>) -> Result<FormatInspection, FormatError> {
     let path = path.as_ref();
@@ -1245,6 +1546,120 @@ mod tests {
         assert_eq!(footer.index_encrypted, Some(true));
         assert_eq!(footer.encryption_key_guid, None);
         let _ = fs::remove_file(path);
+    }
+
+    fn pak_write_fstring(value: &str, output: &mut Vec<u8>) {
+        output.extend_from_slice(&((value.len() + 1) as i32).to_le_bytes());
+        output.extend_from_slice(value.as_bytes());
+        output.push(0);
+    }
+
+    fn unreal_pak_index_fixture(version: u32, compressed: bool) -> Vec<u8> {
+        use sha1::{Digest, Sha1};
+        let mut index = Vec::new();
+        pak_write_fstring("../../../Test/", &mut index);
+        index.extend_from_slice(&1_i32.to_le_bytes());
+        pak_write_fstring("Content/Test.uasset", &mut index);
+        index.extend_from_slice(&16_i64.to_le_bytes());
+        index.extend_from_slice(&(if compressed { 16_i64 } else { 32_i64 }).to_le_bytes());
+        index.extend_from_slice(&32_i64.to_le_bytes());
+        index.extend_from_slice(&(if compressed { 1_i32 } else { 0_i32 }).to_le_bytes());
+        if version == 1 {
+            index.extend_from_slice(&123_i64.to_le_bytes());
+        }
+        index.extend_from_slice(&[0x55; 20]);
+        if version >= 3 {
+            if compressed {
+                index.extend_from_slice(&1_i32.to_le_bytes());
+                index.extend_from_slice(&73_i64.to_le_bytes());
+                index.extend_from_slice(&89_i64.to_le_bytes());
+            }
+            index.push(0);
+            index.extend_from_slice(&65536_u32.to_le_bytes());
+        }
+
+        let index_offset = 128_u64;
+        let footer_offset = index_offset + index.len() as u64;
+        let hash = Sha1::digest(&index);
+        let mut bytes = vec![0x41; index_offset as usize];
+        bytes.extend_from_slice(&index);
+        if version >= 7 {
+            bytes.extend_from_slice(&[0x11; 16]);
+            bytes.push(0);
+        } else if version >= 4 {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&UNREAL_PAK_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&index_offset.to_le_bytes());
+        bytes.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&hash);
+        assert!(bytes.len() as u64 >= footer_offset);
+        bytes
+    }
+
+    #[test]
+    fn reads_utf16_unreal_pak_fstrings() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(-2_i32).to_le_bytes());
+        bytes.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00]);
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        assert_eq!(pak_read_fstring(&mut cursor).unwrap(), "é");
+        assert_eq!(cursor.position(), bytes.len() as u64);
+    }
+
+    #[test]
+    fn decodes_classic_unreal_pak_index_and_verifies_sha1() {
+        for version in [2, 7] {
+            let bytes = unreal_pak_index_fixture(version, false);
+            let path = temp_file("unreal-pak-index", &bytes);
+            let index = inspect_unreal_pak_index(&path).unwrap();
+            fs::remove_file(path).unwrap();
+            assert_eq!(index.version, version);
+            assert_eq!(index.mount_point, "../../../Test/");
+            assert_eq!(index.entry_count, 1);
+            assert_eq!(index.entries[0].path, "Content/Test.uasset");
+            assert_eq!(index.entries[0].offset, 16);
+            assert_eq!(index.entries[0].uncompressed_size, 32);
+            assert_eq!(index.entries[0].sha1, "55".repeat(20));
+            assert!(index.index_sha1_verified);
+            assert_eq!(index.trailing_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn decodes_unreal_pak_v1_timestamp_and_v5_relative_compression_blocks() {
+        let bytes = unreal_pak_index_fixture(1, false);
+        let path = temp_file("unreal-pak-v1-index", &bytes);
+        let index = inspect_unreal_pak_index(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(index.entries[0].timestamp, Some(123));
+        assert!(index.entries[0].compression_blocks.is_empty());
+
+        let bytes = unreal_pak_index_fixture(5, true);
+        let path = temp_file("unreal-pak-v5-index", &bytes);
+        let index = inspect_unreal_pak_index(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let block = &index.entries[0].compression_blocks[0];
+        assert_eq!((block.start, block.end), (73, 89));
+        assert_eq!((block.absolute_start, block.absolute_end), (89, 105));
+    }
+
+    #[test]
+    fn rejects_encrypted_or_hash_mismatched_unreal_pak_indexes() {
+        let mut bytes = unreal_pak_index_fixture(4, false);
+        let path = temp_file("unreal-pak-index-hash", &bytes);
+        bytes[128] ^= 0x20;
+        fs::write(&path, &bytes).unwrap();
+        assert!(inspect_unreal_pak_index(&path).is_err());
+        fs::remove_file(path).unwrap();
+
+        let mut bytes = unreal_pak_index_fixture(4, false);
+        let magic_position = bytes.len() - 44;
+        bytes[magic_position - 1] = 1;
+        let path = temp_file("unreal-pak-index-encrypted", &bytes);
+        assert!(inspect_unreal_pak_index(&path).is_err());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
