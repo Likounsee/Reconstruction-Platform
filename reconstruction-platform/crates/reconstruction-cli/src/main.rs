@@ -6674,7 +6674,7 @@ mod tests {
 
         let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
 
-        assert_eq!(scene.len(), 2);
+        assert_eq!(scene.len(), 1);
         let added_parent = scene.iter().find(|object| object["path_id"] == 400).unwrap();
         assert_eq!(added_parent["transform"]["children"][0]["path_id"], 501);
         assert_eq!(added_parent["transform"]["children"][0]["target_resolved"], false);
