@@ -830,7 +830,7 @@ mod tests {
         put_u32(&mut b, 1); put_u32(&mut b, 136); put_u64(&mut b, 0x1122);
         put_u32(&mut b, 0); put_u32(&mut b, 64); put_i32(&mut b, 112);
         put_i32(&mut b, 128); put_i32(&mut b, 136); put_i32(&mut b, 136);
-        put_i32(&mut b, 136); put_i32(&mut b, 156); put_i32(&mut b, 156);
+        put_i32(&mut b, 136); put_i32(&mut b, 136); put_i32(&mut b, 136);
         assert_eq!(b.len(), 52);
         put_u32(&mut b, 3); put_i32(&mut b, 522); put_i32(&mut b, 1008);
         put_i32(&mut b, 7); put_i32(&mut b, 1);

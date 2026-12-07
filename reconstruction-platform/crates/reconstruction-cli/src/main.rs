@@ -583,6 +583,8 @@ fn analyze_unreal_iostore(
                         "export_bundle_entry_count": summary.export_bundle_entry_count,
                         "dependency_bundle_header_count": summary.dependency_bundle_header_count,
                         "dependency_entry_count": summary.dependency_entry_count,
+                        "dependency_edge_count": summary.dependency_edges.len(),
+                        "dependency_edges": summary.dependency_edges,
                         "versioning_info": summary.versioning_info,
                         "imported_public_export_hashes": summary.imported_public_export_hashes,
                         "package_name": summary.package_name,
