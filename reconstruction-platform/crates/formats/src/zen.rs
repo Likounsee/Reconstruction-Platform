@@ -878,7 +878,7 @@ mod tests {
     fn parses_ue56_cell_maps_and_resolves_package_and_export_names() {
         let mut b = Vec::new();
         // ContainerHeader v5 summary.
-        put_u32(&mut b, 1); put_u32(&mut b, 284); put_u64(&mut b, 0);
+        put_u32(&mut b, 1); put_u32(&mut b, 304); put_u64(&mut b, 0);
         put_u32(&mut b, 0); put_u32(&mut b, 64); put_i32(&mut b, 112);
         put_i32(&mut b, 128); put_i32(&mut b, 136); put_i32(&mut b, 256);
         put_i32(&mut b, 264); put_i32(&mut b, 284); put_i32(&mut b, 284);
@@ -903,9 +903,10 @@ mod tests {
         put_u64(&mut b, 8); put_u64(&mut b, 8); put_u64(&mut b, 8);
         put_u64(&mut b, 0); put_u64(&mut b, 0x1234); // cell export
         put_u32(&mut b, 0); put_u32(&mut b, 0); // export bundle entry
-        put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); } // dependency header
-        assert_eq!(b.len(), 284);
-        b.resize(300, 0);
+        put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); } // regular export dependency header
+        put_i32(&mut b, 0); for _ in 0..4 { put_u32(&mut b, 0); } // cell export dependency header
+        assert_eq!(b.len(), 304);
+        b.resize(320, 0);
         let path = temp_file(&b);
         let report = inspect_unreal_zen_package_summary(&path, 5).unwrap();
         assert_eq!(report.package_name.as_deref(), Some("Test"));
