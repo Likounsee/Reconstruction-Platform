@@ -1620,7 +1620,7 @@ fn inspect_unreal_pak_modern_index(
         let local_uncompressed = pak_read_i64(&mut local_cursor)?;
         let local_method = pak_read_i32(&mut local_cursor)?;
         let mut hash = [0_u8; 20];
-        local_cursor.read_exact(&mut hash).map_err(|error| pak_index_error("modern local SHA-1 is truncated"))?;
+        local_cursor.read_exact(&mut hash).map_err(|_| pak_index_error("modern local SHA-1 is truncated"))?;
         if local_offset != 0 || local_compressed < 0 || local_compressed as u64 != encoded.compressed_size
             || local_uncompressed < 0 || local_uncompressed as u64 != encoded.uncompressed_size
             || local_method < 0 || local_method as u32 != encoded.compression_method_index {
