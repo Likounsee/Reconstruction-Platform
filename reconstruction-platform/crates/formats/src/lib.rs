@@ -5,7 +5,7 @@ mod container_header;
 pub use container_header::{inspect_unreal_iostore_container_header, IoStoreContainerHeaderReport, IoStoreLocalizedPackage, IoStorePackageRedirect, IoStorePackageStoreEntry};
 
 mod zen;
-pub use zen::{inspect_unreal_zen_package_summary, ZenCustomVersion, ZenDependencyBundleHeader, ZenExportBundleEntry, ZenPackageExport, ZenPackageSummaryReport, ZenPackageVersioningInfo};
+pub use zen::{inspect_unreal_zen_package_summary, ZenCustomVersion, ZenDependencyBundleHeader, ZenExportBundleEntry, ZenPackageExport, ZenPackageSummaryReport, ZenPackageVersioningInfo, ZenCellExport};
 
 mod iostore;
 pub use iostore::{extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, IoStoreChunkExtractionReport, inspect_unreal_iostore_toc, IoStoreChunkId, IoStoreChunkLocation, IoStoreCompressionBlock, IoStoreDirectoryEntry, IoStoreDirectoryIndex, IoStoreFileEntry, IoStoreIndexedFile, IoStorePartition, IoStoreTocReport};

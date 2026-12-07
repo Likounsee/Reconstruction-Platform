@@ -402,6 +402,11 @@ fn analyze_unreal_iostore(
                         "dependency_entry_count": summary.dependency_entry_count,
                         "versioning_info": summary.versioning_info,
                         "imported_public_export_hashes": summary.imported_public_export_hashes,
+                        "package_name": summary.package_name,
+                        "name_map_count": summary.name_map.len(),
+                        "cell_import_count": summary.cell_imports_raw.len(),
+                        "cell_export_count": summary.cell_exports.len(),
+                        "cell_exports": summary.cell_exports,
                         "warnings": summary.warnings,
                         "unresolved_container_imports": unresolved_imports,
                     })
