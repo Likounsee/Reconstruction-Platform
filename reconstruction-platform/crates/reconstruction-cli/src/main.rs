@@ -3948,6 +3948,22 @@ fn materialize_unity_nested_prefab_overlays(
         }
     }
 
+    // As with added GameObjects, components in one prefab operation batch
+    // may reference one another. Keep their mapped identities available during
+    // validation, then verify actual materialization after the whole batch.
+    let pending_added_component_keys = operations["added_components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|operation| {
+            let intermediate = map_operation_target(&operation["target"])?;
+            if duplicate_intermediates.contains(&intermediate) {
+                return None;
+            }
+            intermediate_to_scene.get(&intermediate).cloned()
+        })
+        .collect::<BTreeSet<_>>();
+
     for operation in operations["added_components"].as_array().into_iter().flatten() {
         if operation["resolved"] != true {
             unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"source added component is unresolved"}));
@@ -4016,7 +4032,9 @@ fn materialize_unity_nested_prefab_overlays(
                 let Some(target) = target else { references_valid = false; break };
                 if duplicate_intermediates.contains(&target) { references_valid = false; break; }
                 if let Some(mapped) = intermediate_to_scene.get(&target) {
-                    if !scene_contains_reference(game_objects, mapped) {
+                    if !scene_contains_reference(game_objects, mapped)
+                        && !pending_added_component_keys.contains(mapped)
+                    {
                         references_valid = false;
                         break;
                     }
@@ -4038,6 +4056,67 @@ fn materialize_unity_nested_prefab_overlays(
             added_components_materialized += 1;
         } else {
             unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"scene owner has no component collection"}));
+        }
+    }
+
+    // A pending component identity is only a provisional dependency. Once
+    // the batch is complete, ensure every such target really exists; otherwise
+    // downgrade the surviving PPtr and keep the materialization incomplete.
+    let materialized_scene_reference_keys = game_objects
+        .iter()
+        .flat_map(|object| {
+            let game_object = key(&serde_json::json!({
+                "file_path": object["file_path"],
+                "path_id": object["path_id"]
+            }));
+            let transform = key(&object["transform"]);
+            let components = object["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|component| key(component))
+                .collect::<Vec<_>>();
+            game_object.into_iter().chain(transform).chain(components)
+        })
+        .collect::<BTreeSet<_>>();
+    for object in game_objects.iter_mut() {
+        let owner = serde_json::json!({
+            "file_path": object["file_path"],
+            "path_id": object["path_id"]
+        });
+        if let Some(components) = object["components"].as_array_mut() {
+            for component in components {
+                let component_identity = serde_json::json!({
+                    "file_path": component["file_path"],
+                    "path_id": component["path_id"]
+                });
+                if let Some(references) = component["references"].as_array_mut() {
+                    for edge in references {
+                        let target = key(&serde_json::json!({
+                            "file_path": edge["target_file_path"],
+                            "path_id": edge["target_path_id"]
+                        }));
+                        if let Some(target) = target.filter(|target| {
+                            pending_added_component_keys.contains(target)
+                        }) {
+                            if !materialized_scene_reference_keys.contains(&target) {
+                                edge["target_resolved"] = serde_json::Value::Bool(false);
+                                unresolved_operations.push(serde_json::json!({
+                                    "operation": "add_component",
+                                    "owner": owner,
+                                    "component": component_identity,
+                                    "property_path": edge["property_path"],
+                                    "unresolved_target": {
+                                        "file_path": edge["target_file_path"],
+                                        "path_id": edge["target_path_id"]
+                                    },
+                                    "reason": "added component reference targets another added component that did not materialize"
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
