@@ -123,6 +123,10 @@ pub struct UnrealPakEntry {
     pub compressed_size: u64,
     pub uncompressed_size: u64,
     pub compression_method_index: u32,
+    /// Resolved codec name; None for uncompressed or an unknown legacy method.
+    pub compression_method: Option<String>,
+    /// Serialized width of the compression slot index (1 byte for v8A, otherwise 4).
+    pub compression_index_width: u8,
     pub timestamp: Option<i64>,
     pub sha1: String,
     pub compression_blocks: Vec<UnrealPakCompressionBlock>,
@@ -167,6 +171,12 @@ pub struct UnrealPakFooter {
     pub index_encrypted: Option<bool>,
     /// Serialized Unreal GUID bytes in on-disk order, hex encoded.
     pub encryption_key_guid: Option<String>,
+    /// Fixed-width compression method names from v8+ footers (empty slots retained).
+    pub compression_methods: Vec<String>,
+    /// Present only in the v9 footer.
+    pub frozen_index: Option<bool>,
+    /// v8A uses a one-byte method index; v8B and v9 use four bytes.
+    pub compression_index_width: Option<u8>,
 }
 
 #[derive(Debug, Error)]
@@ -1090,6 +1100,22 @@ pub fn extract_unityfs(
 /// Read and validate the common PAK footer fields while accounting for the
 /// version-dependent fields serialized before the magic. The index itself is
 /// deliberately not decoded here.
+fn pak_parse_compression_methods(bytes: &[u8], count: usize) -> Option<Vec<String>> {
+    if bytes.len() != count.checked_mul(32)? {
+        return None;
+    }
+    let mut methods = Vec::with_capacity(count);
+    for slot in bytes.chunks_exact(32) {
+        let name_end = slot.iter().position(|byte| *byte == 0).unwrap_or(slot.len());
+        if slot[name_end..].iter().any(|byte| *byte != 0)
+            || slot[..name_end].iter().any(|byte| !(0x20..=0x7e).contains(byte)) {
+            return None;
+        }
+        methods.push(std::str::from_utf8(&slot[..name_end]).ok()?.to_owned());
+    }
+    Some(methods)
+}
+
 pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFooter, FormatError> {
     let path = path.as_ref();
     let mut file = File::open(path).map_err(|error| io_error(path, error))?;
@@ -1159,6 +1185,28 @@ pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFoot
                 use std::fmt::Write as _;
                 let _ = write!(index_sha1, "{byte:02x}");
             }
+            let trailer_start = magic_position + UNREAL_PAK_COMMON_FOOTER_BYTES;
+            let trailer = &tail[trailer_start..];
+            let (frozen_index, compression_methods, compression_index_width) = match version {
+                1..=7 if trailer.is_empty() => (None, Vec::new(), None),
+                8 if trailer.len() == 128 => {
+                    let Some(methods) = pak_parse_compression_methods(trailer, 4) else { continue };
+                    (None, methods, Some(1))
+                }
+                8 if trailer.len() == 160 => {
+                    let Some(methods) = pak_parse_compression_methods(trailer, 5) else { continue };
+                    (None, methods, Some(4))
+                }
+                9 if trailer.len() == 161 => {
+                    let Some(methods) = pak_parse_compression_methods(&trailer[1..], 5) else { continue };
+                    (Some(trailer[0] != 0), methods, Some(4))
+                }
+                10..=11 if trailer.len() == 160 => {
+                    let Some(methods) = pak_parse_compression_methods(trailer, 5) else { continue };
+                    (None, methods, None)
+                }
+                _ => continue,
+            };
             valid.push(UnrealPakFooter {
                 version,
                 footer_offset,
@@ -1167,10 +1215,13 @@ pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFoot
                 index_size,
                 index_sha1,
                 common_prefix_size: UNREAL_PAK_COMMON_FOOTER_BYTES as u32,
-                bytes_after_common_prefix: actual_size - (scan_start + magic_position as u64 + UNREAL_PAK_COMMON_FOOTER_BYTES as u64),
+                bytes_after_common_prefix: trailer.len() as u64,
                 index_range_valid: true,
                 index_encrypted,
                 encryption_key_guid,
+                compression_methods,
+                frozen_index,
+                compression_index_width,
             });
         }
     }
@@ -1190,6 +1241,12 @@ pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFoot
 
 fn pak_index_error(reason: impl Into<String>) -> FormatError {
     FormatError::InvalidHeader { format: "Unreal PAK index", reason: reason.into() }
+}
+
+fn pak_read_u8(cursor: &mut std::io::Cursor<&[u8]>) -> Result<u8, FormatError> {
+    let mut byte = [0_u8; 1];
+    cursor.read_exact(&mut byte).map_err(|error| pak_index_error(format!("truncated index while reading u8: {error}")))?;
+    Ok(byte[0])
 }
 
 fn pak_read_i32(cursor: &mut std::io::Cursor<&[u8]>) -> Result<i32, FormatError> {
@@ -1256,8 +1313,11 @@ pub fn inspect_unreal_pak_index(path: impl AsRef<Path>) -> Result<UnrealPakIndex
 
     let path = path.as_ref();
     let footer = inspect_unreal_pak_footer(path)?;
-    if !(1..=7).contains(&footer.version) {
+    if !(1..=9).contains(&footer.version) {
         return Err(FormatError::UnsupportedVersion { format: "Unreal PAK classic index", version: footer.version });
+    }
+    if footer.frozen_index == Some(true) {
+        return Err(pak_index_error("v9 index is marked frozen; this layout is not supported"));
     }
     if footer.index_encrypted == Some(true) {
         return Err(pak_index_error("index is encrypted; no decryption is attempted"));
@@ -1304,14 +1364,36 @@ pub fn inspect_unreal_pak_index(path: impl AsRef<Path>) -> Result<UnrealPakIndex
         let raw_offset = pak_read_i64(&mut cursor)?;
         let raw_compressed_size = pak_read_i64(&mut cursor)?;
         let raw_uncompressed_size = pak_read_i64(&mut cursor)?;
-        let raw_compression_method = pak_read_i32(&mut cursor)?;
-        if raw_offset < 0 || raw_compressed_size < 0 || raw_uncompressed_size < 0 || raw_compression_method < 0 {
-            return Err(pak_index_error(format!("entry {entry_index} contains a negative offset, size, or compression method")));
+        let compression_method_index = if footer.compression_index_width == Some(1) {
+            u32::from(pak_read_u8(&mut cursor)?)
+        } else {
+            let raw = pak_read_i32(&mut cursor)?;
+            if raw < 0 {
+                return Err(pak_index_error(format!("entry {entry_index} contains a negative compression method")));
+            }
+            raw as u32
+        };
+        if raw_offset < 0 || raw_compressed_size < 0 || raw_uncompressed_size < 0 {
+            return Err(pak_index_error(format!("entry {entry_index} contains a negative offset or size")));
         }
         let offset = raw_offset as u64;
         let compressed_size = raw_compressed_size as u64;
         let uncompressed_size = raw_uncompressed_size as u64;
-        let compression_method_index = raw_compression_method as u32;
+        let compression_method = if compression_method_index == 0 {
+            None
+        } else if footer.version >= 8 {
+            let name = footer.compression_methods.get(compression_method_index as usize - 1)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| pak_index_error(format!("entry {entry_index} references missing compression slot {compression_method_index}")))?;
+            Some(name.clone())
+        } else {
+            Some(match compression_method_index {
+                1 => "Zlib",
+                2 => "Gzip",
+                3 => "Oodle",
+                other => return Err(pak_index_error(format!("entry {entry_index} references unknown legacy compression method {other}"))),
+            }.to_owned())
+        };
         if offset > footer.index_offset {
             return Err(pak_index_error(format!("entry {entry_index} header offset exceeds the data region")));
         }
@@ -1371,7 +1453,8 @@ pub fn inspect_unreal_pak_index(path: impl AsRef<Path>) -> Result<UnrealPakIndex
 
         // Offset points to the duplicated FPakEntry header immediately before
         // the payload. Validate the complete local header + payload range.
-        let local_header_size = 48_u64
+        let compression_index_bytes = u64::from(footer.compression_index_width.unwrap_or(4));
+        let local_header_size = 24_u64 + compression_index_bytes + 20
             + if timestamp.is_some() { 8 } else { 0 }
             + if footer.version >= 3 {
                 5 + if compression_method_index != 0 { 4 + compression_blocks.len() as u64 * 16 } else { 0 }
@@ -1403,6 +1486,8 @@ pub fn inspect_unreal_pak_index(path: impl AsRef<Path>) -> Result<UnrealPakIndex
             compressed_size,
             uncompressed_size,
             compression_method_index,
+            compression_method,
+            compression_index_width: footer.compression_index_width.unwrap_or(4),
             timestamp,
             sha1,
             compression_blocks,
@@ -1472,7 +1557,8 @@ fn verify_unreal_pak_local_header(
     let block_bytes = if entry.compression_method_index == 0 { 0_u64 } else {
         4 + entry.compression_blocks.len() as u64 * 16
     };
-    let expected_size = 48_u64
+    let compression_index_bytes = u64::from(entry.compression_index_width);
+    let expected_size = 24_u64 + compression_index_bytes + 20
         + if entry.timestamp.is_some() { 8 } else { 0 }
         + if version >= 3 { 5 + block_bytes } else { 0 };
     let size = usize::try_from(expected_size).map_err(|_| pak_index_error("local entry header size cannot fit in memory"))?;
@@ -1484,11 +1570,19 @@ fn verify_unreal_pak_local_header(
     let local_offset = pak_read_i64(&mut cursor)?;
     let local_compressed_size = pak_read_i64(&mut cursor)?;
     let local_uncompressed_size = pak_read_i64(&mut cursor)?;
-    let local_compression_method = pak_read_i32(&mut cursor)?;
+    let local_compression_method = if entry.compression_index_width == 1 {
+        u32::from(pak_read_u8(&mut cursor)?)
+    } else {
+        let value = pak_read_i32(&mut cursor)?;
+        if value < 0 {
+            return Err(pak_index_error(format!("local compression method is negative for {:?}", entry.path)));
+        }
+        value as u32
+    };
     if local_offset != 0
         || local_compressed_size < 0 || local_compressed_size as u64 != entry.compressed_size
         || local_uncompressed_size < 0 || local_uncompressed_size as u64 != entry.uncompressed_size
-        || local_compression_method < 0 || local_compression_method as u32 != entry.compression_method_index {
+        || local_compression_method != entry.compression_method_index {
         return Err(pak_index_error(format!("local FPakEntry header disagrees with index for {:?}", entry.path)));
     }
     if version == 1 {
@@ -1547,6 +1641,9 @@ pub fn extract_unreal_pak(
     let output_directory = output_directory.as_ref();
     let footer = inspect_unreal_pak_footer(pak_path)?;
     let index = inspect_unreal_pak_index(pak_path)?;
+    if index.version > 7 {
+        return Err(pak_index_error("extraction currently supports classic PAK versions 1–7 only"));
+    }
     if index.entries.len() > options.max_files {
         return Err(pak_index_error("entry count exceeds extraction limit"));
     }
@@ -1696,7 +1793,13 @@ mod tests {
 
     #[test]
     fn inspects_unreal_pak_common_footer_and_preserves_opaque_trailer() {
-        let bytes = unreal_pak_footer_fixture(11, 64, 32, b"SIGNATURE");
+        let mut trailer = Vec::new();
+        for method in ["Zlib", "Gzip", "Oodle", "LZ4", "Zstd"] {
+            let mut slot = [0_u8; 32];
+            slot[..method.len()].copy_from_slice(method.as_bytes());
+            trailer.extend_from_slice(&slot);
+        }
+        let bytes = unreal_pak_footer_fixture(11, 64, 32, &trailer);
         let path = temp_file("unreal-pak-footer", &bytes);
         let footer = inspect_unreal_pak_footer(&path).unwrap();
         fs::remove_file(path).unwrap();
@@ -1707,8 +1810,10 @@ mod tests {
         assert_eq!(footer.index_offset, 64);
         assert_eq!(footer.index_size, 32);
         assert_eq!(footer.index_sha1, "ab".repeat(20));
-        assert_eq!(footer.bytes_after_common_prefix, 9);
+        assert_eq!(footer.bytes_after_common_prefix, 160);
         assert_eq!(footer.index_encrypted, Some(true));
+        assert_eq!(footer.compression_methods, ["Zlib", "Gzip", "Oodle", "LZ4", "Zstd"]);
+        assert_eq!(footer.compression_index_width, None);
         assert!(footer.index_range_valid);
     }
 
@@ -1855,6 +1960,10 @@ mod tests {
 
 
     fn unreal_pak_index_fixture(version: u32, compressed: bool) -> Vec<u8> {
+        unreal_pak_index_fixture_variant(version, compressed, false)
+    }
+
+    fn unreal_pak_index_fixture_variant(version: u32, compressed: bool, v8b: bool) -> Vec<u8> {
         use sha1::{Digest, Sha1};
         let mut index = Vec::new();
         pak_write_fstring("../../../Test/", &mut index);
@@ -1863,7 +1972,11 @@ mod tests {
         index.extend_from_slice(&16_i64.to_le_bytes());
         index.extend_from_slice(&(if compressed { 16_i64 } else { 32_i64 }).to_le_bytes());
         index.extend_from_slice(&32_i64.to_le_bytes());
-        index.extend_from_slice(&(if compressed { 1_i32 } else { 0_i32 }).to_le_bytes());
+        if version == 8 && !v8b {
+            index.push(if compressed { 1 } else { 0 });
+        } else {
+            index.extend_from_slice(&(if compressed { 1_i32 } else { 0_i32 }).to_le_bytes());
+        }
         if version == 1 {
             index.extend_from_slice(&123_i64.to_le_bytes());
         }
@@ -1871,8 +1984,9 @@ mod tests {
         if version >= 3 {
             if compressed {
                 index.extend_from_slice(&1_i32.to_le_bytes());
-                index.extend_from_slice(&73_i64.to_le_bytes());
-                index.extend_from_slice(&89_i64.to_le_bytes());
+                let block_start = if version == 8 && !v8b { 70_i64 } else { 73_i64 };
+                index.extend_from_slice(&block_start.to_le_bytes());
+                index.extend_from_slice(&(block_start + 16).to_le_bytes());
             }
             index.push(0);
             index.extend_from_slice(&65536_u32.to_le_bytes());
@@ -1894,6 +2008,25 @@ mod tests {
         bytes.extend_from_slice(&index_offset.to_le_bytes());
         bytes.extend_from_slice(&(index.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&hash);
+        if version == 8 {
+            let methods: &[&str] = if v8b {
+                &["Zlib", "Gzip", "Oodle", "LZ4", "Zstd"]
+            } else {
+                &["Zlib", "Gzip", "Oodle", "LZ4"]
+            };
+            for method in methods {
+                let mut slot = [0_u8; 32];
+                slot[..method.len()].copy_from_slice(method.as_bytes());
+                bytes.extend_from_slice(&slot);
+            }
+        } else if version == 9 {
+            bytes.push(0); // bIndexIsFrozen
+            for method in ["Zlib", "Gzip", "Oodle", "LZ4", "Zstd"] {
+                let mut slot = [0_u8; 32];
+                slot[..method.len()].copy_from_slice(method.as_bytes());
+                bytes.extend_from_slice(&slot);
+            }
+        }
         assert!(bytes.len() as u64 >= footer_offset);
         bytes
     }
@@ -1926,6 +2059,67 @@ mod tests {
             assert!(index.index_sha1_verified);
             assert_eq!(index.trailing_bytes, 0);
         }
+    }
+
+    #[test]
+    fn decodes_unreal_pak_v8a_and_v9_classic_indexes() {
+        for version in [8, 9] {
+            let bytes = unreal_pak_index_fixture(version, false);
+            let path = temp_file("unreal-pak-modern-classic-index", &bytes);
+            let index = inspect_unreal_pak_index(&path).unwrap();
+            fs::remove_file(path).unwrap();
+            assert_eq!(index.version, version);
+            assert_eq!(index.entries[0].compression_index_width, if version == 8 { 1 } else { 4 });
+            assert_eq!(index.entries[0].compression_method_index, 0);
+            assert_eq!(index.entries[0].compression_method, None);
+            assert!(index.index_sha1_verified);
+        }
+    }
+
+    #[test]
+    fn decodes_unreal_pak_v8b_five_method_footer_and_u32_slots() {
+        let bytes = unreal_pak_index_fixture_variant(8, true, true);
+        let path = temp_file("unreal-pak-v8b", &bytes);
+        let footer = inspect_unreal_pak_footer(&path).unwrap();
+        let index = inspect_unreal_pak_index(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(footer.compression_methods.len(), 5);
+        assert_eq!(footer.compression_index_width, Some(4));
+        assert_eq!(index.entries[0].compression_index_width, 4);
+        assert_eq!(index.entries[0].compression_method.as_deref(), Some("Zlib"));
+    }
+
+    #[test]
+    fn resolves_unreal_pak_v8_compression_method_names_and_rejects_bad_slots() {
+        let mut bytes = unreal_pak_index_fixture(8, true);
+        let path = temp_file("unreal-pak-v8-method", &bytes);
+        let index = inspect_unreal_pak_index(&path).unwrap();
+        assert_eq!(index.entries[0].compression_method.as_deref(), Some("Zlib"));
+        assert_eq!(index.entries[0].compression_method_index, 1);
+        fs::remove_file(path).unwrap();
+
+        let index_offset = 128_usize;
+        let mount_len = 4 + "../../../Test/".len() + 1;
+        let path_len = 4 + "Content/Test.uasset".len() + 1;
+        let method_index_offset = index_offset + mount_len + 4 + path_len + 24;
+        bytes[method_index_offset] = 5;
+        let footer_magic = bytes.len() - 189;
+        let digest = sha1::Sha1::digest(&bytes[index_offset..footer_magic]);
+        bytes[footer_magic + 17 + 24..footer_magic + 17 + 44].copy_from_slice(&digest);
+        let path = temp_file("unreal-pak-v8-bad-slot", &bytes);
+        assert!(inspect_unreal_pak_index(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_frozen_unreal_pak_v9_index() {
+        let mut bytes = unreal_pak_index_fixture(9, false);
+        let footer_magic = bytes.len() - 222;
+        bytes[footer_magic + 17 + 44] = 1;
+        let path = temp_file("unreal-pak-v9-frozen", &bytes);
+        assert_eq!(inspect_unreal_pak_footer(&path).unwrap().frozen_index, Some(true));
+        assert!(inspect_unreal_pak_index(&path).is_err());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

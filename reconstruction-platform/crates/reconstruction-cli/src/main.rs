@@ -49,7 +49,7 @@ enum Command {
         #[arg(long)]
         path: PathBuf,
     },
-    /// Decode and validate the classic unencrypted Unreal PAK index (versions 1–7).
+    /// Decode and validate the classic unencrypted Unreal PAK index (versions 1–9).
     InspectUnrealPakIndex {
         #[arg(long)]
         path: PathBuf,
