@@ -1,6 +1,9 @@
 //! Bounded, read-only inspectors for game container headers.
 //! This crate never executes game data or attempts to defeat encryption/DRM.
 
+mod iostore;
+pub use iostore::{inspect_unreal_iostore_toc, IoStoreChunkId, IoStoreChunkLocation, IoStoreCompressionBlock, IoStorePartition, IoStoreTocReport};
+
 mod unity_serialized;
 pub use unity_serialized::{inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, MetadataEndianness, UnityExternalReference, UnityScriptTypeReference, UnitySerializedFileError, UnitySerializedFileHeader, UnitySerializedFileObjects, UnitySerializedObject, UnitySerializedType, UnitySharedTypeTree, UnityTypeTreeNode};
 

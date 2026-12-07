@@ -111,3 +111,16 @@ Thumb `TBB` and `TBH` table recovery supports both `PC` and statically recovered
 
 
 The Linux test suite also performs a bounded static-disassembly smoke test against its own compiler-produced ELF test executable. This complements synthetic format fixtures with a real ELF produced by the active Rust toolchain; the inspected file is only read and is never executed by the analyzer.
+
+
+## Unreal IoStore (.utoc / .ucas)
+
+The read-only IoStore inspector validates the fixed 144-byte TOC header and parses TOC versions 1–9. It exposes chunk IDs, 40-bit chunk offsets and lengths, compression block descriptors, codec names, container flags, optional signatures, directory-index boundaries, per-chunk metadata presence, and matching UCAS partition paths/sizes. Chunk ranges are mapped to the compression-block table and each block is checked against its UCAS partition when that partition is present.
+
+Command:
+
+```powershell
+cargo run -p reconstruction-cli -- inspect-unreal-io-store --path "C:\\Games\\Example\\Content\\Paks\\pakchunk0-Windows.utoc"
+```
+
+The parser is inspection-only. It does not decrypt encrypted containers, verify signatures, decode the directory index into filenames, or extract/decompress UCAS payloads. TOC v10+ is rejected because its AES-CTR IV section changes the body layout. Counts and section sizes are bounded before allocation. Missing UCAS partitions are reported; present partitions are range-validated.

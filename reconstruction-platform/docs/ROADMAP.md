@@ -191,3 +191,14 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Résoudre les tables A32 `LDR pc, [Rn, Rm, LSL #2]` lorsque la base `Rn` est statiquement récupérable et que l'index `Rm` possède une borne explicite ; lire les entrées dans les sections de données bornées et valider les cibles exécutables.
 
 - [x] Résoudre les tables Thumb `TBB`/`TBH` dont la base mémoire est un registre statiquement récupérable (pas uniquement `PC`), y compris lorsque la table réside dans une section de données en lecture seule ; conserver le PC architectural de l'instruction comme base des destinations.
+
+
+### Unreal IoStore structural inspection
+
+- [x] Parse bounded IoStore TOC versions 1–9, including chunk IDs, chunk locations, compression blocks, method names, signature/directory-index boundaries, chunk metadata and UCAS partition mapping.
+- [x] Validate chunk-to-block ranges and block-to-partition payload bounds; report missing UCAS partitions without pretending the data is readable.
+- [ ] Decode the IoStore directory index into filenames and package paths.
+- [ ] Validate against legal real-world TOC/UCAS fixtures from multiple Unreal Engine versions and game-specific variants.
+- [ ] Add supported AES key-input handling only for user-provided keys; never bypass container protection.
+- [ ] Add per-block decompression and chunk reconstruction after real-container validation.
+- [ ] Parse Zen package summaries, imports, exports, export bundles and package-store relationships.
