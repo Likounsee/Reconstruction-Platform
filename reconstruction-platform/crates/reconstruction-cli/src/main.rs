@@ -510,9 +510,14 @@ fn analyze_unreal_iostore(
         }
         // Resolve package-local import-map entries only when the package name and public hash
         // identify exactly one target. Keep ambiguous or absent relationships explicit.
-        for (package_report, (source_id, _source_name, imports, imported_names, imported_hashes, _exports)) in
-            package_reports.iter_mut().zip(parsed_package_links.iter())
-        {
+        for package_report in &mut package_reports {
+            let source_id = package_report["package_id"].as_str()
+                .and_then(|value| u64::from_str_radix(value, 16).ok());
+            let Some((_, _source_name, imports, imported_names, imported_hashes, _exports)) =
+                parsed_package_links.iter().find(|(package_id, ..)| Some(*package_id) == source_id)
+            else {
+                continue;
+            };
             let mut resolved = Vec::with_capacity(imports.len());
             for (import_index, raw) in imports.iter().copied().enumerate() {
                 let kind = raw >> 62;
@@ -601,7 +606,6 @@ fn analyze_unreal_iostore(
             package_report["zen"]["resolved_import_count"] = serde_json::json!(
                 package_report["zen"]["resolved_imports"].as_array().map_or(0, |items| items.iter().filter(|item| item["resolved"] == true).count())
             );
-            let _ = source_id;
         }
 
         let report = serde_json::json!({
