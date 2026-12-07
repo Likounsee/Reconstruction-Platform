@@ -3783,6 +3783,21 @@ fn materialize_unity_nested_prefab_overlays(
 
     unsupported_operations += unresolved_operations.len();
 
+    let fully_materialized = unresolved_targets.is_empty()
+        && unsupported_reference_overrides == 0
+        && unresolved_reference_overrides.is_empty()
+        && unresolved_operations.is_empty();
+    let mut remaining_work = Vec::new();
+    if !unresolved_targets.is_empty() {
+        remaining_work.push("resolve missing or ambiguous object/component scene mappings");
+    }
+    if unsupported_reference_overrides > 0 || !unresolved_reference_overrides.is_empty() {
+        remaining_work.push("resolve unsupported or ambiguous PPtr overrides");
+    }
+    if !unresolved_operations.is_empty() {
+        remaining_work.push("resolve add/remove operations whose targets or owners are not uniquely mapped");
+    }
+
     serde_json::json!({
         "attempted": true,
         "scalar_overlays_applied": applied_object_overrides + applied_component_overrides,
@@ -3801,13 +3816,10 @@ fn materialize_unity_nested_prefab_overlays(
         "unresolved_operation_count": unresolved_operations.len(),
         "unresolved_operations": unresolved_operations,
         "unmaterialized_add_remove_operation_count": unsupported_operations,
-        "scalar_overlays_materialized": unresolved_targets.is_empty() && unsupported_reference_overrides == 0,
-        "reference_overrides_materialized": unresolved_reference_overrides.is_empty(),
-        "fully_materialized": false,
-        "remaining_work": [
-            "materialize nested Prefab added GameObjects and components through unique scene mappings",
-            "recursively compose deeper nested Prefab instances and variants"
-        ]
+        "scalar_overlays_materialized": unresolved_targets.is_empty(),
+        "reference_overrides_materialized": unsupported_reference_overrides == 0 && unresolved_reference_overrides.is_empty(),
+        "fully_materialized": fully_materialized,
+        "remaining_work": remaining_work
     })
 }
 
@@ -5320,7 +5332,7 @@ mod tests {
         assert_eq!(report["object_and_transform_overlays_applied"], 3);
         assert_eq!(report["unresolved_target_count"], 0);
         assert_eq!(report["scalar_overlays_materialized"], true);
-        assert_eq!(report["fully_materialized"], false);
+        assert_eq!(report["fully_materialized"], true);
         assert_eq!(scene[0]["name"], "Nested weapon");
         assert_eq!(scene[0]["active"], false);
         assert_eq!(scene[0]["transform"]["local_position"][0], 12.5);
