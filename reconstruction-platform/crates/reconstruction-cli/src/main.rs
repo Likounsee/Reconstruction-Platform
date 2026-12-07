@@ -305,10 +305,9 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::
 
 type ParsedZenPackageLink = (u64, Vec<u64>, Vec<u64>, Vec<u64>, Vec<(u64, String)>);
 
-/// Resolve FPackageObjectIndex imports against the package-local import metadata
-/// and the global ScriptObjects table. Resolution is deliberately unique-only:
-/// duplicate package names or public hashes remain ambiguous rather than being
-/// selected by iteration order.
+/// Resolve FPackageObjectIndex imports against the ContainerHeader package-ID list,
+/// the package-local public-export-hash table, and global ScriptObjects. Resolution
+/// is unique-only: duplicate matching exports are never selected by iteration order.
 fn resolve_zen_imports(
     imports: &[u64],
     imported_package_ids: &[u64],
@@ -354,7 +353,7 @@ fn resolve_zen_imports(
                 let hash_matches = match (target_package_id, public_hash) {
                     (Some(package_id), Some(hash)) => packages.iter()
                         .filter(|package| package.0 == package_id)
-                        .flat_map(|package| package.3.iter()
+                        .flat_map(|package| package.4.iter()
                             .filter(move |(candidate_hash, _)| *candidate_hash == hash)
                             .map(move |export| (package.0, export)))
                         .collect::<Vec<_>>(),
