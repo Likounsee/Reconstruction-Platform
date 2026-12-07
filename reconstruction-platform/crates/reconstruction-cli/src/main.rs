@@ -1093,7 +1093,7 @@ fn analyze_unreal_iostore(
                     "imported_package_ids": package.imported_package_ids.iter()
                         .map(|id| format!("{id:016x}")).collect::<Vec<_>>(),
                     "shader_map_hash_count": package.shader_map_hashes.len(),
-                    "chunk_present": chunk_lookup.contains_key(&(package.package_id, 0, UE5_EXPORT_BUNDLE_DATA)),
+                    "base_export_bundle_chunk_present": chunk_lookup.contains_key(&(package.package_id, 0, UE5_EXPORT_BUNDLE_DATA)),
                 })).collect::<Vec<_>>(),
                 "redirect_name_count": header.redirect_names.len(),
                 "localized_package_count": header.localized_packages.len(),
