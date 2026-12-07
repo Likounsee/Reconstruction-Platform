@@ -477,9 +477,9 @@ impl<'a> ZenImportResolver<'a> {
                             "package-import package index is outside the ContainerHeader imported-package list"
                         } else if public_hash.is_none() {
                             "public-export-hash index is outside the package hash table"
-                        } else if self.optional_segment_package_ids.contains(&target_package_id.unwrap()) {
+                        } else if target_package_id.is_some_and(|id| self.optional_segment_package_ids.contains(&id)) {
                             "target package is listed in the ContainerHeader optional-segment table; optional-segment chunks are not extracted"
-                        } else if !self.package_ids.contains(&target_package_id.unwrap()) {
+                        } else if !target_package_id.is_some_and(|id| self.package_ids.contains(&id)) {
                             "target package is not present or could not be parsed in the analyzed container"
                         } else if hash_matches.is_empty() {
                             "no target export or cell export matches the public hash"
