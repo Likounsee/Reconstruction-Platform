@@ -26,6 +26,14 @@ La commande produit un rapport JSON contenant :
 
 Le rapport `analyze` distingue désormais `engines` (familles détectées) de `components` (sous-systèmes présents dans les fichiers : Unity Mono/IL2CPP, Unreal IoStore/PAK, Godot GDScript/GDExtension, VPK, etc.). Chaque résultat conserve ses preuves et un niveau de confiance. La présence d'un composant ne prouve pas son chargement effectif.
 
+## Unreal PAK
+
+La commande `inspect-unreal-pak` recherche le footer dans les derniers 1 Mio du fichier et valide le préfixe commun (magic, version 1–11, offset/taille de l’index et empreinte SHA-1). La plage de l’index doit se terminer avant le footer ; les footers ambigus sont refusés. Les octets de métadonnées qui suivent le préfixe commun restent opaques. L’empreinte est rapportée, mais pas encore recalculée : l’index n’est pas encore décodé, son chiffrement n’est pas inféré et aucune entrée n’est extraite. Cette étape n’est donc pas une prise en charge complète des archives PAK.
+
+```sh
+cargo run -p reconstruction-cli -- inspect-unreal-pak --path path/to/pakchunk0-Windows.pak
+```
+
 ## Identification multi-moteurs
 
 La commande `analyze` ne s'appuie pas uniquement sur les extensions. Le fingerprinting agrège des indices de chemin et de signature, conserve la provenance de chaque indice et classe séparément les familles détectées. Les marqueurs forts sont prioritaires ; les indices secondaires n'ajoutent qu'un bonus de confiance plafonné pour éviter qu'une grande quantité de fichiers génériques ne fasse artificiellement monter un résultat.
