@@ -3797,7 +3797,12 @@ fn materialize_unity_nested_prefab_overlays(
                 let parent_owners = game_objects.iter().filter(|object| {
                     key(&object["transform"]).as_ref() == Some(&parent_key)
                 }).count();
-                if parent_owners != 1 {
+                if parent_owners == 0
+                    && pending_added_game_object_reference_keys.contains(&parent_key)
+                {
+                    // The parent may be added later in this same operation
+                    // batch. Its existence is checked after all additions.
+                } else if parent_owners != 1 {
                     unresolved_operations.push(serde_json::json!({
                         "operation":"add_game_object",
                         "target":operation["target"],
