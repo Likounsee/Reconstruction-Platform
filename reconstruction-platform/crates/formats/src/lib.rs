@@ -27,6 +27,9 @@ const MAX_HEADER_BYTES: u64 = 1024 * 1024;
 const MAX_PCK_ENTRIES: u32 = 250_000;
 const MAX_PCK_PATH_BYTES: u32 = 16 * 1024;
 const MAX_PCK_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_UNREAL_PAK_FOOTER_SCAN_BYTES: u64 = 1024 * 1024;
+const UNREAL_PAK_MAGIC: u32 = 0x5A6F12E1;
+const UNREAL_PAK_COMMON_FOOTER_BYTES: usize = 44;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "format", rename_all = "snake_case")]
@@ -93,6 +96,23 @@ pub struct GodotPckEntry {
     pub flags: u32,
     pub encrypted: bool,
     pub removal: bool,
+}
+
+/// Validated common prefix of an Unreal Engine PAK footer.
+/// Version-specific fields after the common 44-byte prefix are deliberately
+/// left opaque until their exact layout is selected by the format version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealPakFooter {
+    pub version: u32,
+    pub footer_offset: u64,
+    pub index_offset: u64,
+    pub index_size: u64,
+    pub index_sha1: String,
+    pub common_prefix_size: u32,
+    pub bytes_after_common_prefix: u64,
+    pub index_range_valid: bool,
+    /// Encryption state is not inferred from the common footer prefix.
+    pub index_encrypted: Option<bool>,
 }
 
 #[derive(Debug, Error)]
@@ -1013,6 +1033,81 @@ pub fn extract_unityfs(
     result
 }
 
+/// Read and validate the stable 44-byte common prefix of an Unreal PAK footer.
+/// The footer may be followed by a signing trailer, so a bounded tail scan is used.
+/// This does not parse the index or claim to know version-specific encryption flags.
+pub fn inspect_unreal_pak_footer(path: impl AsRef<Path>) -> Result<UnrealPakFooter, FormatError> {
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(|error| io_error(path, error))?;
+    let actual_size = file.metadata().map_err(|error| io_error(path, error))?.len();
+    if actual_size < UNREAL_PAK_COMMON_FOOTER_BYTES as u64 {
+        return Err(FormatError::UnknownFormat);
+    }
+
+    let scan_size = actual_size.min(MAX_UNREAL_PAK_FOOTER_SCAN_BYTES);
+    let scan_start = actual_size - scan_size;
+    let scan_len = usize::try_from(scan_size).map_err(|_| FormatError::InvalidHeader {
+        format: "Unreal PAK", reason: "footer scan size cannot fit in memory".into(),
+    })?;
+    let mut tail = vec![0_u8; scan_len];
+    file.seek(SeekFrom::Start(scan_start)).map_err(|error| io_error(path, error))?;
+    file.read_exact(&mut tail).map_err(|error| io_error(path, error))?;
+
+    let mut valid = Vec::new();
+    if tail.len() >= UNREAL_PAK_COMMON_FOOTER_BYTES {
+        for position in (0..=tail.len() - UNREAL_PAK_COMMON_FOOTER_BYTES).rev() {
+            let magic = u32::from_le_bytes(tail[position..position + 4].try_into().expect("fixed slice"));
+            if magic != UNREAL_PAK_MAGIC {
+                continue;
+            }
+            let version = u32::from_le_bytes(tail[position + 4..position + 8].try_into().expect("fixed slice"));
+            if !(1..=11).contains(&version) {
+                continue;
+            }
+            let index_offset = u64::from_le_bytes(tail[position + 8..position + 16].try_into().expect("fixed slice"));
+            let index_size = u64::from_le_bytes(tail[position + 16..position + 24].try_into().expect("fixed slice"));
+            let index_end = match index_offset.checked_add(index_size) {
+                Some(end) => end,
+                None => continue,
+            };
+            let footer_offset = scan_start + position as u64;
+            if index_offset == 0 || index_size == 0 || index_end > footer_offset {
+                continue;
+            }
+
+            let hash_bytes = &tail[position + 24..position + 44];
+            let mut index_sha1 = String::with_capacity(40);
+            for byte in hash_bytes {
+                use std::fmt::Write as _;
+                let _ = write!(index_sha1, "{byte:02x}");
+            }
+            valid.push(UnrealPakFooter {
+                version,
+                footer_offset,
+                index_offset,
+                index_size,
+                index_sha1,
+                common_prefix_size: UNREAL_PAK_COMMON_FOOTER_BYTES as u32,
+                bytes_after_common_prefix: actual_size - (footer_offset + UNREAL_PAK_COMMON_FOOTER_BYTES as u64),
+                index_range_valid: true,
+                index_encrypted: None,
+            });
+        }
+    }
+
+    match valid.len() {
+        1 => Ok(valid.remove(0)),
+        0 => Err(FormatError::InvalidHeader {
+            format: "Unreal PAK",
+            reason: format!("no valid PAK footer found in the last {scan_size} bytes (or index range is invalid)"),
+        }),
+        _ => Err(FormatError::InvalidHeader {
+            format: "Unreal PAK",
+            reason: "multiple plausible PAK footers were found; refusing an ambiguous interpretation".into(),
+        }),
+    }
+}
+
 /// Inspect only validated container metadata. No file contents are extracted.
 pub fn inspect_container(path: impl AsRef<Path>) -> Result<FormatInspection, FormatError> {
     let path = path.as_ref();
@@ -1062,6 +1157,56 @@ mod tests {
         let size_offset = 8 + 4 + 7 + 11;
         bytes[size_offset..size_offset + 8].copy_from_slice(&len.to_be_bytes());
         bytes
+    }
+
+    fn unreal_pak_footer_fixture(version: u32, index_offset: u64, index_size: u64, trailer: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x41; 128];
+        bytes.extend_from_slice(&UNREAL_PAK_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&index_offset.to_le_bytes());
+        bytes.extend_from_slice(&index_size.to_le_bytes());
+        bytes.extend_from_slice(&[0xAB; 20]);
+        bytes.extend_from_slice(trailer);
+        bytes
+    }
+
+    #[test]
+    fn inspects_unreal_pak_common_footer_and_preserves_opaque_trailer() {
+        let bytes = unreal_pak_footer_fixture(11, 64, 32, b"SIGNATURE");
+        let path = temp_file("unreal-pak-footer", &bytes);
+        let footer = inspect_unreal_pak_footer(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(footer.version, 11);
+        assert_eq!(footer.footer_offset, 128);
+        assert_eq!(footer.index_offset, 64);
+        assert_eq!(footer.index_size, 32);
+        assert_eq!(footer.index_sha1, "ab".repeat(20));
+        assert_eq!(footer.bytes_after_common_prefix, 9);
+        assert_eq!(footer.index_encrypted, None);
+        assert!(footer.index_range_valid);
+    }
+
+    #[test]
+    fn rejects_unreal_pak_footer_with_index_outside_file() {
+        let bytes = unreal_pak_footer_fixture(8, 120, 32, b"");
+        let path = temp_file("unreal-pak-invalid-range", &bytes);
+        assert!(matches!(
+            inspect_unreal_pak_footer(&path),
+            Err(FormatError::InvalidHeader { format: "Unreal PAK", .. })
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_unreal_pak_unknown_version_and_short_file() {
+        let bytes = unreal_pak_footer_fixture(99, 64, 32, b"");
+        let path = temp_file("unreal-pak-version", &bytes);
+        assert!(inspect_unreal_pak_footer(&path).is_err());
+        fs::remove_file(path).unwrap();
+
+        let path = temp_file("unreal-pak-short", b"PAK");
+        assert!(matches!(inspect_unreal_pak_footer(&path), Err(FormatError::UnknownFormat)));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
