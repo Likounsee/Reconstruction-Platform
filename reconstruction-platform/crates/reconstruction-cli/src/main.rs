@@ -5279,7 +5279,7 @@ mod tests {
             &make_mapping("Assets/Base.prefab",70,80,911),
             &mut scene
         );
-        assert_eq!(base_report["reference_overrides_materialized"],1);
+        assert_eq!(base_report["reference_overrides_materialized"],true);
         assert_eq!(scene[0]["transform"]["parent"]["path_id"],911);
 
         let derived_report = materialize_unity_nested_prefab_overlays(
@@ -5287,7 +5287,7 @@ mod tests {
             &make_mapping("Assets/Derived.prefab",700,800,921),
             &mut scene
         );
-        assert_eq!(derived_report["reference_overrides_materialized"],1);
+        assert_eq!(derived_report["reference_overrides_materialized"],true);
         assert_eq!(scene[0]["transform"]["parent"]["path_id"],921);
 
         let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut scene);
