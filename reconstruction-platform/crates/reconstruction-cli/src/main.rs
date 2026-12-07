@@ -3617,6 +3617,10 @@ fn materialize_unity_nested_prefab_overlays(
             });
             if let Some(components) = object["components"].as_array_mut() {
                 for component in components {
+                    let component_reference = serde_json::json!({
+                        "file_path": component["file_path"],
+                        "path_id": component["path_id"]
+                    });
                     if let Some(references) = component["references"].as_array_mut() {
                         for edge in references {
                             let target = key(&serde_json::json!({
@@ -3631,10 +3635,7 @@ fn materialize_unity_nested_prefab_overlays(
                                 unresolved_operations.push(serde_json::json!({
                                     "operation": "remove_game_object",
                                     "owner": owner,
-                                    "component": {
-                                        "file_path": component["file_path"],
-                                        "path_id": component["path_id"]
-                                    },
+                                    "component": component_reference,
                                     "property_path": edge["property_path"],
                                     "removed_target": {
                                         "file_path": edge["target_file_path"],
