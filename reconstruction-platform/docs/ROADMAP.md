@@ -215,4 +215,6 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [ ] Decode global ScriptCells identity, optional-segment packages and cross-container references.
 - [ ] Support legacy separate-name ScriptObjects layouts, optional-segment/cross-container import resolution and validate identity joins against legal real-world UE5 package corpora.
 - [x] Add an automatic UE5 IoStore pass: locate/extract ContainerHeader type 6, validate container identity, resolve base package IDs to ExportBundleData type 1 chunks, extract packages, run Zen summary parsing and emit a bounded JSON dependency manifest. UE4 type 10 and optional segments are explicitly reported as unsupported in this first pass.
+- [x] Expose bounded raw serialized payload extraction for regular Zen exports and Verse Cell exports, with validated absolute serial ranges and a 256 MiB per-export cap; add a CLI command for regular exports.
+- [ ] Decode UObject property serialization (tagged and unversioned layouts), including nested structs/arrays/maps, object references and version-dependent terminators; unversioned data requires validated property mappings.
 - [ ] Resolve remaining cross-package object identities, legacy ScriptObjects layouts and UObject property serialization.

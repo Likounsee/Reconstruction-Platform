@@ -452,6 +452,41 @@ fn build_dependency_load_order(
     }
 }
 
+
+const MAX_ZEN_EXPORT_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_zen_serial_range(bytes: &[u8], offset: u64, size: u64, label: &str) -> Result<Vec<u8>, FormatError> {
+    if size > MAX_ZEN_EXPORT_PAYLOAD_BYTES {
+        return Err(invalid(format!("{label} payload exceeds the 256 MiB extraction limit")));
+    }
+    let start = usize::try_from(offset).map_err(|_| invalid(format!("{label} offset does not fit memory address space")))?;
+    let length = usize::try_from(size).map_err(|_| invalid(format!("{label} size does not fit memory address space")))?;
+    let end = start.checked_add(length).ok_or_else(|| invalid(format!("{label} range overflows")))?;
+    Ok(bytes.get(start..end).ok_or_else(|| invalid(format!("{label} range exceeds the package chunk")))?.to_vec())
+}
+
+/// Read one validated regular export payload from the same extracted Zen package chunk.
+pub fn read_unreal_zen_export_payload(path: impl AsRef<Path>, report: &ZenPackageSummaryReport, export_index: u32) -> Result<Vec<u8>, FormatError> {
+    let path = path.as_ref();
+    let metadata = fs::metadata(path).map_err(|e| crate::io_error(path, e))?;
+    if metadata.len() < 32 || metadata.len() > MAX_PACKAGE_BYTES { return Err(invalid(format!("package size {} is outside the supported range", metadata.len()))); }
+    let export = report.exports.get(export_index as usize).filter(|entry| entry.index == export_index)
+        .ok_or_else(|| invalid(format!("regular export index {export_index} does not exist")))?;
+    let bytes = fs::read(path).map_err(|e| crate::io_error(path, e))?;
+    read_zen_serial_range(&bytes, export.absolute_serial_offset, export.cooked_serial_size, "regular export")
+}
+
+/// Read one validated Verse Cell export payload from the same extracted Zen package chunk.
+pub fn read_unreal_zen_cell_export_payload(path: impl AsRef<Path>, report: &ZenPackageSummaryReport, export_index: u32) -> Result<Vec<u8>, FormatError> {
+    let path = path.as_ref();
+    let metadata = fs::metadata(path).map_err(|e| crate::io_error(path, e))?;
+    if metadata.len() < 32 || metadata.len() > MAX_PACKAGE_BYTES { return Err(invalid(format!("package size {} is outside the supported range", metadata.len()))); }
+    let export = report.cell_exports.get(export_index as usize)
+        .ok_or_else(|| invalid(format!("Verse Cell export index {export_index} does not exist")))?;
+    let bytes = fs::read(path).map_err(|e| crate::io_error(path, e))?;
+    read_zen_serial_range(&bytes, export.absolute_serial_offset, export.cooked_serial_size, "Verse Cell export")
+}
+
 /// Inspect an already extracted Zen package chunk. The version argument is the
 /// EIoContainerHeaderVersion read from the matching ContainerHeader chunk.
 pub fn inspect_unreal_zen_package_summary(
@@ -863,6 +898,15 @@ mod tests {
     fn put_u32(b: &mut Vec<u8>, v: u32) { b.extend_from_slice(&v.to_le_bytes()); }
     fn put_i32(b: &mut Vec<u8>, v: i32) { b.extend_from_slice(&v.to_le_bytes()); }
     fn put_u64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
+
+
+    #[test]
+    fn reads_bounded_zen_export_serial_ranges() {
+        assert_eq!(read_zen_serial_range(b"0123456789", 2, 4, "test").unwrap(), b"2345");
+        assert!(read_zen_serial_range(b"0123456789", 8, 4, "test").is_err());
+        assert!(read_zen_serial_range(b"0123456789", u64::MAX, 1, "test").is_err());
+        assert!(read_zen_serial_range(b"0123456789", 0, MAX_ZEN_EXPORT_PAYLOAD_BYTES + 1, "test").is_err());
+    }
 
     #[test]
     fn parses_imported_package_name_batch_and_number_suffixes() {

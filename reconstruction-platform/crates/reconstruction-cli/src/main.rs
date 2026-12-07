@@ -3,7 +3,7 @@ use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BIN
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, read_unreal_zen_export_payload, read_unreal_zen_cell_export_payload, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
 use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -90,6 +90,14 @@ enum Command {
         /// EIoContainerHeaderVersion from the matching IoStore ContainerHeader (0–5).
         #[arg(long)]
         container_header_version: u32,
+    },
+    /// Extract one bounded serialized payload from a Zen regular export.
+    ExtractUnrealZenExport {
+        #[arg(long)] path: PathBuf,
+        #[arg(long)] container_header_version: u32,
+        #[arg(long)] export_index: u32,
+        /// New output file; existing files are never overwritten.
+        #[arg(long)] output: PathBuf,
     },
     /// Inspect an already extracted Unreal IoStore ContainerHeader chunk (versions 3–5).
     InspectUnrealContainerHeader {
@@ -1110,6 +1118,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectUnrealZenPackage { path, container_header_version } => {
             let report = inspect_unreal_zen_package_summary(path, container_header_version)?;
             print_json(&report)?;
+        }
+        Command::ExtractUnrealZenExport { path, container_header_version, export_index, output } => {
+            let report = inspect_unreal_zen_package_summary(&path, container_header_version)?;
+            let payload = read_unreal_zen_export_payload(&path, &report, export_index)?;
+            let mut destination = fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
+            destination.write_all(&payload)?;
+            println!("extracted Zen export {export_index}: {} bytes -> {}", payload.len(), output.display());
         }
         Command::InspectUnrealContainerHeader { path } => {
             let report = inspect_unreal_iostore_container_header(path)?;

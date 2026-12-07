@@ -38,6 +38,14 @@ cargo run -p reconstruction-cli -- inspect-unreal-pak-index --path path/to/pakch
 cargo run -p reconstruction-cli -- extract-unreal-pak --path path/to/pakchunk0-Windows.pak --output ./pak-extracted
 ```
 
+### Unreal Zen export payloads
+
+The `extract-unreal-zen-export` command reads one regular export's serialized byte range from an already extracted `ExportBundleData.zen` package chunk. It parses the package summary, uses the validated absolute serial offset and cooked serial size, caps output at 256 MiB, and creates the destination without overwriting existing files. This is raw export data, **not** decoded UObject properties. Tagged/unversioned property layouts, type metadata, bulk data and object-reference decoding remain separate work; unversioned data requires validated property mappings. Verse Cell payload extraction is exposed by the formats library but is not yet wired to this CLI command.
+
+```sh
+cargo run -p reconstruction-cli -- extract-unreal-zen-export --path ./ExportBundleData.zen --container-header-version 3 --export-index 0 --output ./export-000000.bin
+```
+
 ## Identification multi-moteurs
 
 La commande `analyze` ne s'appuie pas uniquement sur les extensions. Le fingerprinting agrège des indices de chemin et de signature, conserve la provenance de chaque indice et classe séparément les familles détectées. Les marqueurs forts sont prioritaires ; les indices secondaires n'ajoutent qu'un bonus de confiance plafonné pour éviter qu'une grande quantité de fichiers génériques ne fasse artificiellement monter un résultat.

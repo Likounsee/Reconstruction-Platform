@@ -8,7 +8,7 @@ mod script_objects;
 pub use script_objects::{inspect_unreal_script_objects, ZenScriptObject, ZenScriptObjectsReport};
 
 mod zen;
-pub use zen::{inspect_unreal_zen_package_summary, ZenCustomVersion, ZenDependencyBundleHeader, ZenDependencyEdge, ZenExportBundleEntry, ZenPackageExport, ZenPackageSummaryReport, ZenPackageVersioningInfo, ZenCellExport};
+pub use zen::{read_unreal_zen_export_payload, read_unreal_zen_cell_export_payload, inspect_unreal_zen_package_summary, ZenCustomVersion, ZenDependencyBundleHeader, ZenDependencyEdge, ZenExportBundleEntry, ZenPackageExport, ZenPackageSummaryReport, ZenPackageVersioningInfo, ZenCellExport};
 
 mod iostore;
 pub use iostore::{extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, IoStoreChunkExtractionReport, inspect_unreal_iostore_toc, IoStoreChunkId, IoStoreChunkLocation, IoStoreCompressionBlock, IoStoreDirectoryEntry, IoStoreDirectoryIndex, IoStoreFileEntry, IoStoreIndexedFile, IoStorePartition, IoStoreTocReport};
