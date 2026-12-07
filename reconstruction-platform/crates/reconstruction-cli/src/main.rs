@@ -6048,10 +6048,10 @@ mod tests {
             &derived_readd_and_override,&derived_mapping,&mut scene
         );
         assert_eq!(scene.len(),2);
-        assert_eq!(scene[0]["name"],"Reintroduced by derived");
-        assert_eq!(scene[1]["components"][0]["references"][0]["target_file_path"],"level0");
-        assert_eq!(scene[1]["components"][0]["references"][0]["target_path_id"],100);
-        assert_eq!(scene[1]["components"][0]["references"][0]["target_resolved"],true);
+        assert_eq!(scene[1]["name"],"Reintroduced by derived");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_file_path"],"level0");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"],100);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"],true);
         assert_eq!(derived_report["reference_overrides_applied"],1);
         assert_eq!(derived_report["added_game_objects_materialized"],1);
         assert_eq!(derived_report["fully_materialized"],true);
