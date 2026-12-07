@@ -1628,7 +1628,7 @@ fn verify_unreal_pak_local_header(
 }
 
 /// Extract only stored (uncompressed), non-encrypted entries from a classic
-/// Unreal PAK v1–v7. Compressed/encrypted entries are rejected, never skipped.
+/// Unreal PAK v1–v9. Compressed/encrypted entries are rejected, never skipped.
 pub fn extract_unreal_pak(
     pak_path: impl AsRef<Path>,
     output_directory: impl AsRef<Path>,
@@ -1641,8 +1641,8 @@ pub fn extract_unreal_pak(
     let output_directory = output_directory.as_ref();
     let footer = inspect_unreal_pak_footer(pak_path)?;
     let index = inspect_unreal_pak_index(pak_path)?;
-    if index.version > 7 {
-        return Err(pak_index_error("extraction currently supports classic PAK versions 1–7 only"));
+    if index.version > 9 {
+        return Err(pak_index_error("extraction currently supports classic PAK versions 1–9 only"));
     }
     if index.entries.len() > options.max_files {
         return Err(pak_index_error("entry count exceeds extraction limit"));
@@ -1857,7 +1857,11 @@ mod tests {
         local_header.extend_from_slice(&0_i64.to_le_bytes());
         local_header.extend_from_slice(&(payload.len() as i64).to_le_bytes());
         local_header.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        local_header.extend_from_slice(&0_i32.to_le_bytes());
+        if version == 8 {
+            local_header.push(0);
+        } else {
+            local_header.extend_from_slice(&0_i32.to_le_bytes());
+        }
         if version == 1 { local_header.extend_from_slice(&123_i64.to_le_bytes()); }
         local_header.extend_from_slice(&entry_hash);
         if version >= 3 {
@@ -1872,7 +1876,11 @@ mod tests {
         index.extend_from_slice(&(entry_offset as i64).to_le_bytes());
         index.extend_from_slice(&(payload.len() as i64).to_le_bytes());
         index.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        index.extend_from_slice(&0_i32.to_le_bytes());
+        if version == 8 {
+            index.push(0);
+        } else {
+            index.extend_from_slice(&0_i32.to_le_bytes());
+        }
         if version == 1 { index.extend_from_slice(&123_i64.to_le_bytes()); }
         index.extend_from_slice(&entry_hash);
         if version >= 3 {
@@ -1898,12 +1906,26 @@ mod tests {
         bytes.extend_from_slice(&index_offset.to_le_bytes());
         bytes.extend_from_slice(&(index.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&index_hash);
+        if version == 8 {
+            for method in ["Zlib", "Gzip", "Oodle", "LZ4"] {
+                let mut slot = [0_u8; 32];
+                slot[..method.len()].copy_from_slice(method.as_bytes());
+                bytes.extend_from_slice(&slot);
+            }
+        } else if version == 9 {
+            bytes.push(0); // bIndexIsFrozen
+            for method in ["Zlib", "Gzip", "Oodle", "LZ4", "Zstd"] {
+                let mut slot = [0_u8; 32];
+                slot[..method.len()].copy_from_slice(method.as_bytes());
+                bytes.extend_from_slice(&slot);
+            }
+        }
         bytes
     }
 
     #[test]
     fn extracts_unreal_pak_stored_entries_and_verifies_payload_sha1() {
-        for version in [1, 2, 3] {
+        for version in [1, 2, 3, 8, 9] {
             let payload = b"unreal pak stored payload";
             let pack = temp_file("unreal-pak-extract", &unreal_pak_raw_fixture(version, "Content/Test.uasset", payload));
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -1912,6 +1934,21 @@ mod tests {
             assert_eq!(report.files_extracted, 1);
             assert_eq!(report.bytes_extracted, payload.len() as u64);
             assert_eq!(fs::read(output.join("Content/Test.uasset")).unwrap(), payload);
+            fs::remove_dir_all(output).unwrap();
+            fs::remove_file(pack).unwrap();
+        }
+    }
+
+    #[test]
+    fn extracts_unreal_pak_v8a_and_v9_stored_entries() {
+        for version in [8, 9] {
+            let payload = b"modern classic pak stored payload";
+            let pack = temp_file("unreal-pak-modern-extract", &unreal_pak_raw_fixture(version, "Content/Modern.uasset", payload));
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let output = std::env::temp_dir().join(format!("reconstruction-pak-modern-output-{version}-{nonce}"));
+            let report = extract_unreal_pak(&pack, &output, &ExtractionOptions::default()).unwrap();
+            assert_eq!(report.files_extracted, 1);
+            assert_eq!(fs::read(output.join("Content/Modern.uasset")).unwrap(), payload);
             fs::remove_dir_all(output).unwrap();
             fs::remove_file(pack).unwrap();
         }

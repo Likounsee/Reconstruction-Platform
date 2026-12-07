@@ -54,7 +54,7 @@ enum Command {
         #[arg(long)]
         path: PathBuf,
     },
-    /// Extract stored, non-encrypted entries from a classic Unreal PAK v1–v7.
+    /// Extract stored, non-encrypted entries from a classic Unreal PAK v1–v9.
     ExtractUnrealPak {
         #[arg(long)]
         path: PathBuf,
