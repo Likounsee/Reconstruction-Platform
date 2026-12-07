@@ -13,7 +13,8 @@
 - [x] Score de confiance conservateur : un marqueur fort domine, les indices secondaires ne peuvent ajouter qu'un bonus plafonné.
 - [x] Rapport d'analyse séparant les familles de moteurs des fingerprints de composants (Mono/IL2CPP, Unreal IoStore/PAK, Godot GDScript/GDExtension, Source VPK, etc.) avec preuves et limites explicites.
 - [x] Lecture structurée des descripteurs Unreal `.uproject` et `.uplugin` : version de schéma, association moteur, modules, types/phases de chargement, plugins activés/désactivés et plateformes cibles, avec diagnostics et limite de taille.
-- [ ] Analyse des conteneurs Unreal PAK/IoStore (footers, index, chunks, compression et chiffrement) ; aucune extraction Unreal n'est encore revendiquée.
+- [x] Inspection du préfixe commun des footers Unreal PAK (versions 1–11), empreinte SHA-1 de l’index, recherche bornée en fin de fichier et validation des offsets/plages ; les champs version-spécifiques restent opaques.
+- [ ] Décodage de l’index Unreal PAK, des entrées, blocs de compression et métadonnées de chiffrement, puis extraction sûre ; IoStore (TOC/chunks) reste également à implémenter.
 - [ ] Détection multi-fichiers des versions exactes, des backends réellement chargés et des composants réellement utilisés, avec corroboration des métadonnées et inspection du contenu des fichiers.
 - [x] Analyse indépendante des tranches d'architectures Mach-O FAT/FAT64, avec budgets globaux de désassemblage ; parsing des variantes FAT_CIGAM/FAT_CIGAM_64 little-endian couvert par test.
 - [x] Premier désassembleur x86/x86-64 basé sur iced-x86 : décodage et formatage Intel, symboles statiques/dynamiques de fonctions, point d'entrée de secours, bornes de fonctions et références directes résolues vers les fonctions connues.
