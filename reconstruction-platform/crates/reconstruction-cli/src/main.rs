@@ -1016,6 +1016,9 @@ fn analyze_unreal_iostore(
         if header.container_id != toc.container_id {
             return Err(format!("ContainerHeader container ID {:#018x} does not match TOC ID {:#018x}", header.container_id, toc.container_id).into());
         }
+        if header.packages.iter().any(|package| related_package_ids.contains(&package.package_id)) {
+            return Err("a package ID is declared by both the primary and a related IoStore container".into());
+        }
         if header.package_count as usize > options.max_files {
             return Err(format!("ContainerHeader package count {} exceeds extraction file limit {}", header.package_count, options.max_files).into());
         }
@@ -1031,7 +1034,11 @@ fn analyze_unreal_iostore(
         let optional_segment_package_ids: HashSet<u64> = header.optional_segment_packages
             .iter().map(|package| package.package_id).collect();
         let mut planned = Vec::with_capacity(header.packages.len());
-        let mut total_bytes = header_location.length;
+        let mut total_bytes = header_location.length.checked_add(related_total_bytes)
+            .ok_or("IoStore aggregate extraction byte total overflows")?;
+        if total_bytes > options.max_total_bytes {
+            return Err("primary and related IoStore containers exceed the aggregate extraction byte limit".into());
+        }
         let mut missing_chunks = Vec::new();
         for package in &header.packages {
             if let Some(&chunk_index) = chunk_lookup.get(&(package.package_id, 0, UE5_EXPORT_BUNDLE_DATA)) {
@@ -1200,6 +1207,7 @@ fn analyze_unreal_iostore(
             }
         }
 
+        let related_container_count = related_container_reports.len();
         let report = serde_json::json!({
             "format": "Unreal Engine 5 IoStore automatic analysis",
             "toc_version": toc.version,
@@ -1223,7 +1231,7 @@ fn analyze_unreal_iostore(
             },
             "global_script_objects": global_script_objects_report,
             "related_containers": related_container_reports,
-            "related_container_count": related_container_reports.len(),
+            "related_container_count": related_container_count,
             "base_packages_extracted": package_reports.len(),
             "base_package_chunks_missing": missing_chunks,
             "packages": package_reports,
