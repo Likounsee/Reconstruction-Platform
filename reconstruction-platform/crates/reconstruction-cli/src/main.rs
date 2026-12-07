@@ -3,7 +3,7 @@ use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BIN
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
 use std::{collections::{HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -334,6 +334,65 @@ fn analyze_unreal_iostore(
     fs::create_dir(output_dir)?;
     let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let options = ExtractionOptions::default();
+        let mut global_script_objects_report = serde_json::json!({
+            "available": false,
+            "reason": "global.utoc was not found beside the selected container"
+        });
+        let global_toc_path = toc_path.with_file_name("global.utoc");
+        let global_toc_path = if global_toc_path.exists() { global_toc_path } else { toc_path.to_path_buf() };
+        if global_toc_path.exists() {
+            if let Ok(global_toc) = inspect_unreal_iostore_toc(&global_toc_path) {
+                if global_toc.encrypted {
+                    global_script_objects_report = serde_json::json!({
+                        "available": false,
+                        "reason": "global IoStore container is encrypted"
+                    });
+                } else {
+                    let script_chunks: Vec<usize> = global_toc.chunks.iter().enumerate()
+                        .filter(|(_, id)| id.chunk_type == 5)
+                        .map(|(index, _)| index).collect();
+                    if script_chunks.len() == 1 {
+                        let script_path = output_dir.join("global-script-objects.bin");
+                        let extracted = extract_unreal_iostore_chunk_from_report(
+                            &global_toc, script_chunks[0], &script_path, &options
+                        )?;
+                        match inspect_unreal_script_objects(&script_path) {
+                            Ok(script_objects) => {
+                                global_script_objects_report = serde_json::json!({
+                                    "available": true,
+                                    "source_toc": global_toc_path.file_name().unwrap_or_default().to_string_lossy(),
+                                    "chunk_index": script_chunks[0],
+                                    "file": "global-script-objects.bin",
+                                    "bytes_extracted": extracted.bytes_extracted,
+                                    "blocks_read": extracted.blocks_read,
+                                    "name_count": script_objects.global_name_map.len(),
+                                    "script_object_count": script_objects.script_objects.len(),
+                                    "script_objects": script_objects.script_objects,
+                                    "warnings": script_objects.warnings,
+                                });
+                            }
+                            Err(error) => {
+                                global_script_objects_report = serde_json::json!({
+                                    "available": false,
+                                    "file": "global-script-objects.bin",
+                                    "error": error.to_string()
+                                });
+                            }
+                        }
+                    } else {
+                        global_script_objects_report = serde_json::json!({
+                            "available": false,
+                            "reason": format!("expected exactly one ScriptObjects chunk (type 5), found {}", script_chunks.len())
+                        });
+                    }
+                }
+            } else {
+                global_script_objects_report = serde_json::json!({
+                    "available": false,
+                    "reason": "global IoStore TOC could not be inspected"
+                });
+            }
+        }
         let header_path = output_dir.join("ContainerHeader.bin");
         let header_chunk_index = header_matches[0];
         let header_location = &toc.chunk_locations[header_chunk_index];
@@ -440,6 +499,7 @@ fn analyze_unreal_iostore(
                 "package_redirect_count": header.package_redirects.len(),
                 "soft_package_reference_count": header.soft_package_ids.len(),
             },
+            "global_script_objects": global_script_objects_report,
             "base_packages_extracted": package_reports.len(),
             "base_package_chunks_missing": missing_chunks,
             "packages": package_reports,
@@ -449,7 +509,8 @@ fn analyze_unreal_iostore(
                 "ContainerHeader versions 3–5 only",
                 "optional segment package chunks are inventoried but not extracted",
                 "encrypted containers and Oodle compression are unsupported",
-                "Zen versioning info, global/local name maps, mapped-name resolution and UObject property serialization are not yet decoded",
+                "global ScriptObjects are parsed only when a sibling global.utoc (or the selected TOC itself) contains exactly one unencrypted type-5 chunk; package imports are not yet fully linked to global and package export identities",
+                "UObject property serialization, unversioned property mappings and bulk-data payload semantics are not yet decoded",
                 "the public-key signature over the TOC is not verified",
             ],
         });
