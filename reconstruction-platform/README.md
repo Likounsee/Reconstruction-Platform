@@ -23,6 +23,7 @@ Depuis ce dossier :
 
 - `cargo run -p reconstruction-cli -- discover` : découverte locale best-effort des installations Steam, Epic et de certains emplacements GOG.
 - `cargo run -p reconstruction-cli -- inspect-format --path "/chemin/vers/archive"` : inspection bornée des en-têtes UnityFS (versions 6 à 8) et Godot PCK (versions 0 à 4), sans extraction ni déchiffrement.
+- `cargo run -p reconstruction-cli -- inspect-unreal-pak --path "/chemin/vers/pakchunk0-Windows.pak"` : lecture du préfixe commun du footer PAK Unreal (versions 1 à 11), validation de la plage de l’index et extraction de son empreinte SHA-1 ; l’index lui-même et son état de chiffrement restent non interprétés.
 - `cargo run -p reconstruction-cli -- extract-format --path "/chemin/vers/archive" --output "/chemin/vers/staging"` : extraction des Godot PCK non chiffrés (v2-v4) et des UnityFS non chiffrés utilisant des blocs bruts, LZMA, LZ4 ou LZ4HC ; la destination doit ne pas exister.
 - `cargo run -p reconstruction-cli -- scan --path "/chemin/vers/le/jeu"` : inventaire JSON avec empreinte SHA-256 de chaque fichier.
 - `cargo run -p reconstruction-cli -- analyze --path "/chemin/vers/le/jeu"` : inventaire, détection des moteurs et extraction des versions depuis les métadonnées Unreal Build.version et les en-têtes UnityFS/Godot PCK validés, avec preuves classées.
