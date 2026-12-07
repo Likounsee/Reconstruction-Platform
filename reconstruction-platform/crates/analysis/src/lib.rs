@@ -38,9 +38,37 @@ pub struct EngineMatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineComponentMatch {
+    pub family: EngineFamily,
+    pub component: EngineComponentKind,
+    /// Confidence that the component's files are present, not that it is loaded.
+    pub confidence: u8,
+    pub evidence: Vec<EngineEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineComponentKind {
+    UnityMono,
+    UnityIl2Cpp,
+    UnrealIoStore,
+    UnrealPak,
+    GodotGdScript,
+    GodotGdExtension,
+    SourceVpk,
+    CryEngineRuntime,
+    GameMakerData,
+    RpgMakerRuntime,
+    IdTechPak,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisReport {
     pub files_analyzed: usize,
     pub engines: Vec<EngineMatch>,
+    /// Engine subsystems inferred from files in the installation.
+    #[serde(default)]
+    pub components: Vec<EngineComponentMatch>,
     pub limitations: Vec<String>,
 }
 
@@ -63,23 +91,39 @@ impl Candidate {
         });
     }
 
+    fn confidence(&self) -> u8 {
+        let strongest = self.evidence.iter().map(|item| item.weight).max().unwrap_or(0);
+        let supporting = self.score.saturating_sub(u16::from(strongest));
+        u16::from(strongest)
+            .saturating_add((supporting / 4).min(15))
+            .min(100) as u8
+    }
+
     fn finish(self, family: EngineFamily) -> Option<EngineMatch> {
         if self.evidence.is_empty() {
             return None;
         }
-        // One strong marker must not be drowned out by a large number of generic
-        // files. Corroborating evidence increases confidence, but contributes at
-        // a quarter rate and is capped so heuristic scores remain conservative.
-        let strongest = self.evidence.iter().map(|item| item.weight).max().unwrap_or(0);
-        let supporting = self.score.saturating_sub(u16::from(strongest));
-        let confidence = u16::from(strongest)
-            .saturating_add((supporting / 4).min(15))
-            .min(100) as u8;
         Some(EngineMatch {
             family,
-            confidence,
+            confidence: self.confidence(),
             evidence: self.evidence,
             version: None,
+        })
+    }
+
+    fn finish_component(
+        self,
+        family: EngineFamily,
+        component: EngineComponentKind,
+    ) -> Option<EngineComponentMatch> {
+        if self.evidence.is_empty() {
+            return None;
+        }
+        Some(EngineComponentMatch {
+            family,
+            component,
+            confidence: self.confidence(),
+            evidence: self.evidence,
         })
     }
 }
@@ -1396,9 +1440,91 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
 
 /// Analyze an inventory. Results are ranked heuristics and must be corroborated
 /// with engine-specific metadata before claiming exact compatibility.
+fn detect_components(entries: &[InventoryEntry]) -> Vec<EngineComponentMatch> {
+    let mut candidates = BTreeMap::<(EngineFamily, EngineComponentKind), Candidate>::new();
+    let mut seen = BTreeSet::new();
+
+    for entry in entries {
+        let path = lower(&entry.relative_path);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        let mut add = |family, component, reason: &str, weight| {
+            candidates.entry((family, component)).or_default()
+                .add(&entry.relative_path, reason, weight);
+        };
+
+        // These are presence fingerprints only. A binary may ship optional or
+        // unused runtimes, so no component is described as active or loaded.
+        if name == "gameassembly.dll" || name == "gameassembly.so" {
+            add(EngineFamily::Unity, EngineComponentKind::UnityIl2Cpp,
+                "Unity IL2CPP native GameAssembly", 80);
+        }
+        if path.contains("/il2cpp_data/") && name == "global-metadata.dat" {
+            add(EngineFamily::Unity, EngineComponentKind::UnityIl2Cpp,
+                "Unity IL2CPP metadata registry", 85);
+        }
+        if path.contains("/mono/bleedingedge/")
+            || path.ends_with("/managed/unityengine.coremodule.dll")
+        {
+            add(EngineFamily::Unity, EngineComponentKind::UnityMono,
+                "Unity Mono runtime/managed engine assembly", 75);
+        }
+        if matches!(name.rsplit('.').next(), Some("utoc" | "ucas")) {
+            add(EngineFamily::Unreal, EngineComponentKind::UnrealIoStore,
+                "Unreal IoStore container pair/member", 55);
+        }
+        if path.contains("/content/paks/") && name.ends_with(".pak") {
+            add(EngineFamily::Unreal, EngineComponentKind::UnrealPak,
+                "Unreal PAK package in Content/Paks", 70);
+        }
+        if name.ends_with(".gd") || name.ends_with(".gdc") {
+            add(EngineFamily::Godot, EngineComponentKind::GodotGdScript,
+                "Godot script source/compiled-script candidate", 35);
+        }
+        if name.ends_with(".gdextension") {
+            add(EngineFamily::Godot, EngineComponentKind::GodotGdExtension,
+                "Godot native extension descriptor", 80);
+        }
+        if name.ends_with(".vpk") {
+            add(EngineFamily::Source, EngineComponentKind::SourceVpk,
+                "Valve VPK package", 45);
+        }
+        if name == "crysystem.dll" || name == "crysystem.so" {
+            add(EngineFamily::CryEngine, EngineComponentKind::CryEngineRuntime,
+                "CryEngine system runtime", 85);
+        }
+        if name == "data.win" {
+            add(EngineFamily::GameMaker, EngineComponentKind::GameMakerData,
+                "GameMaker data.win package", 85);
+        }
+        if path.ends_with("/www/js/rpg_core.js") {
+            add(EngineFamily::RpgMaker, EngineComponentKind::RpgMakerRuntime,
+                "RPG Maker JavaScript runtime", 80);
+        }
+        if name.ends_with(".pk4") {
+            add(EngineFamily::IdTech, EngineComponentKind::IdTechPak,
+                "id Tech PK4 package candidate", 55);
+        }
+    }
+
+    let mut result = candidates.into_iter().filter_map(|((family, component), candidate)| {
+        candidate.finish_component(family, component)
+    }).collect::<Vec<_>>();
+    result.sort_by(|a, b| {
+        a.family.cmp(&b.family)
+            .then_with(|| a.component.cmp(&b.component))
+    });
+    result
+}
+
+/// Analyze an inventory. Results are ranked heuristics and must be corroborated
+/// with engine-specific metadata before claiming exact compatibility.
 pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
     let engines = detect(&inventory.entries);
-    let limitations = if engines.is_empty() {
+    let components = detect_components(&inventory.entries);
+    let mut limitations = if engines.is_empty() {
         vec![
             "No known engine marker was found; the game may use a proprietary or unsupported engine."
                 .to_string(),
@@ -1412,9 +1538,15 @@ pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
                 .to_string(),
         ]
     };
+    if !components.is_empty() {
+        limitations.push(
+            "Engine components describe files present in the installation; they do not prove that the component is loaded or used at runtime.".into()
+        );
+    }
     AnalysisReport {
         files_analyzed: inventory.entries.len(),
         engines,
+        components,
         limitations,
     }
 }
@@ -1654,6 +1786,31 @@ mod tests {
         ]));
         assert_eq!(godot.engines[0].family, EngineFamily::Godot);
         assert!(godot.engines[0].evidence.iter().any(|item| item.reason.contains("GDExtension")));
+    }
+
+    #[test]
+    fn reports_scripting_and_package_components_separately_from_engine_family() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("Game/GameAssembly.dll", FileKind::Executable),
+            entry("Game/Game_Data/il2cpp_data/Metadata/global-metadata.dat", FileKind::Asset),
+            entry("Game/Content/Paks/pakchunk0-Windows.pak", FileKind::Archive),
+            entry("Game/Content/Paks/global.utoc", FileKind::Archive),
+            entry("Game/Content/Paks/global.ucas", FileKind::Archive),
+        ]));
+        assert!(report.components.iter().any(|component| {
+            component.family == EngineFamily::Unity
+                && component.component == EngineComponentKind::UnityIl2Cpp
+                && component.confidence >= 85
+        }));
+        assert!(report.components.iter().any(|component| {
+            component.family == EngineFamily::Unreal
+                && component.component == EngineComponentKind::UnrealPak
+        }));
+        assert!(report.components.iter().any(|component| {
+            component.family == EngineFamily::Unreal
+                && component.component == EngineComponentKind::UnrealIoStore
+        }));
+        assert!(report.limitations.iter().any(|item| item.contains("do not prove")));
     }
 
     #[test]
