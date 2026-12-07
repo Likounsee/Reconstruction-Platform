@@ -132,13 +132,16 @@ fn read_index_count(c: &mut Cursor<'_>, cap: u32, label: &str) -> Result<u32, Fo
 fn parse_iostore_directory_index(bytes: &[u8], chunks: &[IoStoreChunkId]) -> Result<IoStoreDirectoryIndex, FormatError> {
     let mut c = Cursor::new(bytes);
     let raw_mount = read_iostore_fstring(&mut c)?;
-    let mount = if let Some(rest) = raw_mount.strip_prefix("../../..") { rest } else { "" };
-    let mount = mount.trim_start_matches('/');
-    if mount.is_empty() || raw_mount.contains('\\') || raw_mount.contains('\0') {
+    let mount = raw_mount.strip_prefix("../../..").ok_or_else(|| invalid("mount point does not start with the expected Unreal prefix"))?;
+    if !mount.starts_with('/') || raw_mount.contains('\\\\') || raw_mount.contains('\\0') {
         return Err(invalid("directory index mount point is invalid"));
     }
-    let mount_point = mount.to_owned();
-    if mount_point.len() > 4096 { return Err(invalid("mount point exceeds 4096 bytes")); }
+    let mount_point = mount.trim_matches('/').to_owned();
+    if mount_point.is_empty() || mount_point.len() > 4096
+        || mount_point.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(invalid("mount point is empty, unsafe, or exceeds 4096 bytes"));
+    }
 
     let dir_count = read_index_count(&mut c, MAX_DIRECTORY_ENTRIES, "directory entry")?;
     let dir_bytes = (dir_count as usize).checked_mul(16).ok_or_else(|| invalid("directory entry size overflows"))?;
