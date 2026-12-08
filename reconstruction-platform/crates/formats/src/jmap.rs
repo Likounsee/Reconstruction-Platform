@@ -1,0 +1,172 @@
+//! Bounded structural reader for Unreal JSON JMAP schema objects.
+use crate::FormatError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SCHEMAS: usize = 1_000_000;
+const MAX_PROPERTIES: usize = 4_000_000;
+const MAX_DEPTH: usize = 32;
+const MAX_STRING: usize = 65_535;
+
+fn invalid(reason: impl Into<String>) -> FormatError {
+    FormatError::InvalidHeader { format: "Unreal jmap", reason: reason.into() }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealJmapPropertyType {
+    pub type_name: String,
+    pub inner: Option<Box<UnrealJmapPropertyType>>,
+    pub value: Option<Box<UnrealJmapPropertyType>>,
+    pub referenced_name: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealJmapProperty {
+    pub name: String,
+    pub schema_index: u32,
+    pub array_index: u8,
+    pub array_size: u8,
+    pub offset: Option<i64>,
+    pub property_type: UnrealJmapPropertyType,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealJmapSchema {
+    pub name: String,
+    pub object_type: String,
+    pub super_type: Option<String>,
+    pub properties: Vec<UnrealJmapProperty>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealJmapEnum {
+    pub name: String,
+    pub values: Vec<(i64, String)>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnrealJmapReport {
+    pub schemas: Vec<UnrealJmapSchema>,
+    pub enums: Vec<UnrealJmapEnum>,
+    pub ignored_object_types: Vec<String>,
+    pub bytes_consumed: u32,
+}
+fn string_field<'a>(v: &'a Value, key: &str) -> Result<&'a str, FormatError> {
+    v.get(key).and_then(Value::as_str).ok_or_else(|| invalid(format!("missing or invalid string field '{key}'")))
+}
+fn optional_string(v: &Value, key: &str) -> Result<Option<String>, FormatError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.len() <= MAX_STRING => Ok(Some(s.clone())),
+        Some(_) => Err(invalid(format!("invalid string field '{key}'"))),
+    }
+}
+fn parse_property_type(v: &Value, depth: usize) -> Result<UnrealJmapPropertyType, FormatError> {
+    if depth >= MAX_DEPTH { return Err(invalid("nested property type depth exceeds safety limit")); }
+    let ty=string_field(v,"type")?;
+    if ty.len()>64 { return Err(invalid("property type name exceeds safety limit")); }
+    let mut inner=None; let mut value=None; let mut referenced_name=None;
+    match ty {
+        "ArrayProperty" | "SetProperty" | "OptionalProperty" => {
+            let field=if ty=="SetProperty"{"key_prop"}else{"inner"};
+            inner=Some(Box::new(parse_property_type(v.get(field).ok_or_else(||invalid(format!("missing '{field}' property type")))?,depth+1)?));
+        }
+        "MapProperty" => {
+            inner=Some(Box::new(parse_property_type(v.get("key_prop").ok_or_else(||invalid("missing map key_prop"))?,depth+1)?));
+            value=Some(Box::new(parse_property_type(v.get("value_prop").ok_or_else(||invalid("missing map value_prop"))?,depth+1)?));
+        }
+        "StructProperty" => referenced_name=optional_string(v,"struct")?,
+        "EnumProperty" => {
+            inner=Some(Box::new(parse_property_type(v.get("container").ok_or_else(||invalid("missing enum container type"))?,depth+1)?));
+            referenced_name=optional_string(v,"enum")?;
+        }
+        "ByteProperty" => referenced_name=optional_string(v,"enum")?,
+        "ObjectProperty"|"ClassProperty"|"WeakObjectProperty"|"SoftObjectProperty"|
+        "SoftClassProperty"|"LazyObjectProperty"|"InterfaceProperty" => {
+            let key=if ty=="InterfaceProperty"{"interface_class"}else{"property_class"};
+            referenced_name=optional_string(v,key)?;
+        }
+        "BoolProperty"|"IntProperty"|"FloatProperty"|"NameProperty"|"DelegateProperty"|
+        "DoubleProperty"|"StrProperty"|"TextProperty"|"MulticastDelegateProperty"|
+        "UInt64Property"|"UInt32Property"|"UInt16Property"|"Int64Property"|
+        "Int16Property"|"Int8Property"|"FieldPathProperty"|"Utf8StrProperty"|"AnsiStrProperty" => {}
+        _=>return Err(invalid(format!("unsupported JMAP property type '{ty}'"))),
+    }
+    Ok(UnrealJmapPropertyType{type_name:ty.to_owned(),inner,value,referenced_name})
+}
+
+/// Inspect one JMAP JSON object (Class, ScriptStruct, Function or Enum).
+/// This does not resolve cross-object inheritance or decode serialized values.
+pub fn inspect_unreal_jmap_object(bytes: &[u8]) -> Result<UnrealJmapReport, FormatError> {
+    if bytes.len()>MAX_BYTES { return Err(invalid("JSON object exceeds input-size limit")); }
+    let root:Value=serde_json::from_slice(bytes).map_err(|_|invalid("invalid JMAP JSON"))?;
+    let object_type=string_field(&root,"type")?;
+    let name=string_field(&root,"name")?;
+    if name.is_empty() || name.len()>MAX_STRING { return Err(invalid("invalid JMAP object name")); }
+    let mut report=UnrealJmapReport{schemas:Vec::new(),enums:Vec::new(),ignored_object_types:Vec::new(),bytes_consumed:u32::try_from(bytes.len()).map_err(|_|invalid("input size exceeds u32"))?};
+    match object_type {
+        "Class"|"ScriptStruct"|"Function" => {
+            let raw=root.get("properties").and_then(Value::as_array).ok_or_else(||invalid("schema object has no properties array"))?;
+            if raw.len()>MAX_PROPERTIES { return Err(invalid("property count exceeds safety limit")); }
+            let mut props=Vec::new(); let mut next_index=0_u32;
+            for p in raw {
+                let prop_name=string_field(p,"name")?;
+                if prop_name.is_empty() || prop_name.len()>MAX_STRING { return Err(invalid("invalid property name")); }
+                let array_dim=p.get("array_dim").and_then(Value::as_u64).unwrap_or(1);
+                if array_dim==0 || array_dim>u8::MAX as u64 { return Err(invalid("array_dim is outside the supported range 1..=255")); }
+                let offset=match p.get("offset") {
+                    None|Some(Value::Null)=>None,
+                    Some(v)=>Some(v.as_i64().ok_or_else(||invalid("property offset is not a signed integer"))?),
+                };
+                let property_type=parse_property_type(p,0)?;
+                for array_index in 0..array_dim as u8 {
+                    props.push(UnrealJmapProperty{
+                        name:prop_name.to_owned(),schema_index:next_index+u32::from(array_index),
+                        array_index,array_size:array_dim as u8,offset,property_type:property_type.clone()
+                    });
+                }
+                next_index=next_index.checked_add(array_dim as u32).ok_or_else(||invalid("schema index overflow"))?;
+                if props.len()>MAX_PROPERTIES { return Err(invalid("expanded schema property count exceeds safety limit")); }
+            }
+            report.schemas.push(UnrealJmapSchema{name:name.to_owned(),object_type:object_type.to_owned(),super_type:optional_string(&root,"super_struct")?,properties:props});
+        }
+        "Enum" => {
+            let names=root.get("names").and_then(Value::as_object).ok_or_else(||invalid("enum object has no names map"))?;
+            if names.len()>MAX_PROPERTIES { return Err(invalid("enum entry count exceeds safety limit")); }
+            let mut values=Vec::with_capacity(names.len());
+            for (key,value) in names {
+                let ordinal=key.parse::<i64>().map_err(|_|invalid("enum key is not a signed integer"))?;
+                let label=value.as_str().ok_or_else(||invalid("enum label is not a string"))?;
+                values.push((ordinal,label.to_owned()));
+            }
+            values.sort_by_key(|(ordinal,_)|*ordinal);
+            report.enums.push(UnrealJmapEnum{name:name.to_owned(),values});
+        }
+        other=>report.ignored_object_types.push(other.to_owned()),
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn parses_jmap_schema_and_expands_array_dimensions(){
+        let json=br#"{"type":"Class","name":"Actor","super_struct":"CoreUObject.Object","properties":[{"type":"IntProperty","name":"Health","offset":16,"array_dim":1},{"type":"ArrayProperty","name":"Inventory","offset":24,"array_dim":2,"inner":{"type":"StructProperty","struct":"Game.Item"}}]}"#;
+        let r=inspect_unreal_jmap_object(json).unwrap();
+        assert_eq!(r.schemas[0].super_type.as_deref(),Some("CoreUObject.Object"));
+        assert_eq!(r.schemas[0].properties.len(),3);
+        assert_eq!(r.schemas[0].properties[1].schema_index,1);
+        assert_eq!(r.schemas[0].properties[2].array_index,1);
+        assert_eq!(r.schemas[0].properties[1].property_type.inner.as_ref().unwrap().referenced_name.as_deref(),Some("Game.Item"));
+    }
+    #[test] fn parses_enum_values_in_numeric_order(){
+        let r=inspect_unreal_jmap_object(br#"{"type":"Enum","name":"EState","names":{"2":"Ready","-1":"None","0":"Start"}}"#).unwrap();
+        assert_eq!(r.enums[0].values,vec![(-1,"None".into()),(0,"Start".into()),(2,"Ready".into())]);
+    }
+    #[test] fn rejects_missing_types_bad_dimensions_and_deep_nesting(){
+        assert!(inspect_unreal_jmap_object(br#"{"type":"Class","name":"X","properties":[{"name":"P"}]}"#).is_err());
+        assert!(inspect_unreal_jmap_object(br#"{"type":"Class","name":"X","properties":[{"type":"IntProperty","name":"P","array_dim":0}]}"#).is_err());
+        let mut nested=String::from(r#"{"type":"Class","name":"X","properties":[{"type":"ArrayProperty","name":"P","inner":"#);
+        for _ in 0..40 { nested.push_str(r#"{"type":"ArrayProperty","inner":"#); }
+        nested.push_str(r#"{"type":"IntProperty"}"#);
+        for _ in 0..41 { nested.push('}'); }
+        nested.push_str("]}");
+        assert!(inspect_unreal_jmap_object(nested.as_bytes()).is_err());
+    }
+}
