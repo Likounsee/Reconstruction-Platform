@@ -21,8 +21,44 @@ Le sous-rapport `binary_inspections` de la commande `analyze` inspecte jusqu'à 
 La commande produit un rapport JSON contenant :
 - le format reconnu, l'architecture CPU, la largeur et l'endianness ;
 - les sections et symboles disponibles dans les tables analysables ;
-- les premières signatures de moteurs, runtimes, APIs graphiques, audio et physique ;
+- les signatures de familles de moteurs et les composants probables, séparés des preuves de compatibilité ;
 - les offsets des marqueurs trouvés et les limites de l'analyse.
+
+Le rapport `analyze` distingue désormais `engines` (familles détectées) de `components` (sous-systèmes présents dans les fichiers : Unity Mono/IL2CPP, Unreal IoStore/PAK, Godot GDScript/GDExtension, VPK, etc.). Chaque résultat conserve ses preuves et un niveau de confiance. La présence d'un composant ne prouve pas son chargement effectif.
+
+## Unreal PAK
+
+La commande `inspect-unreal-pak` recherche le footer dans les derniers 1 Mio et valide les champs communs (magic, version 1–11, offset/taille de l’index et SHA-1), ainsi que le drapeau d’index chiffré (v4+) et le GUID de clé (v7+). Les footers ambigus sont refusés. `inspect-unreal-pak-index` décode le format d’index plat non chiffré v1–v9 : FString ANSI/UTF-16, entrées, offsets, tailles, timestamps v1, SHA-1 par entrée, blocs de compression, flags chiffré/supprimé et offsets de blocs absolus (v3–v4) ou relatifs (v5+). Les versions v8A (footer avec quatre noms, index de méthode sur un octet) et v8B (cinq noms, index sur quatre octets) sont distinguées par la taille et la validation du footer. Les méthodes sont résolues depuis les slots du footer (index stocké = slot + 1). Le footer v9 expose le drapeau `bIndexIsFrozen` ; un index marqué gelé est refusé. Le SHA-1 de l’index est recalculé et vérifié avant tout parsing. Les entrées chiffrées sont signalées mais jamais déchiffrées. Les index encodés v10/v11 sont décodés via le full directory index et le blob d’entrées compactes ; les SHA-1 primaire, full-directory et path-hash sont vérifiés. Les locations non encodées/supprimées et les index chiffrés sont refusés explicitement. Les locations du path-hash index sont validées contre celles du full-directory index (unicité et couverture), et les chemins dupliqués ou en collision de casse sont rejetés ; les valeurs FNV-1a des chemins ASCII sont recalculées et comparées pour v11 ; la variante v10 et les chemins non ASCII restent sans vérification cryptographique individuelle.
+
+`extract-unreal-pak` extrait les entrées stockées et les entrées compressées non chiffrées des PAK v1–v11. Les codecs Zlib, Gzip, LZ4/LZ4HC et Zstandard sont décodés bloc par bloc ; la SHA-1 est vérifiée sur les octets compressés, avant validation de la taille décompressée. Avant de créer la destination, il valide tous les chemins, les collisions, les budgets de fichiers/octets et les headers FPakEntry locaux ; les offsets locaux doivent être nuls et leurs tailles, méthode, hash, flags et métadonnées doivent correspondre à l’index. Les octets stockés sont vérifiés par SHA-1 ; pour les entrées compressées, la SHA-1 porte sur les blocs compressés puis la taille de sortie décompressée est contrôlée. Le répertoire de destination doit être absent. En cas d’erreur pendant l’écriture ou de hash incorrect, le staging est supprimé. Les entrées chiffrées, supprimées ou utilisant un codec non pris en charge provoquent un refus de l’archive entière : elles ne sont ni ignorées ni partiellement exportées. Oodle, les entrées chiffrées, les entrées non encodées/supprimées v10/v11 et IoStore ne sont pas encore pris en charge ; cela ne constitue donc pas une prise en charge complète des PAK.
+
+```sh
+cargo run -p reconstruction-cli -- inspect-unreal-pak --path path/to/pakchunk0-Windows.pak
+cargo run -p reconstruction-cli -- inspect-unreal-pak-index --path path/to/pakchunk0-Windows.pak
+cargo run -p reconstruction-cli -- extract-unreal-pak --path path/to/pakchunk0-Windows.pak --output ./pak-extracted
+```
+
+### Unreal Zen export payloads
+
+The `extract-unreal-zen-export` command reads one regular export's serialized byte range from an already extracted `ExportBundleData.zen` package chunk. It parses the package summary, uses the validated absolute serial offset and cooked serial size, caps output at 256 MiB, and creates the destination without overwriting existing files. This is raw export data, **not** decoded UObject properties. Tagged/unversioned property layouts, type metadata, bulk data and object-reference decoding remain separate work; unversioned data requires validated property mappings. Verse Cell payload extraction is exposed by the formats library but is not yet wired to this CLI command.
+
+```sh
+cargo run -p reconstruction-cli -- extract-unreal-zen-export --path ./ExportBundleData.zen --container-header-version 3 --export-index 0 --output ./export-000000.bin
+```
+
+## Identification multi-moteurs
+
+La commande `analyze` ne s'appuie pas uniquement sur les extensions. Le fingerprinting agrège des indices de chemin et de signature, conserve la provenance de chaque indice et classe séparément les familles détectées. Les marqueurs forts sont prioritaires ; les indices secondaires n'ajoutent qu'un bonus de confiance plafonné pour éviter qu'une grande quantité de fichiers génériques ne fasse artificiellement monter un résultat.
+
+Marqueurs actuellement reconnus :
+
+- **Unreal Engine** : `Engine/Build/Build.version`, binaires sous `Engine/Binaries`, exécutables Unreal, descripteurs `.uproject`, conteneurs IoStore `.utoc/.ucas`, conteneurs globaux et chunks `Content/Paks/pakchunk*.pak`, assets/maps `.uasset/.umap` dans un arbre Content.
+- **Unity** : `UnityPlayer`, `globalgamemanagers`, layout `*_Data`, `GameAssembly`, métadonnées IL2CPP `global-metadata.dat`, layout Mono `MonoBleedingEdge` et assemblage `UnityEngine.CoreModule.dll`.
+- **Godot** : `project.godot`, PCK, cache `.godot/imported` et descripteurs `.gdextension`.
+- **Source / Source 2** : `gameinfo.txt`, `gameinfo.gi` et VPK, avec prudence car VPK n'est pas à lui seul une preuve suffisante.
+- **CryEngine, GameMaker, RPG Maker et id Tech** : premiers marqueurs de runtime, de projet ou de conteneur.
+
+Cette étape identifie des familles et des composants probables ; elle ne prouve pas qu'un composant est chargé à l'exécution. Un fichier `.uasset`, `.pak`, `.vpk` ou `.pck` isolé peut être ambigu. Les versions exactes restent inconnues sans métadonnées validées. La détection des backends actifs, plugins chargés, systèmes de rendu, scripts et dépendances dynamiques nécessite des analyseurs dédiés.
 
 ## Désassemblage x86/x86-64
 
@@ -83,3 +119,60 @@ Thumb `TBB` and `TBH` table recovery supports both `PC` and statically recovered
 
 
 The Linux test suite also performs a bounded static-disassembly smoke test against its own compiler-produced ELF test executable. This complements synthetic format fixtures with a real ELF produced by the active Rust toolchain; the inspected file is only read and is never executed by the analyzer.
+
+
+## Unreal IoStore (.utoc / .ucas)
+
+The read-only IoStore inspector validates the fixed 144-byte TOC header and parses TOC versions 1–9. It exposes chunk IDs, 40-bit chunk offsets and lengths, compression block descriptors, codec names, container flags, optional signatures, directory-index boundaries, per-chunk metadata presence, and matching UCAS partition paths/sizes. Chunk ranges are mapped to the compression-block table and each block is checked against its UCAS partition when that partition is present.
+
+Commands:
+
+```powershell
+cargo run -p reconstruction-cli -- inspect-unreal-container-header --path ".\\ContainerHeader.bin"
+```
+
+The ContainerHeader command parses an already extracted UE 5.3–5.6 ContainerHeader chunk. It validates the container ID, package-store records, imported package IDs, shader-map hashes, optional-segment package entries, redirect name map, localized package records, package redirects and soft-package references. It checks all serialized counts and relative array ranges. Redirect names are decoded from their bounded UTF-8/UTF-16 name batch. Earlier ContainerHeader versions (UE4/early UE5) are explicitly unsupported by this first pass.
+
+```powershell
+cargo run -p reconstruction-cli -- inspect-unreal-io-store --path "C:\Games\Example\Content\Paks\pakchunk0-Windows.utoc"
+cargo run -p reconstruction-cli -- extract-unreal-io-store-chunk --path "C:\Games\Example\Content\Paks\pakchunk0-Windows.utoc" --chunk-index 0 --output ".\chunk-000000.bin"
+cargo run -p reconstruction-cli -- inspect-unreal-zen-package --path ".\ExportBundleData.zen" --container-header-version 3
+```
+
+
+The Zen inspector also decodes the package-local Name Map (including UTF-16 names), resolves package/export mapped names, and parses the UE 5.6 cell import/export map ranges. The cell map offsets are used as the true end of the regular export map for ContainerHeader version 5, rather than incorrectly treating the export-bundle offset as its end.
+
+The Zen summary inspector now decodes the optional `FZenPackageVersioningInfo` block (including bounded custom-version GUID/version records) and the imported public-export hash array. Unknown future Zen version enum values are retained as raw integers and surfaced as warnings rather than causing a panic.
+
+The command also accepts repeated `--related-container <path.utoc>` options. Each explicitly supplied related container is independently validated and its base packages are extracted/indexed as dependency targets, allowing imports from the primary container to resolve through exact package IDs and public-export hashes across container boundaries. Related container IDs and package IDs must be unique; encrypted/unsupported containers fail the operation, and related extraction shares the aggregate byte budget with the primary container. Related packages are not recursively analyzed as source packages. Without these options, resolution remains limited to the selected container and its sibling `global.utoc` ScriptObjects data.
+
+The automatic UE5 pipeline extracts the unique ContainerHeader chunk (type 6, index 0), validates its container ID, then matches each base package ID to an ExportBundleData chunk (type 1, index 0). It extracts those chunks, attempts the existing Zen summary/import/export/dependency parser, and writes `analysis.json` with package IDs, ContainerHeader import edges, per-package parser status and explicit limitations. The output directory must not exist; it is removed if a required extraction or validation step fails. Missing package chunks and individual Zen parse failures are reported without silently inventing package data. Optional-segment ExportBundleData chunks with a unique non-zero multi-output index are extracted under `optional-segments/`; their package ID, chunk index, byte count and Zen summary status are recorded in `optional_segments`. When the extracted segment parses as a Zen package, its regular and Verse Cell public-export hashes are indexed as additional targets for imports from base packages. Resolved imports include `target_segment_index` so consumers can distinguish a segment export from a base export. Parsed segment exports now receive distinct `segment-N` graph node identities, so they cannot collide with base exports from the same package. Imports originating inside optional segments are resolved and their Create/Serialize dependency edges participate in the container-wide load-order graph; the report preserves source and target segment indices. Optional-segment packages are graph sources, but their optional-segment children are not recursively extracted or traversed. Unextracted, ambiguous or unparsable optional-segment entries count against graph package coverage, preventing a false `complete` status when optional data is missing. Index-zero replacement packages and multiple matching non-zero chunks are reported but not guessed. This first automatic pass targets UE5 ContainerHeader versions 3–5; legacy UE4 chunk type 10 is detected and refused explicitly.
+
+```powershell
+cargo run -p reconstruction-cli -- analyze-unreal-io-store --path "C:\\Games\\Example\\Content\\Paks\\pakchunk0-Windows.utoc" --output ".\\iostore-analysis"
+```
+
+
+For games whose packages are split across multiple IoStore containers, pass the other relevant TOCs explicitly. For example:
+
+```powershell
+cargo run -p reconstruction-cli -- analyze-unreal-io-store --path "C:\\Games\\Example\\Content\\Paks\\pakchunk0-Windows.utoc" --related-container "C:\\Games\\Example\\Content\\Paks\\pakchunk1-Windows.utoc" --related-container "C:\\Games\\Example\\Content\\Paks\\pakchunk2-Windows.utoc" --output ".\\iostore-analysis"
+```
+
+The manifest lists `related_containers` and their package coverage. This is explicit indexing, not automatic discovery of every `.utoc` in a game directory.
+
+Unencrypted chunks can now be materialized directly from the matching `.utoc` and `.ucas` files. The extractor reads every referenced compressed block from the correct partition, supports uncompressed, Zlib, Gzip, LZ4/LZ4HC and Zstandard blocks, and copies only the requested byte range from the decoded blocks. It enforces the configured per-file extraction budget, 64 MiB per-block limits, codec allow-list, UCAS range bounds and create-new output semantics. For signed TOCs it verifies each compressed block's SHA-1 against the TOC metadata; the public-key signature over the TOC is still not verified. Encrypted containers are refused rather than decrypted. Oodle and unknown codecs remain unsupported.
+
+The chunk index is zero-based and refers to the chunk table in the TOC. Use the inspection command first to map indices to `FIoChunkId` values. The extracted chunk can then be passed to the ContainerHeader or Zen package inspectors when its chunk type is known.
+
+For unencrypted indexed containers, the directory index is decoded: the mount point, directory/file linked tables and FString pool are validated, then file paths are resolved to their exact chunk-table slots and FIoChunkId values. FString supports UTF-8 and UTF-16LE. Counts, links, string indices, chunk references, path components, cycles and duplicate/case-colliding paths are checked under explicit limits. For encrypted containers, the directory-index bytes remain opaque and are not decrypted; no key is requested or guessed.
+
+The Zen package command operates on an already extracted package-data chunk (typically an ExportBundleData chunk) and requires the matching EIoContainerHeaderVersion. It validates the Zen summary offsets, parses the 64-bit mapped-name references, import map (8-byte package-object indices), export map (72-byte records), export bundle entries and, for container-header versions 3–5, dependency bundle headers and dependency entries. It checks table alignment, monotonic offsets, export serial ranges, bundle command types, local export indices and dependency references. The parser also decodes optional FZenPackageVersioningInfo/custom versions, the package-local Name Map and imported public-export hashes; ContainerHeader version 5 cell import/export maps are decoded and bounded. For UE5 dependency bundles, it materializes typed Create/Serialize dependency edges, resolves FPackageIndex targets across regular and Verse Cell import/export maps, identifies PackageImport versus ScriptImport targets, and rejects non-contiguous or unreferenced dependency ranges. The automatic analysis includes separate `resolved_imports` and `resolved_cell_imports` tables in each package record. PackageImport entries in either map are resolved only when the ContainerHeader package ID and imported public-export hash identify exactly one parsed target; regular exports and Verse Cell exports are both eligible targets. Missing packages, missing hashes and duplicate matches remain explicit. Cross-container targets are resolved only when their `.utoc` files are supplied with repeated `--related-container` options; related package exports are indexed for identity resolution but are not recursively included in the container-wide load-order graph. `resolved_dependency_edges` attaches those identities to the typed Create/Serialize edges, and top-level `container_dependency_edges` lists the resulting cross-package arcs with source/target export indices and command phases. The current retoc data model treats Verse ScriptCells separately from the game-specific global ScriptObjects chunk: its ScriptCells store is a small built-in registry of native VM intrinsics, not a general serialized global ScriptCells table. Reconstruction resolves the four documented native intrinsics (Abs, Ceil, Floor and ConcatenateMaps) by their exact CityHash-derived ScriptImport identity. Other ScriptCell hashes remain unresolved until a validated game/package metadata source is available; they are not guessed from ScriptObjects. The report also includes a deterministic package-local Create/Serialize topological order and a container-wide `container_dependency_load_order` spanning all successfully parsed base packages, regular exports and Verse Cell exports. The global order includes local and resolved cross-package prerequisites, reports cycle-blocked nodes and unresolved external references, and is skipped above a one-million-node safety budget. Package and export FMappedName values are resolved when the package Name Map is available. UObject property serialization, unversioned property mappings and bulk-data payload semantics remain unsupported.
+
+Neither command decrypts data or verifies signatures. The TOC parser rejects v10+ because its AES-CTR IV section changes the body layout. The Zen parser does not fetch/decompress UCAS chunks itself yet; missing UCAS partitions are reported by the TOC inspector.
+
+
+## Unreal Zen global ScriptObjects
+
+When a sibling `global.utoc` is present, `analyze-unreal-io-store` also looks for exactly one unencrypted ScriptObjects chunk (IoChunk type 5), extracts it under the same bounded UCAS/block pipeline, and decodes its self-contained global NameBatch and `FScriptObjectEntry` table. The report includes each mapped object name and the raw/type/index components of its global, outer and CDO-class `FPackageObjectIndex` values. It does not execute script objects or infer runtime-loaded classes. This parser currently targets the UE5 self-contained NameBatch representation; legacy separate-name/LoaderInitialLoadMeta layouts and verification of the global name-hash table remain unsupported. The automatic analysis joins regular-map ScriptImport indices to global ScriptObjects and resolves PackageImport references in both regular and Verse Cell import maps by decoding both FPackageImportReference indices, looking up the imported package ID from the source package's ContainerHeader store entry, then matching the indexed public-export hash against the target package's regular export map and cell-export map. The target export kind and index are preserved. Missing packages, out-of-range indices and ambiguous hash matches remain explicit in analysis.json. ScriptCell imports and packages outside the selected/explicitly related containers remain unresolved unless they match the known native intrinsic catalog or an indexed related-container export. Parsed non-zero optional-segment exports are eligible import targets. Parsed optional segments are also analyzed as dependency-graph sources; their imports are resolved and their exports participate in the global Create/Serialize load order using segment-qualified node IDs. Segment source traversal is limited to the extracted segments and does not recursively discover additional optional chunks. Synthetic fixtures cover UTF-8 names, numbered names, mapped-name kinds, duplicate indices and malformed bounds; no real-game corpus has yet been validated.
+

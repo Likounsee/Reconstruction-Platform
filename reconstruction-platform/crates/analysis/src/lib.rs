@@ -1,10 +1,11 @@
 //! Evidence-based, best-effort engine identification from a local file inventory.
 //! This crate never executes game files or assumes a format from an extension alone.
 
-use reconstruction_formats::{inspect_container, FormatInspection, UnityObjectProperty, UnityScalarValue};
+use reconstruction_domain::{ModelEdge, ModelEdgeKind, ModelNode, ModelNodeId, ModelNodeKind, ModelProvenance, NormalizedGameModel, RelativePath};
+use reconstruction_formats::{inspect_container, inspect_gltf_external_references, parse_unity_meta_guid, FormatInspection, GltfDependencyKind, GltfInspectionError, inspect_godot_text_resource_references, GodotTextInspectionError, IoStoreChunkId, IoStoreContainerHeaderReport, IoStoreDirectoryIndex, UnityObjectProperty, UnityScalarValue};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,10 +39,78 @@ pub struct EngineMatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineComponentMatch {
+    pub family: EngineFamily,
+    pub component: EngineComponentKind,
+    /// Confidence that the component's files are present, not that it is loaded.
+    pub confidence: u8,
+    pub evidence: Vec<EngineEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineComponentKind {
+    UnityMono,
+    UnityIl2Cpp,
+    UnrealIoStore,
+    UnrealPak,
+    GodotGdScript,
+    GodotGdExtension,
+    SourceVpk,
+    CryEngineRuntime,
+    GameMakerData,
+    RpgMakerRuntime,
+    IdTechPak,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrealDescriptorKind {
+    Project,
+    Plugin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealModuleDescriptor {
+    pub name: String,
+    pub module_type: Option<String>,
+    pub loading_phase: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealPluginDescriptor {
+    pub name: String,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealDescriptorReport {
+    pub path: String,
+    pub kind: UnrealDescriptorKind,
+    pub file_version: Option<u32>,
+    pub engine_association: Option<String>,
+    pub friendly_name: Option<String>,
+    pub category: Option<String>,
+    pub modules: Vec<UnrealModuleDescriptor>,
+    pub plugins: Vec<UnrealPluginDescriptor>,
+    pub target_platforms: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisReport {
     pub files_analyzed: usize,
     pub engines: Vec<EngineMatch>,
+    /// Engine subsystems inferred from files in the installation.
+    #[serde(default)]
+    pub components: Vec<EngineComponentMatch>,
+    /// Parsed Unreal .uproject/.uplugin descriptors; presence does not imply runtime loading.
+    #[serde(default)]
+    pub unreal_descriptors: Vec<UnrealDescriptorReport>,
     pub limitations: Vec<String>,
+    /// Engine-neutral file and directory graph derived from the scanned inventory.
+    #[serde(default)]
+    pub normalized_model: NormalizedGameModel,
 }
 
 #[derive(Default)]
@@ -63,18 +132,39 @@ impl Candidate {
         });
     }
 
+    fn confidence(&self) -> u8 {
+        let strongest = self.evidence.iter().map(|item| item.weight).max().unwrap_or(0);
+        let supporting = self.score.saturating_sub(u16::from(strongest));
+        u16::from(strongest)
+            .saturating_add((supporting / 4).min(15))
+            .min(100) as u8
+    }
+
     fn finish(self, family: EngineFamily) -> Option<EngineMatch> {
         if self.evidence.is_empty() {
             return None;
         }
-        // Saturating, diminishing score prevents dozens of weak archive matches
-        // from outweighing one strong engine-specific marker.
-        let confidence = self.score.min(100) as u8;
         Some(EngineMatch {
             family,
-            confidence,
+            confidence: self.confidence(),
             evidence: self.evidence,
             version: None,
+        })
+    }
+
+    fn finish_component(
+        self,
+        family: EngineFamily,
+        component: EngineComponentKind,
+    ) -> Option<EngineComponentMatch> {
+        if self.evidence.is_empty() {
+            return None;
+        }
+        Some(EngineComponentMatch {
+            family,
+            component,
+            confidence: self.confidence(),
+            evidence: self.evidence,
         })
     }
 }
@@ -112,19 +202,37 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
             _ => {}
         }
 
-        // Unreal Engine: explicit engine build/runtime markers are strong;
-        // package containers alone are only supporting evidence.
+        // Unreal Engine: combine explicit runtime, project, package and IoStore
+        // layout markers. A lone .pak/.uasset extension is never sufficient.
         if path.ends_with("engine/build/build.version") {
             unreal.add(&entry.relative_path, "Unreal Engine build metadata path", 75);
         }
-        if path.contains("engine/binaries/") && (name.ends_with(".dll") || name.ends_with(".so")) {
+        if path.contains("engine/binaries/")
+            && (name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".exe"))
+        {
             unreal.add(&entry.relative_path, "Unreal Engine runtime binary location", 65);
         }
         if matches!(name.rsplit('.').next(), Some("ucas" | "utoc")) {
-            unreal.add(&entry.relative_path, "Unreal IoStore container", 25);
+            unreal.add(&entry.relative_path, "Unreal IoStore container", 35);
+        }
+        if name == "global.utoc" || name == "global.ucas" {
+            unreal.add(&entry.relative_path, "Unreal global IoStore container", 65);
+        }
+        if name.ends_with(".uproject") {
+            unreal.add(&entry.relative_path, "Unreal project descriptor", 45);
+        }
+        if name == "unrealgame.exe" || name == "unrealeditor.exe" {
+            unreal.add(&entry.relative_path, "Unreal Engine executable name", 85);
+        }
+        if path.contains("/content/paks/") && name.starts_with("pakchunk") && name.ends_with(".pak") {
+            unreal.add(&entry.relative_path, "Unreal chunk package in Content/Paks", 45);
+        }
+        if path.contains("/content/") && matches!(name.rsplit('.').next(), Some("uasset" | "umap")) {
+            unreal.add(&entry.relative_path, "Unreal asset/map package in Content tree", 15);
         }
 
-        // Unity: UnityPlayer and the *_Data/ layout are strong markers.
+        // Unity: runtime, data layout and scripting backend leave independent
+        // markers. IL2CPP metadata is distinguished from a generic native DLL.
         if name == "unityplayer.dll" || name == "libunity.so" || name == "libunity.dylib" {
             unity.add(&entry.relative_path, "Unity player runtime library", 80);
         }
@@ -134,20 +242,39 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
         if is_under_data_dir(&path, "_data") {
             unity.add(&entry.relative_path, "Unity-style *_Data directory", 30);
         }
-        if name == "gameassembly.dll" {
+        if name == "gameassembly.dll" || name == "gameassembly.so" {
             unity.add(&entry.relative_path, "Unity IL2CPP native assembly marker", 45);
         }
+        if path.contains("/il2cpp_data/") && name == "global-metadata.dat" {
+            unity.add(&entry.relative_path, "Unity IL2CPP global metadata", 75);
+        }
+        if path.contains("/mono/bleedingedge/") {
+            unity.add(&entry.relative_path, "Unity Mono scripting runtime layout", 55);
+        }
+        if path.ends_with("/managed/unityengine.coremodule.dll") {
+            unity.add(&entry.relative_path, "Unity managed engine core assembly", 65);
+        }
 
-        // Godot: project metadata is stronger than a standalone PCK archive.
+        // Godot: project, imported-resource and native-extension markers are
+        // stronger than a standalone PCK archive.
         if name == "project.godot" {
             godot.add(&entry.relative_path, "Godot project descriptor", 85);
+        }
+        if path.contains("/.godot/imported/") {
+            godot.add(&entry.relative_path, "Godot imported-resource cache layout", 45);
+        }
+        if name.ends_with(".gdextension") {
+            godot.add(&entry.relative_path, "Godot GDExtension descriptor", 55);
         }
         if name.ends_with(".pck") {
             godot.add(&entry.relative_path, "Godot package candidate (not unique to Godot)", 15);
         }
 
-        if name == "gameinfo.txt" {
-            source.add(&entry.relative_path, "Source engine gameinfo descriptor", 90);
+        if name == "gameinfo.txt" || name == "gameinfo.gi" {
+            source.add(&entry.relative_path, "Source engine game descriptor", 90);
+        }
+        if path.contains("/steamapps/common/") && path.contains("/game/") && name.ends_with("_dir.vpk") {
+            source.add(&entry.relative_path, "Source-family VPK directory archive in game layout", 35);
         }
         if name == "crysystem.dll" || name == "crysystem.so" {
             cryengine.add(&entry.relative_path, "CryEngine system runtime", 85);
@@ -417,6 +544,73 @@ fn is_unity_serialized_candidate(path: &str) -> bool {
 /// Build a deterministic index of Unity SerializedFiles from a previously
 /// scanned installation. Unrecognized or unsupported files are reported as
 /// warnings and never treated as successfully parsed assets.
+fn resolve_unity_external_target(
+    guid: &str,
+    external_path: &str,
+    path_lookup: &BTreeMap<String, Vec<String>>,
+    guid_lookup: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    match guid_lookup.get(&guid.to_ascii_lowercase()) {
+        Some(targets) if targets.len() == 1 => targets.iter().next().cloned(),
+        Some(_) => None,
+        None => resolve_unity_external_path(external_path, path_lookup),
+    }
+}
+
+fn build_unity_guid_lookup(
+    inventory: &InventoryReport,
+    path_lookup: &BTreeMap<String, Vec<String>>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    const MAX_META_BYTES: u64 = 1024 * 1024;
+    let mut lookup = BTreeMap::<String, BTreeSet<String>>::new();
+
+    for entry in &inventory.entries {
+        let normalized_path = normalize_asset_path(&entry.relative_path);
+        if !normalized_path.ends_with(".meta") {
+            continue;
+        }
+        let asset_path = &entry.relative_path[..entry.relative_path.len() - ".meta".len()];
+        let normalized_asset_path = normalize_asset_path(asset_path);
+        let Some(asset_candidates) = path_lookup.get(&normalized_asset_path) else {
+            continue;
+        };
+        if asset_candidates.len() != 1 {
+            warnings.push(format!(
+                "{}: .meta GUID was not indexed because its asset path is ambiguous",
+                entry.relative_path
+            ));
+            continue;
+        }
+
+        let absolute_path = inventory.root.join(&entry.relative_path);
+        let mut bytes = Vec::new();
+        let read_result = fs::File::open(&absolute_path).and_then(|file| {
+            let mut limited = file.take(MAX_META_BYTES + 1);
+            limited.read_to_end(&mut bytes)
+        });
+        if let Err(error) = read_result {
+            warnings.push(format!("{}: cannot read Unity .meta file: {error}", entry.relative_path));
+            continue;
+        }
+        match parse_unity_meta_guid(&bytes) {
+            Ok(meta) => {
+                lookup.entry(meta.guid).or_default().insert(asset_candidates[0].clone());
+            }
+            Err(error) => warnings.push(format!("{}: invalid Unity .meta GUID: {error}", entry.relative_path)),
+        }
+    }
+
+    for (guid, targets) in &lookup {
+        if targets.len() > 1 {
+            warnings.push(format!(
+                "Unity .meta GUID {guid} is assigned to multiple assets; GUID-based resolution is ambiguous"
+            ));
+        }
+    }
+    lookup
+}
+
 fn resolve_unity_external_path(
     external_path: &str,
     path_lookup: &BTreeMap<String, Vec<String>>,
@@ -1180,6 +1374,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         matches.sort();
         matches.dedup();
     }
+    let guid_lookup = build_unity_guid_lookup(inventory, &path_lookup, &mut warnings);
 
     for entry in candidates {
         let absolute_path = inventory.root.join(&entry.relative_path);
@@ -1238,7 +1433,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
                         } else if reference.file_id > 0 {
                             parsed.external_references
                                 .get((reference.file_id - 1) as usize)
-                                .and_then(|external| resolve_unity_external_path(&external.path, &path_lookup))
+                                .and_then(|external| resolve_unity_external_target(&external.guid, &external.path, &path_lookup, &guid_lookup))
                         } else {
                             None
                         };
@@ -1286,7 +1481,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         }
 
         for external in parsed.external_references {
-            let resolved_target = resolve_unity_external_path(&external.path, &path_lookup);
+            let resolved_target = resolve_unity_external_target(&external.guid, &external.path, &path_lookup, &guid_lookup);
             dependencies.push(UnityAssetFileDependency {
                 source_file: entry.relative_path.clone(),
                 target_path: external.path,
@@ -1352,11 +1547,528 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     }
 }
 
+
+/// Build the engine-neutral graph for an installation inventory.
+///
+/// Directory nodes preserve containment, while file nodes retain scanner evidence
+/// (kind, signature, size and digest). IDs are deterministic within an installation
+/// and deliberately do not encode any engine-specific object identity.
+pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> NormalizedGameModel {
+    let mut model = NormalizedGameModel::default();
+    let mut directories = BTreeSet::<String>::new();
+    let mut indexed_paths = BTreeSet::<String>::new();
+    let mut entries = inventory.entries.iter().collect::<Vec<_>>();
+    entries.sort_by(|left, right| {
+        left.relative_path.replace('\\', "/").cmp(&right.relative_path.replace('\\', "/"))
+    });
+
+    for entry in entries {
+        let path = entry.relative_path.replace('\\', "/");
+        let components = path.split('/').collect::<Vec<_>>();
+        if components.is_empty() || components.iter().any(|part| part.is_empty() || *part == "." || *part == "..") {
+            continue;
+        }
+        let Ok(source_path) = RelativePath::new(path.clone()) else { continue };
+        if !indexed_paths.insert(path.clone()) {
+            continue;
+        }
+
+        for index in 1..components.len() {
+            directories.insert(components[..index].join("/"));
+        }
+
+        let kind = match entry.kind {
+            FileKind::Script => ModelNodeKind::Script,
+            FileKind::Asset | FileKind::Archive | FileKind::Save => ModelNodeKind::Resource,
+            FileKind::Executable | FileKind::Configuration | FileKind::Unknown => ModelNodeKind::Other,
+        };
+        let id = ModelNodeId::new(format!("file:{path}"))
+            .expect("non-empty inventory path produces a valid model node id");
+        let mut properties = BTreeMap::new();
+        properties.insert("file_kind".into(), serde_json::json!(entry.kind));
+        properties.insert("signature".into(), serde_json::json!(entry.signature));
+        properties.insert("size_bytes".into(), serde_json::json!(entry.size_bytes));
+        properties.insert("sha256".into(), serde_json::json!(entry.sha256));
+
+        model.nodes.push(ModelNode {
+            id,
+            kind,
+            name: components.last().map(|name| (*name).to_string()),
+            properties,
+            provenance: vec![ModelProvenance {
+                source_format: format!("{:?}", entry.signature),
+                source_path: Some(source_path),
+                source_object_id: None,
+                decoder: "reconstruction-scanner".into(),
+                decoder_version: env!("CARGO_PKG_VERSION").into(),
+            }],
+        });
+    }
+
+    // Every installation has an explicit root node. This keeps top-level files and
+    // directories connected instead of leaving them as unrelated graph roots.
+    model.nodes.push(ModelNode {
+        id: ModelNodeId::new("directory:.").expect("static root id is valid"),
+        kind: ModelNodeKind::Other,
+        name: None,
+        properties: BTreeMap::from([
+            ("node_role".into(), serde_json::json!("installation_root")),
+        ]),
+        provenance: Vec::new(),
+    });
+
+    for directory in &directories {
+        model.nodes.push(ModelNode {
+            id: ModelNodeId::new(format!("directory:{directory}"))
+                .expect("non-empty directory path produces a valid model node id"),
+            kind: ModelNodeKind::Other,
+            name: directory.rsplit('/').next().map(str::to_string),
+            properties: BTreeMap::from([("node_role".into(), serde_json::json!("directory"))]),
+            provenance: Vec::new(),
+        });
+    }
+
+    for directory in &directories {
+        if !directory.contains('/') {
+            model.edges.push(ModelEdge {
+                from: ModelNodeId::new("directory:.").unwrap(),
+                to: ModelNodeId::new(format!("directory:{directory}")).unwrap(),
+                kind: ModelEdgeKind::Contains,
+                properties: BTreeMap::new(),
+            });
+        }
+    }
+
+    for directory in &directories {
+        let parent = directory.rsplit_once('/').map(|(parent, _)| parent);
+        if let Some(parent) = parent {
+            model.edges.push(ModelEdge {
+                from: ModelNodeId::new(format!("directory:{parent}")).unwrap(),
+                to: ModelNodeId::new(format!("directory:{directory}")).unwrap(),
+                kind: ModelEdgeKind::Contains,
+                properties: BTreeMap::new(),
+            });
+        }
+    }
+
+    for path in &indexed_paths {
+        let file_id = ModelNodeId::new(format!("file:{path}")).unwrap();
+        let parent_id = path.rsplit_once('/')
+            .map(|(parent, _)| format!("directory:{parent}"))
+            .unwrap_or_else(|| "directory:.".to_string());
+        if parent_id != "directory:." && !directories.contains(
+            path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("")
+        ) {
+            continue;
+        }
+        model.edges.push(ModelEdge {
+            from: ModelNodeId::new(parent_id).unwrap(),
+            to: file_id,
+            kind: ModelEdgeKind::Contains,
+            properties: BTreeMap::new(),
+        });
+    }
+
+    model.nodes.sort_by(|left, right| left.id.cmp(&right.id));
+    model.edges.sort_by(|left, right| {
+        left.from.cmp(&right.from)
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.to.cmp(&right.to))
+    });
+    model
+}
+
+/// A format adapter's explicit file-to-file dependency evidence.
+/// Paths are relative to the analyzed installation root; this type deliberately
+/// contains no engine-specific identifiers or path conventions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDependencyEvidence {
+    pub source_path: String,
+    pub target_path: String,
+    pub relation: ModelEdgeKind,
+    /// Adapter-defined evidence label, e.g. "gltf_buffer_uri" or "godot_ext_resource".
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyResolutionStatus {
+    Resolved,
+    MissingSource,
+    MissingTarget,
+    AmbiguousSource,
+    AmbiguousTarget,
+    UnsupportedRelation,
+    InvalidPath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyResolution {
+    pub evidence: FileDependencyEvidence,
+    pub status: DependencyResolutionStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyResolutionReport {
+    /// Number of evidence records whose source and target resolved uniquely.
+    /// This includes records matching an edge that was already present.
+    pub resolved: usize,
+    pub unresolved: Vec<DependencyResolution>,
+}
+
+/// Why an IoStore package import could not be connected to file paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrealPackagePathStatus {
+    MissingSourcePath,
+    MissingTargetPath,
+    MissingSourceAndTargetPaths,
+    AmbiguousSourcePath,
+    AmbiguousTargetPath,
+    AmbiguousSourceAndTargetPaths,
+}
+
+/// Package-ID dependency retained when the package-to-path index lacks an endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealUnresolvedPackageDependency {
+    pub source_package_id: u64,
+    pub target_package_id: u64,
+    pub status: UnrealPackagePathStatus,
+}
+
+/// Result of translating explicit IoStore package-store imports into file evidence.
+/// Unresolved records preserve package IDs; no synthetic paths are introduced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealPackageDependencyExtraction {
+    pub file_evidence: Vec<FileDependencyEvidence>,
+    pub unresolved: Vec<UnrealUnresolvedPackageDependency>,
+}
+
+/// Exact package-to-file mapping recovered from a decoded IoStore directory index.
+/// Only UE5 ExportBundleData chunks in the base realm (chunk index zero) are
+/// eligible. Optional-segment and non-package chunks are deliberately excluded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealIoStorePackagePathIndex {
+    pub package_paths: BTreeMap<u64, String>,
+    /// A package ID is ambiguous when multiple distinct base package paths claim it.
+    pub ambiguous_package_ids: BTreeSet<u64>,
+}
+
+/// Build package-ID-to-path mappings from the TOC's decoded directory index.
+/// UE5 maps FPackageId to the chunk ID's 64-bit identifier; base package data
+/// uses ExportBundleData (chunk type 1) and chunk index zero.
+pub fn build_unreal_iostore_package_path_index(
+    directory: &IoStoreDirectoryIndex,
+) -> UnrealIoStorePackagePathIndex {
+    const UE5_EXPORT_BUNDLE_DATA_CHUNK_TYPE: u8 = 1;
+    let mut candidates = BTreeMap::<u64, BTreeSet<String>>::new();
+
+    for file in &directory.resolved_files {
+        if file.chunk_id.chunk_type != UE5_EXPORT_BUNDLE_DATA_CHUNK_TYPE
+            || file.chunk_id.index != 0
+        {
+            continue;
+        }
+        candidates.entry(file.chunk_id.id).or_default().insert(file.path.clone());
+    }
+
+    let mut result = UnrealIoStorePackagePathIndex::default();
+    for (package_id, paths) in candidates {
+        if paths.len() == 1 {
+            if let Some(path) = paths.into_iter().next() {
+                result.package_paths.insert(package_id, path);
+            }
+        } else {
+            result.ambiguous_package_ids.insert(package_id);
+        }
+    }
+    result
+}
+
+/// End-to-end IoStore dependency extraction using package paths recovered from
+/// the same TOC directory index. Ambiguous IDs remain explicit diagnostics.
+pub fn extract_unreal_iostore_dependencies_from_directory_index(
+    directory: &IoStoreDirectoryIndex,
+    header: &IoStoreContainerHeaderReport,
+) -> UnrealIoStoreDependencyExtraction {
+    let package_path_index = build_unreal_iostore_package_path_index(directory);
+    let mut dependencies =
+        extract_unreal_iostore_file_dependency_evidence(header, &package_path_index.package_paths);
+
+    for unresolved in &mut dependencies.unresolved {
+        let source_ambiguous = package_path_index.ambiguous_package_ids.contains(&unresolved.source_package_id);
+        let target_ambiguous = package_path_index.ambiguous_package_ids.contains(&unresolved.target_package_id);
+        unresolved.status = match (source_ambiguous, target_ambiguous) {
+            (true, true) => UnrealPackagePathStatus::AmbiguousSourceAndTargetPaths,
+            (true, false) => UnrealPackagePathStatus::AmbiguousSourcePath,
+            (false, true) => UnrealPackagePathStatus::AmbiguousTargetPath,
+            (false, false) => unresolved.status,
+        };
+    }
+
+    UnrealIoStoreDependencyExtraction { package_path_index, dependencies }
+}
+
+/// Combined package path index and dependency evidence for one IoStore container.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealIoStoreDependencyExtraction {
+    pub package_path_index: UnrealIoStorePackagePathIndex,
+    pub dependencies: UnrealPackageDependencyExtraction,
+}
+
+/// Translate UE5 IoStore package-store imports into common dependency evidence.
+/// The caller supplies exact package-ID-to-inventory-path mappings, typically
+/// obtained from decoded IoStore directory/package metadata. Base and optional
+/// segment packages are both considered as sources and targets.
+pub fn extract_unreal_iostore_file_dependency_evidence(
+    header: &IoStoreContainerHeaderReport,
+    package_paths: &BTreeMap<u64, String>,
+) -> UnrealPackageDependencyExtraction {
+    let mut result = UnrealPackageDependencyExtraction::default();
+    let mut seen = BTreeSet::new();
+
+    for package in header.packages.iter().chain(header.optional_segment_packages.iter()) {
+        for &target_package_id in &package.imported_package_ids {
+            if !seen.insert((package.package_id, target_package_id)) {
+                continue;
+            }
+            let source_path = package_paths.get(&package.package_id);
+            let target_path = package_paths.get(&target_package_id);
+            match (source_path, target_path) {
+                (Some(source_path), Some(target_path)) => {
+                    result.file_evidence.push(FileDependencyEvidence {
+                        source_path: source_path.clone(),
+                        target_path: target_path.clone(),
+                        relation: ModelEdgeKind::DependsOn,
+                        evidence: "unreal_iostore_package_import".into(),
+                    });
+                }
+                (None, None) => result.unresolved.push(UnrealUnresolvedPackageDependency {
+                    source_package_id: package.package_id,
+                    target_package_id,
+                    status: UnrealPackagePathStatus::MissingSourceAndTargetPaths,
+                }),
+                (None, Some(_)) => result.unresolved.push(UnrealUnresolvedPackageDependency {
+                    source_package_id: package.package_id,
+                    target_package_id,
+                    status: UnrealPackagePathStatus::MissingSourcePath,
+                }),
+                (Some(_), None) => result.unresolved.push(UnrealUnresolvedPackageDependency {
+                    source_package_id: package.package_id,
+                    target_package_id,
+                    status: UnrealPackagePathStatus::MissingTargetPath,
+                }),
+            }
+        }
+    }
+
+    result.file_evidence.sort_by(|left, right| {
+        left.source_path.cmp(&right.source_path)
+            .then_with(|| left.target_path.cmp(&right.target_path))
+    });
+    result.unresolved.sort_by_key(|item| (item.source_package_id, item.target_package_id));
+    result
+}
+
+/// Read glTF JSON dependency declarations and translate them into the platform's
+/// engine-neutral evidence format. Resolution against an installation inventory
+/// remains a separate step so absent resources are diagnosed consistently.
+pub fn extract_gltf_file_dependency_evidence(
+    source_path: &str,
+    json: &[u8],
+) -> Result<Vec<FileDependencyEvidence>, GltfInspectionError> {
+    let references = inspect_gltf_external_references(source_path, json)?;
+    Ok(references.into_iter().map(|reference| FileDependencyEvidence {
+        source_path: reference.source_path,
+        target_path: reference.target_path,
+        relation: match reference.kind {
+            GltfDependencyKind::DependsOn => ModelEdgeKind::DependsOn,
+            GltfDependencyKind::Uses => ModelEdgeKind::Uses,
+        },
+        evidence: reference.evidence,
+    }).collect())
+}
+
+/// Extract explicit Godot .tscn/.tres external resource declarations into the
+/// shared engine-neutral dependency evidence model.
+pub fn extract_godot_file_dependency_evidence(
+    source_path: &str,
+    text: &[u8],
+) -> Result<Vec<FileDependencyEvidence>, GodotTextInspectionError> {
+    let references = inspect_godot_text_resource_references(source_path, text)?;
+    Ok(references.into_iter().map(|reference| FileDependencyEvidence {
+        source_path: reference.source_path,
+        target_path: reference.target_path,
+        relation: ModelEdgeKind::DependsOn,
+        evidence: reference.evidence,
+    }).collect())
+}
+
+/// Resolve adapter-provided dependency evidence against the normalized file inventory.
+/// Only exact, unique paths become graph edges. Missing, ambiguous, unsafe, or
+/// semantically unsupported evidence remains explicit in the report, never guessed.
+pub fn resolve_file_dependencies(
+    model: &mut NormalizedGameModel,
+    evidence: &[FileDependencyEvidence],
+) -> DependencyResolutionReport {
+    let mut paths = BTreeMap::<String, BTreeSet<ModelNodeId>>::new();
+    for node in &model.nodes {
+        for provenance in &node.provenance {
+            if let Some(path) = provenance.source_path.as_ref() {
+                paths.entry(path.as_str().replace('\\', "/"))
+                    .or_default().insert(node.id.clone());
+            }
+        }
+    }
+
+    let mut report = DependencyResolutionReport::default();
+    let mut existing = model.edges.iter()
+        .map(|edge| (edge.from.clone(), edge.kind, edge.to.clone()))
+        .collect::<BTreeSet<_>>();
+
+    for item in evidence {
+        let source = item.source_path.replace('\\', "/");
+        let target = item.target_path.replace('\\', "/");
+        if RelativePath::new(source.clone()).is_err() || RelativePath::new(target.clone()).is_err() {
+            report.unresolved.push(DependencyResolution {
+                evidence: item.clone(),
+                status: DependencyResolutionStatus::InvalidPath,
+            });
+            continue;
+        }
+        if !matches!(item.relation, ModelEdgeKind::DependsOn | ModelEdgeKind::References | ModelEdgeKind::Uses) {
+            report.unresolved.push(DependencyResolution {
+                evidence: item.clone(),
+                status: DependencyResolutionStatus::UnsupportedRelation,
+            });
+            continue;
+        }
+        let source_ids = paths.get(&source);
+        let target_ids = paths.get(&target);
+        let status = match (source_ids, target_ids) {
+            (None, _) => Some(DependencyResolutionStatus::MissingSource),
+            (Some(s), _) if s.len() != 1 => Some(DependencyResolutionStatus::AmbiguousSource),
+            (_, None) => Some(DependencyResolutionStatus::MissingTarget),
+            (_, Some(t)) if t.len() != 1 => Some(DependencyResolutionStatus::AmbiguousTarget),
+            _ => None,
+        };
+        if let Some(status) = status {
+            report.unresolved.push(DependencyResolution { evidence: item.clone(), status });
+            continue;
+        }
+        let (Some(source_ids), Some(target_ids)) = (source_ids, target_ids) else { continue };
+        let (Some(from), Some(to)) = (source_ids.iter().next(), target_ids.iter().next()) else { continue };
+        let from = from.clone();
+        let to = to.clone();
+        if existing.insert((from.clone(), item.relation, to.clone())) {
+            model.edges.push(ModelEdge {
+                from,
+                to,
+                kind: item.relation,
+                properties: BTreeMap::from([
+                    ("evidence".into(), serde_json::json!(item.evidence)),
+                ]),
+            });
+        }
+        report.resolved += 1;
+    }
+
+    model.edges.sort_by(|left, right| {
+        left.from.cmp(&right.from)
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.to.cmp(&right.to))
+    });
+    report
+}
+
+/// Analyze an inventory. Results are ranked heuristics and must be corroborated
+/// with engine-specific metadata before claiming exact compatibility.
+fn detect_components(entries: &[InventoryEntry]) -> Vec<EngineComponentMatch> {
+    let mut candidates = BTreeMap::<(EngineFamily, EngineComponentKind), Candidate>::new();
+    let mut seen = BTreeSet::new();
+
+    for entry in entries {
+        let path = lower(&entry.relative_path);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        let mut add = |family, component, reason: &str, weight| {
+            candidates.entry((family, component)).or_default()
+                .add(&entry.relative_path, reason, weight);
+        };
+
+        // These are presence fingerprints only. A binary may ship optional or
+        // unused runtimes, so no component is described as active or loaded.
+        if name == "gameassembly.dll" || name == "gameassembly.so" {
+            add(EngineFamily::Unity, EngineComponentKind::UnityIl2Cpp,
+                "Unity IL2CPP native GameAssembly", 80);
+        }
+        if path.contains("/il2cpp_data/") && name == "global-metadata.dat" {
+            add(EngineFamily::Unity, EngineComponentKind::UnityIl2Cpp,
+                "Unity IL2CPP metadata registry", 85);
+        }
+        if path.contains("/mono/bleedingedge/")
+            || path.ends_with("/managed/unityengine.coremodule.dll")
+        {
+            add(EngineFamily::Unity, EngineComponentKind::UnityMono,
+                "Unity Mono runtime/managed engine assembly", 75);
+        }
+        if matches!(name.rsplit('.').next(), Some("utoc" | "ucas")) {
+            add(EngineFamily::Unreal, EngineComponentKind::UnrealIoStore,
+                "Unreal IoStore container pair/member", 55);
+        }
+        if path.contains("/content/paks/") && name.ends_with(".pak") {
+            add(EngineFamily::Unreal, EngineComponentKind::UnrealPak,
+                "Unreal PAK package in Content/Paks", 70);
+        }
+        if name.ends_with(".gd") || name.ends_with(".gdc") {
+            add(EngineFamily::Godot, EngineComponentKind::GodotGdScript,
+                "Godot script source/compiled-script candidate", 35);
+        }
+        if name.ends_with(".gdextension") {
+            add(EngineFamily::Godot, EngineComponentKind::GodotGdExtension,
+                "Godot native extension descriptor", 80);
+        }
+        if name.ends_with(".vpk") {
+            add(EngineFamily::Source, EngineComponentKind::SourceVpk,
+                "Valve VPK package", 45);
+        }
+        if name == "crysystem.dll" || name == "crysystem.so" {
+            add(EngineFamily::CryEngine, EngineComponentKind::CryEngineRuntime,
+                "CryEngine system runtime", 85);
+        }
+        if name == "data.win" {
+            add(EngineFamily::GameMaker, EngineComponentKind::GameMakerData,
+                "GameMaker data.win package", 85);
+        }
+        if path.ends_with("/www/js/rpg_core.js") {
+            add(EngineFamily::RpgMaker, EngineComponentKind::RpgMakerRuntime,
+                "RPG Maker JavaScript runtime", 80);
+        }
+        if name.ends_with(".pk4") {
+            add(EngineFamily::IdTech, EngineComponentKind::IdTechPak,
+                "id Tech PK4 package candidate", 55);
+        }
+    }
+
+    let mut result = candidates.into_iter().filter_map(|((family, component), candidate)| {
+        candidate.finish_component(family, component)
+    }).collect::<Vec<_>>();
+    result.sort_by(|a, b| {
+        a.family.cmp(&b.family)
+            .then_with(|| a.component.cmp(&b.component))
+    });
+    result
+}
+
 /// Analyze an inventory. Results are ranked heuristics and must be corroborated
 /// with engine-specific metadata before claiming exact compatibility.
 pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
     let engines = detect(&inventory.entries);
-    let limitations = if engines.is_empty() {
+    let components = detect_components(&inventory.entries);
+    let normalized_model = build_normalized_inventory_model(inventory);
+    let mut limitations = if engines.is_empty() {
         vec![
             "No known engine marker was found; the game may use a proprietary or unsupported engine."
                 .to_string(),
@@ -1370,14 +2082,133 @@ pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
                 .to_string(),
         ]
     };
+    if !components.is_empty() {
+        limitations.push(
+            "Engine components describe files present in the installation; they do not prove that the component is loaded or used at runtime.".into()
+        );
+    }
     AnalysisReport {
         files_analyzed: inventory.entries.len(),
         engines,
+        components,
+        unreal_descriptors: Vec::new(),
         limitations,
+        normalized_model,
     }
 }
 
 
+
+const MAX_UNREAL_DESCRIPTOR_BYTES: u64 = 8 * 1024 * 1024;
+
+fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    value.get(key)?.as_str().map(str::to_owned)
+}
+
+fn parse_unreal_descriptor_bytes(path: &str, bytes: &[u8]) -> Result<UnrealDescriptorReport, String> {
+    if bytes.len() > MAX_UNREAL_DESCRIPTOR_BYTES as usize {
+        return Err("descriptor exceeds the 8 MiB parsing limit".into());
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("invalid JSON descriptor: {error}"))?;
+    let kind = match Path::new(path).extension().and_then(|value| value.to_str()) {
+        Some(extension) if extension.eq_ignore_ascii_case("uproject") => UnrealDescriptorKind::Project,
+        Some(extension) if extension.eq_ignore_ascii_case("uplugin") => UnrealDescriptorKind::Plugin,
+        _ => return Err("unsupported Unreal descriptor extension".into()),
+    };
+    let mut warnings = Vec::new();
+    let mut modules = Vec::new();
+    if let Some(items) = value.get("Modules").and_then(serde_json::Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            let Some(name) = json_string(item, "Name").filter(|name| !name.trim().is_empty()) else {
+                warnings.push(format!("Modules[{index}] has no valid Name and was skipped"));
+                continue;
+            };
+            modules.push(UnrealModuleDescriptor {
+                name,
+                module_type: json_string(item, "Type"),
+                loading_phase: json_string(item, "LoadingPhase"),
+            });
+        }
+    } else if value.get("Modules").is_some() {
+        warnings.push("Modules is not an array".into());
+    }
+
+    let mut plugins = Vec::new();
+    if let Some(items) = value.get("Plugins").and_then(serde_json::Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            let Some(name) = json_string(item, "Name").filter(|name| !name.trim().is_empty()) else {
+                warnings.push(format!("Plugins[{index}] has no valid Name and was skipped"));
+                continue;
+            };
+            let enabled = item.get("Enabled").and_then(serde_json::Value::as_bool);
+            plugins.push(UnrealPluginDescriptor { name, enabled });
+        }
+    } else if value.get("Plugins").is_some() {
+        warnings.push("Plugins is not an array".into());
+    }
+
+    let target_platforms = value.get("TargetPlatforms")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str)
+            .map(str::to_owned).collect())
+        .unwrap_or_default();
+
+    Ok(UnrealDescriptorReport {
+        path: path.to_owned(),
+        kind,
+        file_version: value.get("FileVersion").and_then(serde_json::Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok()),
+        engine_association: json_string(&value, "EngineAssociation"),
+        friendly_name: json_string(&value, "FriendlyName"),
+        category: json_string(&value, "Category"),
+        modules,
+        plugins,
+        target_platforms,
+        warnings,
+    })
+}
+
+fn inspect_unreal_descriptor(path: &Path, relative_path: &str) -> Option<UnrealDescriptorReport> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > MAX_UNREAL_DESCRIPTOR_BYTES {
+        return Some(UnrealDescriptorReport {
+            path: relative_path.to_owned(),
+            kind: if lower(relative_path).ends_with(".uproject") {
+                UnrealDescriptorKind::Project
+            } else {
+                UnrealDescriptorKind::Plugin
+            },
+            file_version: None,
+            engine_association: None,
+            friendly_name: None,
+            category: None,
+            modules: Vec::new(),
+            plugins: Vec::new(),
+            target_platforms: Vec::new(),
+            warnings: vec!["descriptor exceeds the 8 MiB parsing limit".into()],
+        });
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(parse_unreal_descriptor_bytes(relative_path, &bytes).unwrap_or_else(|warning| {
+        UnrealDescriptorReport {
+            path: relative_path.to_owned(),
+            kind: if lower(relative_path).ends_with(".uproject") {
+                UnrealDescriptorKind::Project
+            } else {
+                UnrealDescriptorKind::Plugin
+            },
+            file_version: None,
+            engine_association: None,
+            friendly_name: None,
+            category: None,
+            modules: Vec::new(),
+            plugins: Vec::new(),
+            target_platforms: Vec::new(),
+            warnings: vec![warning],
+        }
+    }))
+}
 
 fn parse_unreal_build_version(path: &Path) -> Option<String> {
     let source = fs::read_to_string(path).ok()?;
@@ -1393,6 +2224,19 @@ fn parse_unreal_build_version(path: &Path) -> Option<String> {
 pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
     let mut report = analyze_inventory(inventory);
     let mut versions: BTreeMap<EngineFamily, BTreeMap<String, String>> = BTreeMap::new();
+
+    for entry in &inventory.entries {
+        let normalized = lower(&entry.relative_path);
+        if normalized.ends_with(".uproject") || normalized.ends_with(".uplugin") {
+            if let Some(descriptor) = inspect_unreal_descriptor(
+                &inventory.root.join(&entry.relative_path),
+                &entry.relative_path,
+            ) {
+                report.unreal_descriptors.push(descriptor);
+            }
+        }
+    }
+    report.unreal_descriptors.sort_by(|left, right| left.path.cmp(&right.path));
 
     for entry in &inventory.entries {
         let path = inventory.root.join(&entry.relative_path);
@@ -1449,6 +2293,11 @@ pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
     report.limitations.push(
         "Exact engine versions are populated from Unreal Build.version, UnityFS, and Godot PCK metadata; other engine families may remain version-unknown.".into()
     );
+    if !report.unreal_descriptors.is_empty() {
+        report.limitations.push(
+            "Unreal project/plugin descriptors expose declared modules and plugin settings; they do not prove that modules are built, loaded, or active.".into()
+        );
+    }
     report
 }
 
@@ -1456,6 +2305,55 @@ pub fn analyze_installation(inventory: &InventoryReport) -> AnalysisReport {
 mod tests {
     use super::*;
     use reconstruction_scanner::{FileKind, InventoryEntry};
+
+    #[test]
+    fn parses_unreal_project_modules_plugins_and_targets() {
+        let json = br#"{
+            "FileVersion": 3,
+            "EngineAssociation": "5.4",
+            "Category": "Games",
+            "Description": "Sample project",
+            "Modules": [
+                {"Name": "GameRuntime", "Type": "Runtime", "LoadingPhase": "Default"},
+                {"Name": "EditorTools", "Type": "Editor", "LoadingPhase": "PostEngineInit"}
+            ],
+            "Plugins": [
+                {"Name": "EnhancedInput", "Enabled": true},
+                {"Name": "UnusedPlugin", "Enabled": false}
+            ],
+            "TargetPlatforms": ["Windows", "Linux"]
+        }"#;
+        let parsed = parse_unreal_descriptor_bytes("Sample.uproject", json).unwrap();
+        assert_eq!(parsed.kind, UnrealDescriptorKind::Project);
+        assert_eq!(parsed.file_version, Some(3));
+        assert_eq!(parsed.engine_association.as_deref(), Some("5.4"));
+        assert_eq!(parsed.modules.len(), 2);
+        assert_eq!(parsed.modules[0].module_type.as_deref(), Some("Runtime"));
+        assert_eq!(parsed.plugins[0].enabled, Some(true));
+        assert_eq!(parsed.target_platforms, vec!["Windows", "Linux"]);
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn parses_unreal_plugin_descriptor_and_reports_malformed_entries() {
+        let json = br#"{
+            "FileVersion": 3,
+            "FriendlyName": "Sample Plugin",
+            "Modules": [{"Name": "SampleRuntime", "Type": "Runtime"}, {"Type": "Editor"}]
+        }"#;
+        let parsed = parse_unreal_descriptor_bytes("Sample.uplugin", json).unwrap();
+        assert_eq!(parsed.kind, UnrealDescriptorKind::Plugin);
+        assert_eq!(parsed.friendly_name.as_deref(), Some("Sample Plugin"));
+        assert_eq!(parsed.modules.len(), 1);
+        assert_eq!(parsed.warnings.len(), 1);
+    }
+
+    #[test]
+    fn rejects_oversized_unreal_descriptor_before_json_parsing() {
+        let bytes = vec![b' '; MAX_UNREAL_DESCRIPTOR_BYTES as usize + 1];
+        let error = parse_unreal_descriptor_bytes("Sample.uproject", &bytes).unwrap_err();
+        assert!(error.contains("8 MiB"));
+    }
 
     #[test]
     fn assigns_cross_file_scene_descendants_from_scene_roots() {
@@ -1571,6 +2469,398 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn unity_external_resolution_prefers_unique_meta_guid_and_rejects_duplicate_guids() {
+        let paths = BTreeMap::from([
+            ("assets/material.mat".to_string(), vec!["Assets/Material.mat".to_string()]),
+            ("assets/other.mat".to_string(), vec!["Assets/Other.mat".to_string()]),
+        ]);
+        let unique = BTreeMap::from([(
+            "0123456789abcdef0123456789abcdef".to_string(),
+            BTreeSet::from(["Assets/Material.mat".to_string()]),
+        )]);
+        assert_eq!(
+            resolve_unity_external_target(
+                "0123456789ABCDEF0123456789ABCDEF",
+                "Assets/Other.mat",
+                &paths,
+                &unique,
+            ),
+            Some("Assets/Material.mat".into()),
+        );
+
+        let duplicate = BTreeMap::from([(
+            "0123456789abcdef0123456789abcdef".to_string(),
+            BTreeSet::from([
+                "Assets/Material.mat".to_string(),
+                "Assets/Other.mat".to_string(),
+            ]),
+        )]);
+        assert_eq!(
+            resolve_unity_external_target(
+                "0123456789abcdef0123456789abcdef",
+                "Assets/Material.mat",
+                &paths,
+                &duplicate,
+            ),
+            None,
+        );
+        assert_eq!(
+            resolve_unity_external_target("ffffffffffffffffffffffffffffffff", "Assets/Material.mat", &paths, &unique),
+            Some("Assets/Material.mat".into()),
+        );
+    }
+
+    #[test]
+    fn unreal_iostore_package_imports_become_shared_file_evidence_without_guessing_paths() {
+        let header = IoStoreContainerHeaderReport {
+            version: 5,
+            container_id: 7,
+            package_count: 2,
+            packages: vec![
+                reconstruction_formats::IoStorePackageStoreEntry {
+                    package_id: 10,
+                    imported_package_ids: vec![20, 20, 30],
+                    shader_map_hashes: Vec::new(),
+                },
+                reconstruction_formats::IoStorePackageStoreEntry {
+                    package_id: 20,
+                    imported_package_ids: vec![10],
+                    shader_map_hashes: Vec::new(),
+                },
+            ],
+            optional_segment_package_count: 1,
+            optional_segment_packages: vec![
+                reconstruction_formats::IoStorePackageStoreEntry {
+                    package_id: 30,
+                    imported_package_ids: vec![20],
+                    shader_map_hashes: Vec::new(),
+                },
+            ],
+            redirect_names: Vec::new(),
+            localized_packages: Vec::new(),
+            package_redirects: Vec::new(),
+            soft_package_references_present: false,
+            soft_package_ids: Vec::new(),
+            soft_package_indices: Vec::new(),
+            trailing_bytes: 0,
+            warnings: Vec::new(),
+        };
+        let directory = IoStoreDirectoryIndex {
+            mount_point: "Content".into(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            string_table: Vec::new(),
+            resolved_files: vec![
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Content/A.uasset".into(),
+                    chunk_index: 0,
+                    chunk_id: IoStoreChunkId { id: 10, index: 0, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Content/B.uasset".into(),
+                    chunk_index: 1,
+                    chunk_id: IoStoreChunkId { id: 20, index: 0, chunk_type: 1 },
+                },
+            ],
+        };
+
+        let extracted =
+            extract_unreal_iostore_dependencies_from_directory_index(&directory, &header).dependencies;
+        assert_eq!(extracted.file_evidence.len(), 2);
+        assert_eq!(extracted.file_evidence[0].source_path, "Content/A.uasset");
+        assert_eq!(extracted.file_evidence[0].target_path, "Content/B.uasset");
+        assert_eq!(extracted.file_evidence[0].relation, ModelEdgeKind::DependsOn);
+        assert_eq!(extracted.file_evidence[0].evidence, "unreal_iostore_package_import");
+        assert_eq!(extracted.unresolved.len(), 2);
+        assert_eq!(
+            extracted.unresolved[0],
+            UnrealUnresolvedPackageDependency {
+                source_package_id: 10,
+                target_package_id: 30,
+                status: UnrealPackagePathStatus::MissingTargetPath,
+            },
+        );
+        assert_eq!(
+            extracted.unresolved[1],
+            UnrealUnresolvedPackageDependency {
+                source_package_id: 30,
+                target_package_id: 20,
+                status: UnrealPackagePathStatus::MissingSourcePath,
+            },
+        );
+
+        let mut model = build_normalized_inventory_model(&inventory(vec![
+            entry("Content/A.uasset", FileKind::Asset),
+            entry("Content/B.uasset", FileKind::Asset),
+        ]));
+        let resolution = resolve_file_dependencies(&mut model, &extracted.file_evidence);
+        assert_eq!(resolution.resolved, 2);
+        assert!(resolution.unresolved.is_empty());
+        assert_eq!(model.edges.iter().filter(|edge| edge.kind == ModelEdgeKind::DependsOn).count(), 2);
+
+        let mut ambiguous_directory = directory.clone();
+        ambiguous_directory.resolved_files.push(reconstruction_formats::IoStoreIndexedFile {
+            path: "Content/A_duplicate.uasset".into(),
+            chunk_index: 2,
+            chunk_id: IoStoreChunkId { id: 10, index: 0, chunk_type: 1 },
+        });
+        let ambiguous =
+            extract_unreal_iostore_dependencies_from_directory_index(&ambiguous_directory, &header);
+        assert!(ambiguous.dependencies.file_evidence.is_empty());
+        assert!(ambiguous.dependencies.unresolved.iter().any(|item| {
+            item.source_package_id == 10
+                && item.status == UnrealPackagePathStatus::AmbiguousSourcePath
+        }));
+    }
+
+    #[test]
+    fn unreal_iostore_directory_index_maps_only_unique_base_package_chunks() {
+        let directory = IoStoreDirectoryIndex {
+            mount_point: "Demo/Content".into(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            string_table: Vec::new(),
+            resolved_files: vec![
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/A.uasset".into(),
+                    chunk_index: 0,
+                    chunk_id: IoStoreChunkId { id: 10, index: 0, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/B.uasset".into(),
+                    chunk_index: 1,
+                    chunk_id: IoStoreChunkId { id: 20, index: 0, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/B_optional.uasset".into(),
+                    chunk_index: 2,
+                    chunk_id: IoStoreChunkId { id: 20, index: 1, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/not-a-package.bin".into(),
+                    chunk_index: 3,
+                    chunk_id: IoStoreChunkId { id: 30, index: 0, chunk_type: 7 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/C1.uasset".into(),
+                    chunk_index: 4,
+                    chunk_id: IoStoreChunkId { id: 40, index: 0, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/C2.uasset".into(),
+                    chunk_index: 5,
+                    chunk_id: IoStoreChunkId { id: 40, index: 0, chunk_type: 1 },
+                },
+            ],
+        };
+
+        let index = build_unreal_iostore_package_path_index(&directory);
+        assert_eq!(
+            index.package_paths,
+            BTreeMap::from([
+                (10, "Demo/Content/A.uasset".into()),
+                (20, "Demo/Content/B.uasset".into()),
+            ]),
+        );
+        assert_eq!(index.ambiguous_package_ids, BTreeSet::from([40]));
+    }
+
+    #[test]
+    fn normalized_inventory_model_is_engine_neutral_and_preserves_directory_containment() {
+        let report = inventory(vec![
+            entry("Content/Scenes/level.scene", FileKind::Asset),
+            entry("Content/Scripts/player.lua", FileKind::Script),
+            entry("bin/game.exe", FileKind::Executable),
+        ]);
+        let model = build_normalized_inventory_model(&report);
+
+        assert_eq!(model.nodes.len(), 8);
+        assert!(model.validate().is_valid());
+        assert!(model.nodes.iter().any(|node| {
+            node.id.as_str() == "file:Content/Scripts/player.lua"
+                && node.kind == ModelNodeKind::Script
+                && node.provenance[0].decoder == "reconstruction-scanner"
+        }));
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "directory:Content"
+                && edge.to.as_str() == "directory:Content/Scenes"
+                && edge.kind == ModelEdgeKind::Contains
+        }));
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "directory:bin"
+                && edge.to.as_str() == "file:bin/game.exe"
+        }));
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "directory:."
+                && edge.to.as_str() == "directory:Content"
+                && edge.kind == ModelEdgeKind::Contains
+        }));
+    }
+
+    #[test]
+    fn normalized_inventory_model_connects_top_level_files_to_installation_root() {
+        let report = inventory(vec![
+            entry("game.exe", FileKind::Executable),
+            entry("readme.txt", FileKind::Unknown),
+        ]);
+        let model = build_normalized_inventory_model(&report);
+
+        assert_eq!(model.nodes.len(), 3);
+        assert_eq!(model.edges.len(), 2);
+        assert!(model.edges.iter().all(|edge| {
+            edge.from.as_str() == "directory:."
+                && edge.kind == ModelEdgeKind::Contains
+        }));
+        assert!(model.validate().is_valid());
+    }
+
+    #[test]
+    fn gltf_adapter_evidence_flows_into_the_universal_dependency_graph() {
+        let report = inventory(vec![
+            entry("Scenes/main.gltf", FileKind::Asset),
+            entry("geometry/mesh.bin", FileKind::Asset),
+            entry("textures/albedo.png", FileKind::Asset),
+        ]);
+        let mut model = build_normalized_inventory_model(&report);
+        let evidence = extract_gltf_file_dependency_evidence(
+            "Scenes/main.gltf",
+            br#"{"buffers":[{"uri":"../geometry/mesh.bin"}],"images":[{"uri":"../textures/albedo.png"}]}"#,
+        ).unwrap();
+        let resolution = resolve_file_dependencies(&mut model, &evidence);
+
+        assert_eq!(resolution.resolved, 2);
+        assert!(resolution.unresolved.is_empty());
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "file:Scenes/main.gltf"
+                && edge.to.as_str() == "file:geometry/mesh.bin"
+                && edge.kind == ModelEdgeKind::DependsOn
+        }));
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "file:Scenes/main.gltf"
+                && edge.to.as_str() == "file:textures/albedo.png"
+                && edge.kind == ModelEdgeKind::Uses
+        }));
+    }
+
+    #[test]
+    fn godot_adapter_evidence_flows_into_the_universal_dependency_graph() {
+        let report = inventory(vec![
+            entry("Scenes/level.tscn", FileKind::Asset),
+            entry("Actors/player.tscn", FileKind::Asset),
+            entry("Textures/albedo.png", FileKind::Asset),
+        ]);
+        let mut model = build_normalized_inventory_model(&report);
+        let evidence = extract_godot_file_dependency_evidence(
+            "Scenes/level.tscn",
+            br#"[ext_resource type="PackedScene" path="res://Actors/player.tscn" id="1"]
+[ext_resource type="Texture2D" path="res://Textures/albedo.png" id="2"]"#,
+        ).unwrap();
+        let resolution = resolve_file_dependencies(&mut model, &evidence);
+
+        assert_eq!(resolution.resolved, 2);
+        assert!(resolution.unresolved.is_empty());
+        assert_eq!(model.edges.iter().filter(|edge| {
+            edge.from.as_str() == "file:Scenes/level.tscn"
+                && edge.kind == ModelEdgeKind::DependsOn
+        }).count(), 2);
+    }
+
+    #[test]
+    fn resolves_only_exact_unique_file_dependency_evidence() {
+        let report = inventory(vec![
+            entry("scenes/main.gltf", FileKind::Asset),
+            entry("meshes/hero.bin", FileKind::Asset),
+            entry("textures/albedo.png", FileKind::Asset),
+        ]);
+        let mut model = build_normalized_inventory_model(&report);
+        let resolution = resolve_file_dependencies(&mut model, &[
+            FileDependencyEvidence {
+                source_path: "scenes/main.gltf".into(),
+                target_path: "meshes/hero.bin".into(),
+                relation: ModelEdgeKind::DependsOn,
+                evidence: "gltf_buffer_uri".into(),
+            },
+            FileDependencyEvidence {
+                source_path: "scenes/main.gltf".into(),
+                target_path: "missing.bin".into(),
+                relation: ModelEdgeKind::References,
+                evidence: "missing_reference".into(),
+            },
+            FileDependencyEvidence {
+                source_path: "../outside.gltf".into(),
+                target_path: "textures/albedo.png".into(),
+                relation: ModelEdgeKind::Uses,
+                evidence: "unsafe_path".into(),
+            },
+        ]);
+
+        assert_eq!(resolution.resolved, 1);
+        assert_eq!(resolution.unresolved.len(), 2);
+        assert_eq!(resolution.unresolved[0].status, DependencyResolutionStatus::MissingTarget);
+        assert_eq!(resolution.unresolved[1].status, DependencyResolutionStatus::InvalidPath);
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "file:scenes/main.gltf"
+                && edge.to.as_str() == "file:meshes/hero.bin"
+                && edge.kind == ModelEdgeKind::DependsOn
+                && edge.properties["evidence"] == "gltf_buffer_uri"
+        }));
+        assert!(model.validate().is_valid());
+    }
+
+    #[test]
+    fn dependency_resolution_deduplicates_same_identity_and_rejects_hierarchy_edges() {
+        let mut model = build_normalized_inventory_model(&inventory(vec![
+            entry("a.asset", FileKind::Asset),
+            entry("b.asset", FileKind::Asset),
+        ]));
+        let duplicate = model.nodes.iter().find(|node| node.id.as_str() == "file:a.asset").unwrap().clone();
+        model.nodes.push(duplicate);
+        let report = resolve_file_dependencies(&mut model, &[
+            FileDependencyEvidence {
+                source_path: "a.asset".into(),
+                target_path: "b.asset".into(),
+                relation: ModelEdgeKind::References,
+                evidence: "duplicate_identity".into(),
+            },
+            FileDependencyEvidence {
+                source_path: "a.asset".into(),
+                target_path: "b.asset".into(),
+                relation: ModelEdgeKind::ParentOf,
+                evidence: "not_a_dependency".into(),
+            },
+        ]);
+        assert_eq!(report.resolved, 1);
+        assert_eq!(report.unresolved.len(), 1);
+        assert_eq!(report.unresolved[0].status, DependencyResolutionStatus::UnsupportedRelation);
+    }
+
+    #[test]
+    fn analysis_report_exposes_normalized_model_for_unknown_engine_inventory() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("assets/custom.bundle", FileKind::Archive),
+            entry("scripts/start.lua", FileKind::Script),
+        ]));
+
+        assert!(report.engines.is_empty());
+        assert_eq!(report.normalized_model.nodes.len(), 5);
+        assert!(report.normalized_model.validate().is_valid());
+    }
+
+    #[test]
+    fn normalized_inventory_model_skips_unsafe_relative_paths() {
+        let report = inventory(vec![
+            entry("../outside.bin", FileKind::Asset),
+            entry("safe/file.bin", FileKind::Asset),
+        ]);
+        let model = build_normalized_inventory_model(&report);
+
+        assert_eq!(model.nodes.len(), 3);
+        assert!(model.nodes.iter().all(|node| !node.id.as_str().contains("outside")));
+        assert!(model.validate().is_valid());
+    }
+
     #[test]
     fn recognizes_unity_from_runtime_markers() {
         let report = analyze_inventory(&inventory(vec![
@@ -1579,6 +2869,77 @@ mod tests {
         ]));
         assert_eq!(report.engines[0].family, EngineFamily::Unity);
         assert!(report.engines[0].confidence >= 80);
+    }
+
+    #[test]
+    fn combines_engine_runtime_and_content_markers_without_overweighting_weak_evidence() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("Game/Binaries/Win64/UnrealGame.exe", FileKind::Executable),
+            entry("Game/Content/Paks/pakchunk0-Windows.pak", FileKind::Archive),
+            entry("Game/Content/Maps/Main.umap", FileKind::Asset),
+            entry("Game/Content/Characters/Hero.uasset", FileKind::Asset),
+        ]));
+        assert_eq!(report.engines.len(), 1);
+        assert_eq!(report.engines[0].family, EngineFamily::Unreal);
+        assert!(report.engines[0].confidence >= 85);
+        assert!(report.engines[0].evidence.iter().any(|item| item.reason.contains("Unreal chunk package")));
+        assert!(report.engines[0].evidence.iter().any(|item| item.reason.contains("Unreal asset/map")));
+    }
+
+    #[test]
+    fn recognizes_unity_il2cpp_and_godot_extension_layouts() {
+        let unity = analyze_inventory(&inventory(vec![
+            entry("Game/GameAssembly.dll", FileKind::Executable),
+            entry("Game/Game_Data/il2cpp_data/Metadata/global-metadata.dat", FileKind::Asset),
+        ]));
+        assert_eq!(unity.engines[0].family, EngineFamily::Unity);
+        assert!(unity.engines[0].evidence.iter().any(|item| item.reason.contains("IL2CPP global metadata")));
+
+        let godot = analyze_inventory(&inventory(vec![
+            entry("Project/project.godot", FileKind::Configuration),
+            entry("Project/bin/native.gdextension", FileKind::Configuration),
+            entry("Project/.godot/imported/texture-abc.ctex", FileKind::Asset),
+        ]));
+        assert_eq!(godot.engines[0].family, EngineFamily::Godot);
+        assert!(godot.engines[0].evidence.iter().any(|item| item.reason.contains("GDExtension")));
+    }
+
+    #[test]
+    fn reports_scripting_and_package_components_separately_from_engine_family() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("Game/GameAssembly.dll", FileKind::Executable),
+            entry("Game/Game_Data/il2cpp_data/Metadata/global-metadata.dat", FileKind::Asset),
+            entry("Game/Content/Paks/pakchunk0-Windows.pak", FileKind::Archive),
+            entry("Game/Content/Paks/global.utoc", FileKind::Archive),
+            entry("Game/Content/Paks/global.ucas", FileKind::Archive),
+        ]));
+        assert!(report.components.iter().any(|component| {
+            component.family == EngineFamily::Unity
+                && component.component == EngineComponentKind::UnityIl2Cpp
+                && component.confidence >= 85
+        }));
+        assert!(report.components.iter().any(|component| {
+            component.family == EngineFamily::Unreal
+                && component.component == EngineComponentKind::UnrealPak
+        }));
+        assert!(report.components.iter().any(|component| {
+            component.family == EngineFamily::Unreal
+                && component.component == EngineComponentKind::UnrealIoStore
+        }));
+        assert!(report.limitations.iter().any(|item| item.contains("do not prove")));
+    }
+
+    #[test]
+    fn generic_evidence_cannot_overwhelm_a_strong_engine_marker() {
+        let mut entries = vec![entry("game.pck", FileKind::Archive)];
+        for index in 0..20 {
+            entries.push(entry(&format!("content/paks/part-{index}.pak"), FileKind::Archive));
+        }
+        let report = analyze_inventory(&inventory(entries));
+        assert!(report.engines.iter().any(|engine| engine.family == EngineFamily::Godot));
+        assert!(report.engines.iter().any(|engine| engine.family == EngineFamily::Unreal));
+        let godot = report.engines.iter().find(|engine| engine.family == EngineFamily::Godot).unwrap();
+        assert_eq!(godot.confidence, 15);
     }
 
     #[test]

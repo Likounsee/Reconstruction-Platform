@@ -3,9 +3,9 @@ use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BIN
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, read_unreal_zen_export_payload, read_unreal_zen_cell_export_payload, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
-use std::{fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
 #[derive(Parser)]
 #[command(name = "reconstruction-cli", version, about = "Reconstruction Platform tooling")]
@@ -41,6 +41,78 @@ enum Command {
     },
     /// Inspect a supported game container header without extracting or decrypting it.
     InspectFormat {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Inspect and validate the common footer metadata of an Unreal Engine PAK.
+    InspectUnrealPak {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Decode and validate the classic unencrypted Unreal PAK index (versions 1–9).
+    InspectUnrealPakIndex {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Extract stored, non-encrypted entries from a classic Unreal PAK v1–v9.
+    ExtractUnrealPak {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Inspect an Unreal IoStore TOC and validate its chunk-to-UCAS map.
+    InspectUnrealIoStore {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Extract one unencrypted IoStore chunk from its .utoc/.ucas pair by zero-based TOC index.
+    ExtractUnrealIoStoreChunk {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        chunk_index: usize,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Extract a UE5 IoStore ContainerHeader and its base Zen packages, then emit a dependency manifest.
+    AnalyzeUnrealIoStore {
+        #[arg(long)]
+        path: PathBuf,
+        /// Additional .utoc files that may contain imported packages; repeat as needed.
+        #[arg(long = "related-container")]
+        related_containers: Vec<PathBuf>,
+        /// New output directory; must not already exist.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Inspect Zen package summary, import/export maps and dependency bundles from an extracted package chunk.
+    InspectUnrealZenPackage {
+        #[arg(long)]
+        path: PathBuf,
+        /// EIoContainerHeaderVersion from the matching IoStore ContainerHeader (0–5).
+        #[arg(long)]
+        container_header_version: u32,
+    },
+    /// Extract one bounded serialized payload from a Zen regular export.
+    ExtractUnrealZenExport {
+        #[arg(long)] path: PathBuf,
+        #[arg(long)] container_header_version: u32,
+        #[arg(long)] export_index: u32,
+        /// New output file; existing files are never overwritten.
+        #[arg(long)] output: PathBuf,
+    },
+    /// Extract one bounded serialized payload from a UE 5.6 Verse Cell export.
+    ExtractUnrealZenCellExport {
+        #[arg(long)] path: PathBuf,
+        /// EIoContainerHeaderVersion from the matching IoStore ContainerHeader (0–5).
+        #[arg(long)] container_header_version: u32,
+        #[arg(long)] export_index: u32,
+        /// New output file; existing files are never overwritten.
+        #[arg(long)] output: PathBuf,
+    },
+    /// Inspect an already extracted Unreal IoStore ContainerHeader chunk (versions 3–5).
+    InspectUnrealContainerHeader {
         #[arg(long)]
         path: PathBuf,
     },
@@ -250,6 +322,1174 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+
+#[derive(Debug, Clone)]
+struct ParsedZenExportIdentity {
+    index: u32,
+    kind: &'static str,
+    public_export_hash: u64,
+    name: Option<String>,
+    segment_index: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedZenPackageLink {
+    package_id: u64,
+    imported_package_ids: Vec<u64>,
+    imports: Vec<u64>,
+    cell_imports: Vec<u64>,
+    imported_hashes: Vec<u64>,
+    exports: Vec<ParsedZenExportIdentity>,
+}
+
+/// Resolve regular and Verse Cell import-map entries against the package IDs
+/// and public export hashes declared by the source package. Matching is
+/// unique-only; an absent or ambiguous target is never guessed.
+fn resolve_known_verse_script_cell(raw: u64) -> Option<(&'static str, &'static str)> {
+    // These are the native Verse VM intrinsics documented by retoc's
+    // ZenScriptCellsStore. Unknown script-cell hashes remain unresolved.
+    const KNOWN_CELLS: [(&str, &str); 4] = [
+        ("(/Verse.org/Verse/(/Verse.org/Verse:)Abs:)Native", "Abs"),
+        ("(/Verse.org/Verse/(/Verse.org/Verse:)Ceil:)Native", "Ceil"),
+        ("(/Verse.org/Verse/(/Verse.org/Verse:)Floor:)Native", "Floor"),
+        ("(/Verse.org/Verse/(/Verse.org/Verse:)ConcatenateMaps:)Native", "ConcatenateMaps"),
+    ];
+    KNOWN_CELLS.iter().copied().find(|(verse_path, _)| {
+        let hash: u64 = cityhasher::hash(verse_path.as_bytes());
+        let expected = (1_u64 << 62) | (hash & ((1_u64 << 62) - 1));
+        expected == raw
+    })
+}
+
+struct ZenImportResolver<'a> {
+    script_objects: HashMap<u64, Vec<&'a str>>,
+    package_ids: HashSet<u64>,
+    optional_segment_package_ids: HashSet<u64>,
+    exports_by_package_hash: HashMap<(u64, u64), Vec<&'a ParsedZenExportIdentity>>,
+}
+
+impl<'a> ZenImportResolver<'a> {
+    fn new(packages: &'a [ParsedZenPackageLink], script_objects: &'a [(u64, String)]) -> Self {
+        Self::new_with_optional_segments(packages, script_objects, &[])
+    }
+
+    fn new_with_optional_segments(
+        packages: &'a [ParsedZenPackageLink],
+        script_objects: &'a [(u64, String)],
+        optional_segment_package_ids: &[u64],
+    ) -> Self {
+        let mut script_object_index = HashMap::<u64, Vec<&str>>::new();
+        for (identity, name) in script_objects {
+            script_object_index.entry(*identity).or_default().push(name.as_str());
+        }
+        let mut package_ids = HashSet::with_capacity(packages.len());
+        let mut exports_by_package_hash = HashMap::<(u64, u64), Vec<&ParsedZenExportIdentity>>::new();
+        for package in packages {
+            package_ids.insert(package.package_id);
+            for export in &package.exports {
+                exports_by_package_hash
+                    .entry((package.package_id, export.public_export_hash))
+                    .or_default()
+                    .push(export);
+            }
+        }
+        Self {
+            script_objects: script_object_index,
+            package_ids,
+            optional_segment_package_ids: optional_segment_package_ids.iter().copied().collect(),
+            exports_by_package_hash,
+        }
+    }
+
+    fn resolve(
+        &self,
+        imports: &[u64],
+        map_kind: &str,
+        imported_package_ids: &[u64],
+        imported_hashes: &[u64],
+    ) -> Vec<serde_json::Value> {
+        imports.iter().copied().enumerate().map(|(import_index, raw)| {
+            let kind = raw >> 62;
+            let object_id = raw & ((1_u64 << 62) - 1);
+            match kind {
+                1 if map_kind == "cell_import" => {
+                    if let Some((verse_path, object_name)) = resolve_known_verse_script_cell(raw) {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "script_cell_import", "raw": format!("{raw:016x}"),
+                            "resolved": true, "associated_package_name": "/Script/CoreUObject",
+                            "verse_path": verse_path, "object_name": object_name,
+                            "resolution_source": "known_native_verse_intrinsic"
+                        })
+                    } else {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "script_cell_import", "raw": format!("{raw:016x}"),
+                            "resolved": false,
+                            "reason": "Verse ScriptCell hash is not in the known native intrinsic catalog; package-specific ScriptCells metadata is unavailable"
+                        })
+                    }
+                },
+                1 => {
+                    let matches = self.script_objects.get(&raw).map(Vec::as_slice).unwrap_or(&[]);
+                    if let [object_name] = matches {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "script_import", "raw": format!("{raw:016x}"),
+                            "resolved": true, "object_name": object_name
+                        })
+                    } else {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "script_import", "raw": format!("{raw:016x}"),
+                            "resolved": false,
+                            "reason": if matches.is_empty() {
+                                "global ScriptObjects entry not found"
+                            } else {
+                                "duplicate global ScriptObjects identity"
+                            }
+                        })
+                    }
+                }
+                2 => {
+                    // FPackageImportReference packs the imported-package index in
+                    // the high 30 bits and public-export-hash index in the low 32.
+                    let package_index = ((object_id >> 32) & 0x3fff_ffff) as usize;
+                    let hash_index = object_id as u32 as usize;
+                    let target_package_id = imported_package_ids.get(package_index).copied();
+                    let public_hash = imported_hashes.get(hash_index).copied();
+                    let hash_matches = match (target_package_id, public_hash) {
+                        (Some(package_id), Some(hash)) => self.exports_by_package_hash
+                            .get(&(package_id, hash)).map(Vec::as_slice).unwrap_or(&[]),
+                        _ => &[],
+                    };
+                    if let (Some(target_id), [target_export]) = (target_package_id, hash_matches) {
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "package_import", "raw": format!("{raw:016x}"),
+                            "imported_package_index": package_index,
+                            "imported_package_id": target_package_id.map(|value| format!("{value:016x}")),
+                            "imported_public_export_hash_index": hash_index,
+                            "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
+                            "resolved": true, "target_package_id": format!("{target_id:016x}"),
+                            "target_export_kind": target_export.kind,
+                            "target_export_index": target_export.index,
+                            "target_export_name": target_export.name,
+                            "target_segment_index": target_export.segment_index
+                        })
+                    } else {
+                        let reason = if target_package_id.is_none() {
+                            "package-import package index is outside the ContainerHeader imported-package list"
+                        } else if public_hash.is_none() {
+                            "public-export-hash index is outside the package hash table"
+                        } else if target_package_id.is_some_and(|id| self.optional_segment_package_ids.contains(&id)) {
+                            "target package is listed in the ContainerHeader optional-segment table, but no unique parsed optional-segment export matches the public hash"
+                        } else if !target_package_id.is_some_and(|id| self.package_ids.contains(&id)) {
+                            "target package is not present or could not be parsed in the analyzed container"
+                        } else if hash_matches.is_empty() {
+                            "no target export or cell export matches the public hash"
+                        } else {
+                            "public hash resolves to multiple package exports or cell exports"
+                        };
+                        serde_json::json!({
+                            "import_index": import_index, "map_kind": map_kind,
+                            "kind": "package_import", "raw": format!("{raw:016x}"),
+                            "imported_package_index": package_index,
+                            "imported_package_id": target_package_id.map(|value| format!("{value:016x}")),
+                            "imported_public_export_hash_index": hash_index,
+                            "public_export_hash": public_hash.map(|value| format!("{value:016x}")),
+                            "resolved": false, "reason": reason
+                        })
+                    }
+                }
+                0 => serde_json::json!({
+                    "import_index": import_index, "map_kind": map_kind,
+                    "kind": "export", "raw": format!("{raw:016x}"),
+                    "resolved": false, "reason": "package-local export references are not import-map targets"
+                }),
+                _ => serde_json::json!({
+                    "import_index": import_index, "map_kind": map_kind,
+                    "kind": "null", "raw": format!("{raw:016x}"),
+                    "resolved": false, "reason": "null object reference"
+                }),
+            }
+        }).collect()
+    }
+}
+
+fn resolve_zen_imports(
+    imports: &[u64],
+    map_kind: &str,
+    imported_package_ids: &[u64],
+    imported_hashes: &[u64],
+    packages: &[ParsedZenPackageLink],
+    script_objects: &[(u64, String)],
+) -> Vec<serde_json::Value> {
+    ZenImportResolver::new(packages, script_objects)
+        .resolve(imports, map_kind, imported_package_ids, imported_hashes)
+}
+
+fn resolve_zen_dependency_edges(
+    edges: &[serde_json::Value],
+    resolved_imports: &[serde_json::Value],
+    resolved_cell_imports: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    edges.iter().map(|edge| {
+        let target_kind = edge["target_kind"].as_str().unwrap_or_default();
+        let target_index = edge["target_index"].as_u64().and_then(|value| usize::try_from(value).ok());
+        let resolution = match (target_kind, target_index) {
+            ("import", Some(index)) => resolved_imports.get(index),
+            ("cell_import", Some(index)) => resolved_cell_imports.get(index),
+            _ => None,
+        };
+        let mut enriched = edge.clone();
+        if let Some(resolution) = resolution {
+            enriched["target_resolution"] = resolution.clone();
+        }
+        enriched
+    }).collect()
+}
+
+const MAX_CONTAINER_DEPENDENCY_GRAPH_EDGES: usize = 4_000_000;
+
+fn zen_load_node_id(
+    package_id: &str,
+    segment_index: Option<u64>,
+    export_kind: &str,
+    export_index: u64,
+    command: &str,
+) -> String {
+    match segment_index {
+        Some(segment) => format!("{package_id}:segment-{segment}:{export_kind}:{export_index}:{command}"),
+        None => format!("{package_id}:{export_kind}:{export_index}:{command}"),
+    }
+}
+
+/// Build one deterministic Create/Serialize DAG for every successfully parsed
+/// package in the selected container. Unknown external targets are counted and
+/// excluded from ordering; they never become fabricated nodes.
+fn build_container_dependency_load_order(
+    packages: &[serde_json::Value],
+    missing_package_chunk_count: usize,
+    max_nodes: usize,
+) -> serde_json::Value {
+    let package_count = packages.len() as u64;
+    let unparsed_package_count = packages.iter()
+        .filter(|package| package["zen"]["parsed"] != true)
+        .count() as u64;
+    // Preflight the node budget before allocating graph nodes or dependency arcs.
+    let mut total_node_count = 0_u64;
+    for package in packages {
+        if package["zen"]["parsed"] != true { continue; }
+        let exports = package["zen"]["export_count"].as_u64().unwrap_or(0);
+        let cells = package["zen"]["cell_export_count"].as_u64().unwrap_or(0);
+        let Some(package_nodes) = exports.checked_add(cells).and_then(|count| count.checked_mul(2)) else {
+            return serde_json::json!({
+                "status": "skipped_node_count_overflow",
+                "total_node_count": null,
+                "ordered_node_ids": [],
+                "blocked_node_ids": [],
+                "package_count": package_count,
+                "unparsed_package_count": unparsed_package_count,
+                "missing_package_chunk_count": missing_package_chunk_count
+            });
+        };
+        let Some(next_total) = total_node_count.checked_add(package_nodes) else {
+            return serde_json::json!({
+                "status": "skipped_node_count_overflow",
+                "total_node_count": null,
+                "ordered_node_ids": [],
+                "blocked_node_ids": []
+            });
+        };
+        total_node_count = next_total;
+    }
+    if total_node_count > max_nodes as u64 {
+        return serde_json::json!({
+            "status": "skipped_node_limit",
+            "total_node_count": total_node_count,
+            "node_limit": max_nodes,
+            "ordered_node_ids": [],
+            "blocked_node_ids": [],
+            "dependency_edge_count": 0,
+            "resolved_external_dependency_count": 0,
+            "unresolved_dependency_count": 0,
+            "script_import_dependency_count": 0,
+            "package_count": package_count,
+            "unparsed_package_count": unparsed_package_count,
+            "missing_package_chunk_count": missing_package_chunk_count
+        });
+    }
+
+    let mut node_ids = BTreeSet::<String>::new();
+    let mut arcs = Vec::<(String, String)>::new();
+    let mut unresolved_dependency_count = 0_u64;
+    let mut resolved_external_dependency_count = 0_u64;
+    let mut script_import_dependency_count = 0_u64;
+
+    for package in packages {
+        if package["zen"]["parsed"] != true { continue; }
+        let Some(package_id) = package["package_id"].as_str() else { continue };
+        let export_count = package["zen"]["export_count"].as_u64().unwrap_or(0);
+        let cell_export_count = package["zen"]["cell_export_count"].as_u64().unwrap_or(0);
+        let total_exports = export_count + cell_export_count;
+        for index in 0..export_count {
+            for command in ["create", "serialize"] {
+                node_ids.insert(zen_load_node_id(package_id, package["segment_index"].as_u64(), "export", index, command));
+            }
+        }
+        for index in 0..cell_export_count {
+            for command in ["create", "serialize"] {
+                node_ids.insert(zen_load_node_id(package_id, package["segment_index"].as_u64(), "cell_export", index, command));
+            }
+        }
+        for index in 0..total_exports {
+            let (kind, local_index) = if index < export_count {
+                ("export", index)
+            } else {
+                ("cell_export", index - export_count)
+            };
+            arcs.push((
+                zen_load_node_id(package_id, package["segment_index"].as_u64(), kind, local_index, "serialize"),
+                zen_load_node_id(package_id, package["segment_index"].as_u64(), kind, local_index, "create"),
+            ));
+        }
+
+        let Some(edges) = package["zen"]["resolved_dependency_edges"].as_array() else { continue };
+        for edge in edges {
+            if arcs.len() >= MAX_CONTAINER_DEPENDENCY_GRAPH_EDGES {
+                return serde_json::json!({
+                    "status": "skipped_edge_limit",
+                    "total_node_count": total_node_count,
+                    "edge_limit": MAX_CONTAINER_DEPENDENCY_GRAPH_EDGES,
+                    "ordered_node_ids": [],
+                    "blocked_node_ids": [],
+                    "dependency_edge_count": arcs.len(),
+                    "resolved_external_dependency_count": resolved_external_dependency_count,
+                    "unresolved_dependency_count": unresolved_dependency_count,
+                    "script_import_dependency_count": script_import_dependency_count
+                });
+            }
+            let Some(source_command) = edge["source_command_type"].as_str() else { continue };
+            let Some(dependency_command) = edge["dependency_command_type"].as_str() else { continue };
+            let Some(source_combined_index) = edge["source_export_index"].as_u64() else { continue };
+            let source_kind = edge["source_export_kind"].as_str().unwrap_or("export");
+            let (source_kind, source_index) = if source_kind == "cell_export" {
+                if source_combined_index < export_count {
+                    unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+                    continue;
+                }
+                ("cell_export", source_combined_index - export_count)
+            } else {
+                ("export", source_combined_index)
+            };
+            let dependent = zen_load_node_id(package_id, package["segment_index"].as_u64(), source_kind, source_index, source_command);
+            let target_kind = edge["target_kind"].as_str().unwrap_or_default();
+            let target_index = edge["target_index"].as_u64();
+            let prerequisite = match (target_kind, target_index) {
+                ("export", Some(index)) if index < export_count => {
+                    Some(zen_load_node_id(package_id, package["segment_index"].as_u64(), "export", index, dependency_command))
+                }
+                ("cell_export", Some(index)) if index < cell_export_count => {
+                    Some(zen_load_node_id(package_id, package["segment_index"].as_u64(), "cell_export", index, dependency_command))
+                }
+                ("import" | "cell_import", _) => {
+                    let resolution = &edge["target_resolution"];
+                    if resolution["resolved"] == true && resolution["kind"] == "package_import" {
+                        let target_package = resolution["target_package_id"].as_str();
+                        let target_kind = resolution["target_export_kind"].as_str();
+                        let target_index = resolution["target_export_index"].as_u64();
+                        match (target_package, target_kind, target_index) {
+                            (Some(target_package), Some("export"), Some(index)) => {
+                                resolved_external_dependency_count = resolved_external_dependency_count.saturating_add(1);
+                                Some(zen_load_node_id(target_package, resolution["target_segment_index"].as_u64(), "export", index, dependency_command))
+                            }
+                            (Some(target_package), Some("cell_export"), Some(index)) => {
+                                resolved_external_dependency_count = resolved_external_dependency_count.saturating_add(1);
+                                Some(zen_load_node_id(target_package, resolution["target_segment_index"].as_u64(), "cell_export", index, dependency_command))
+                            }
+                            _ => {
+                                unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+                                None
+                            }
+                        }
+                    } else if resolution["kind"] == "script_import"
+                        || (resolution["kind"] == "script_cell_import" && resolution["resolved"] == true)
+                    {
+                        script_import_dependency_count = script_import_dependency_count.saturating_add(1);
+                        None
+                    } else {
+                        // Unknown Verse ScriptCell hashes remain an explicit incompleteness.
+                        unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+                        None
+                    }
+                }
+                ("null", _) => None,
+                _ => {
+                    unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+                    None
+                }
+            };
+            if let Some(prerequisite) = prerequisite {
+                arcs.push((dependent, prerequisite));
+            }
+        }
+    }
+
+    let ordered_ids = node_ids.into_iter().collect::<Vec<_>>();
+    let index_by_id = ordered_ids.iter().enumerate()
+        .map(|(index, id)| (id.clone(), index))
+        .collect::<BTreeMap<_, _>>();
+    let mut indegree = vec![0_u32; ordered_ids.len()];
+    let mut dependants = vec![Vec::<usize>::new(); ordered_ids.len()];
+    let mut unique_arcs = BTreeSet::<(usize, usize)>::new();
+    for (dependent_id, prerequisite_id) in arcs {
+        let (Some(&dependent), Some(&prerequisite)) =
+            (index_by_id.get(&dependent_id), index_by_id.get(&prerequisite_id))
+        else {
+            unresolved_dependency_count = unresolved_dependency_count.saturating_add(1);
+            continue;
+        };
+        if unique_arcs.insert((dependent, prerequisite)) {
+            indegree[dependent] = indegree[dependent].saturating_add(1);
+            dependants[prerequisite].push(dependent);
+        }
+    }
+
+    let mut ready = BTreeSet::<usize>::new();
+    for (index, count) in indegree.iter().enumerate() {
+        if *count == 0 { ready.insert(index); }
+    }
+    let mut ordered_indices = Vec::with_capacity(ordered_ids.len());
+    while let Some(index) = ready.pop_first() {
+        ordered_indices.push(index);
+        for &dependent in &dependants[index] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 { ready.insert(dependent); }
+        }
+    }
+    let blocked_indices = indegree.iter().enumerate()
+        .filter_map(|(index, count)| (*count > 0).then_some(index))
+        .collect::<Vec<_>>();
+    let ordered_node_ids = ordered_indices.iter().map(|index| ordered_ids[*index].clone()).collect::<Vec<_>>();
+    let blocked_node_ids = blocked_indices.iter().map(|index| ordered_ids[*index].clone()).collect::<Vec<_>>();
+    let status = if !blocked_node_ids.is_empty() {
+        "cycle_detected"
+    } else if unparsed_package_count > 0 || missing_package_chunk_count > 0 {
+        "incomplete_package_coverage"
+    } else if unresolved_dependency_count > 0 {
+        "incomplete_external_dependencies"
+    } else {
+        "complete"
+    };
+    serde_json::json!({
+        "status": status,
+        "total_node_count": total_node_count,
+        "ordered_node_ids": ordered_node_ids,
+        "blocked_node_ids": blocked_node_ids,
+        "dependency_edge_count": unique_arcs.len(),
+        "resolved_external_dependency_count": resolved_external_dependency_count,
+        "unresolved_dependency_count": unresolved_dependency_count,
+        "script_import_dependency_count": script_import_dependency_count,
+        "package_count": package_count,
+        "parsed_package_count": package_count.saturating_sub(unparsed_package_count),
+        "unparsed_package_count": unparsed_package_count,
+        "missing_package_chunk_count": missing_package_chunk_count
+    })
+}
+
+
+fn optional_segment_chunk_candidates(
+    chunks: &[reconstruction_formats::IoStoreChunkId],
+    package_id: u64,
+) -> Vec<(usize, u16)> {
+    chunks.iter().enumerate()
+        .filter(|(_, chunk)| chunk.id == package_id && chunk.chunk_type == 1 && chunk.index != 0)
+        .map(|(index, chunk)| (index, chunk.index))
+        .collect()
+}
+
+/// Index package exports from explicitly related IoStore containers. Their
+/// package imports are not recursively expanded; they are dependency targets only.
+fn index_related_iostore_container(
+    toc_path: &Path,
+    output_dir: &Path,
+    options: &ExtractionOptions,
+    total_bytes: &mut u64,
+    seen_container_ids: &mut HashSet<u64>,
+    seen_package_ids: &mut HashSet<u64>,
+) -> Result<(Vec<ParsedZenPackageLink>, serde_json::Value), Box<dyn std::error::Error>> {
+    const EXPORT_BUNDLE_DATA: u8 = 1;
+    const CONTAINER_HEADER: u8 = 6;
+    let toc = inspect_unreal_iostore_toc(toc_path)?;
+    if toc.encrypted { return Err(format!("related IoStore container is encrypted: {}", toc_path.display()).into()); }
+    if toc.chunks.len() != toc.chunk_locations.len() { return Err("related IoStore chunk and location tables differ".into()); }
+    if !seen_container_ids.insert(toc.container_id) {
+        return Err(format!("duplicate IoStore container ID {:#018x}", toc.container_id).into());
+    }
+    let headers = toc.chunks.iter().enumerate()
+        .filter(|(_, id)| id.id == toc.container_id && id.index == 0 && id.chunk_type == CONTAINER_HEADER)
+        .map(|(index, _)| index).collect::<Vec<_>>();
+    let [header_index] = headers.as_slice() else {
+        return Err(format!("related container must contain exactly one UE5 ContainerHeader (found {})", headers.len()).into());
+    };
+    let header_size = toc.chunk_locations[*header_index].length;
+    if header_size > options.max_file_bytes { return Err("related ContainerHeader exceeds per-file limit".into()); }
+    *total_bytes = total_bytes.checked_add(header_size).ok_or("related extraction byte total overflows")?;
+    if *total_bytes > options.max_total_bytes { return Err("related containers exceed aggregate extraction limit".into()); }
+    let container_dir = output_dir.join(format!("container-{:016x}", toc.container_id));
+    fs::create_dir(&container_dir)?;
+    let header_path = container_dir.join("ContainerHeader.bin");
+    extract_unreal_iostore_chunk_from_report(&toc, *header_index, &header_path, options)?;
+    let header = inspect_unreal_iostore_container_header(&header_path)?;
+    if header.container_id != toc.container_id { return Err("related ContainerHeader ID does not match TOC".into()); }
+    if header.package_count as usize > options.max_files { return Err("related package count exceeds file limit".into()); }
+    let mut lookup = HashMap::<(u64, u16, u8), usize>::with_capacity(toc.chunks.len());
+    for (index, id) in toc.chunks.iter().enumerate() {
+        if lookup.insert((id.id, id.index, id.chunk_type), index).is_some() {
+            return Err(format!("duplicate related chunk identity: {:#018x}/{}:{}", id.id, id.index, id.chunk_type).into());
+        }
+    }
+    let packages_dir = container_dir.join("packages");
+    fs::create_dir(&packages_dir)?;
+    let mut links = Vec::new();
+    let mut parsed_count = 0usize;
+    let mut missing = Vec::new();
+    let mut unparsed = Vec::new();
+    for package in &header.packages {
+        if !seen_package_ids.insert(package.package_id) {
+            return Err(format!("package ID {:#018x} appears in multiple containers", package.package_id).into());
+        }
+        let Some(&chunk_index) = lookup.get(&(package.package_id, 0, EXPORT_BUNDLE_DATA)) else {
+            missing.push(format!("{:016x}", package.package_id));
+            continue;
+        };
+        let length = toc.chunk_locations[chunk_index].length;
+        if length > options.max_file_bytes { return Err("related Zen package exceeds per-file limit".into()); }
+        *total_bytes = total_bytes.checked_add(length).ok_or("related extraction byte total overflows")?;
+        if *total_bytes > options.max_total_bytes { return Err("related containers exceed aggregate extraction limit".into()); }
+        let package_path = packages_dir.join(format!("package-{:016x}.zen", package.package_id));
+        extract_unreal_iostore_chunk_from_report(&toc, chunk_index, &package_path, options)?;
+        match inspect_unreal_zen_package_summary(&package_path, header.version) {
+            Ok(summary) => {
+                let mut exports = summary.exports.iter().enumerate().map(|(index, export)| ParsedZenExportIdentity {
+                    index: index as u32, kind: "export", public_export_hash: export.public_export_hash,
+                    name: export.object_name.clone(), segment_index: None,
+                }).collect::<Vec<_>>();
+                exports.extend(summary.cell_exports.iter().enumerate().map(|(index, export)| ParsedZenExportIdentity {
+                    index: index as u32, kind: "cell_export", public_export_hash: export.public_export_hash, name: None, segment_index: None,
+                }));
+                links.push(ParsedZenPackageLink {
+                    package_id: package.package_id,
+                    imported_package_ids: package.imported_package_ids.clone(),
+                    imports: summary.imports_raw,
+                    cell_imports: summary.cell_imports_raw,
+                    imported_hashes: summary.imported_public_export_hashes,
+                    exports,
+                });
+                parsed_count += 1;
+            }
+            Err(error) => unparsed.push(serde_json::json!({
+                "package_id": format!("{:016x}", package.package_id),
+                "error": error.to_string(),
+            })),
+        }
+    }
+    Ok((links, serde_json::json!({
+        "source_toc": toc_path.file_name().unwrap_or_default().to_string_lossy(),
+        "container_id": format!("{:016x}", toc.container_id),
+        "container_header_version": header.version,
+        "package_count": header.package_count,
+        "parsed_package_count": parsed_count,
+        "missing_base_package_chunks": missing,
+        "unparsed_package_ids": unparsed,
+        "optional_segment_package_count": header.optional_segment_package_count
+    })))
+}
+
+fn analyze_unreal_iostore(
+    toc_path: &Path,
+    related_toc_paths: &[PathBuf],
+    output_dir: &Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    const UE5_EXPORT_BUNDLE_DATA: u8 = 1;
+    const UE5_CONTAINER_HEADER: u8 = 6;
+    let toc = inspect_unreal_iostore_toc(toc_path)?;
+    if toc.encrypted {
+        return Err("encrypted IoStore container: automatic extraction is refused".into());
+    }
+    if toc.chunks.len() != toc.chunk_locations.len() {
+        return Err("IoStore chunk and location tables have different lengths".into());
+    }
+    let header_matches: Vec<usize> = toc.chunks.iter().enumerate()
+        .filter(|(_, id)| id.id == toc.container_id && id.index == 0 && id.chunk_type == UE5_CONTAINER_HEADER)
+        .map(|(index, _)| index).collect();
+    if header_matches.len() != 1 {
+        let legacy_header_present = toc.chunks.iter().any(|id| id.id == toc.container_id && id.index == 0 && id.chunk_type == 10);
+        let reason = if legacy_header_present {
+            "legacy UE4 ContainerHeader chunk type 10 was found; this automatic pipeline currently supports UE5 chunk type 6 and ContainerHeader versions 3–5"
+        } else {
+            "could not find exactly one UE5 ContainerHeader chunk (container ID, index 0, type 6)"
+        };
+        return Err(reason.into());
+    }
+    if output_dir.exists() {
+        return Err(format!("output directory already exists: {}", output_dir.display()).into());
+    }
+    fs::create_dir(output_dir)?;
+    let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let options = ExtractionOptions::default();
+        if related_toc_paths.len() > 32 { return Err("at most 32 related IoStore containers may be supplied".into()); }
+        let primary_canonical = fs::canonicalize(toc_path)?;
+        let related_dir = output_dir.join("related-containers");
+        let mut related_package_ids = HashSet::new();
+        let mut seen_container_ids = HashSet::from([toc.container_id]);
+        let mut related_package_links = Vec::new();
+        let mut related_container_reports = Vec::new();
+        let mut related_total_bytes = 0_u64;
+        for related_path in related_toc_paths {
+            if fs::canonicalize(related_path)? == primary_canonical {
+                return Err("primary IoStore TOC cannot also be a related container".into());
+            }
+            if !related_dir.exists() { fs::create_dir(&related_dir)?; }
+            let (links, report) = index_related_iostore_container(
+                related_path, &related_dir, &options, &mut related_total_bytes,
+                &mut seen_container_ids, &mut related_package_ids,
+            )?;
+            related_package_links.extend(links);
+            related_container_reports.push(report);
+        }
+        let mut global_script_objects_data: Vec<(u64, String)> = Vec::new();
+        let mut global_script_objects_bytes_extracted = 0_u64;
+        let mut global_script_objects_report = serde_json::json!({
+            "available": false,
+            "reason": "global.utoc was not found beside the selected container"
+        });
+        let global_toc_path = toc_path.with_file_name("global.utoc");
+        let global_toc_path = if global_toc_path.exists() { global_toc_path } else { toc_path.to_path_buf() };
+        if global_toc_path.exists() {
+            if let Ok(global_toc) = inspect_unreal_iostore_toc(&global_toc_path) {
+                if global_toc.encrypted {
+                    global_script_objects_report = serde_json::json!({
+                        "available": false,
+                        "reason": "global IoStore container is encrypted"
+                    });
+                } else {
+                    let script_chunks: Vec<usize> = global_toc.chunks.iter().enumerate()
+                        .filter(|(_, id)| id.chunk_type == 5)
+                        .map(|(index, _)| index).collect();
+                    if script_chunks.len() == 1 {
+                        let script_path = output_dir.join("global-script-objects.bin");
+                        match extract_unreal_iostore_chunk_from_report(
+                            &global_toc, script_chunks[0], &script_path, &options
+                        ) {
+                            Ok(extracted) => {
+                                global_script_objects_bytes_extracted = extracted.bytes_extracted;
+                                match inspect_unreal_script_objects(&script_path) {
+                                Ok(script_objects) => {
+                                    global_script_objects_data = script_objects.script_objects.iter()
+                                        .map(|object| (object.global_index_raw, object.object_name.clone()))
+                                        .collect();
+                                    global_script_objects_report = serde_json::json!({
+                                        "available": true,
+                                        "source_toc": global_toc_path.file_name().unwrap_or_default().to_string_lossy(),
+                                        "chunk_index": script_chunks[0],
+                                        "file": "global-script-objects.bin",
+                                        "bytes_extracted": extracted.bytes_extracted,
+                                        "blocks_read": extracted.blocks_read,
+                                        "name_count": script_objects.global_name_map.len(),
+                                        "script_object_count": script_objects.script_objects.len(),
+                                        "script_objects": script_objects.script_objects,
+                                        "warnings": script_objects.warnings,
+                                    });
+                                }
+                                Err(error) => {
+                                    global_script_objects_report = serde_json::json!({
+                                        "available": false,
+                                        "file": "global-script-objects.bin",
+                                        "error": error.to_string()
+                                    });
+                                }
+                                }
+                            },
+                            Err(error) => {
+                                global_script_objects_report = serde_json::json!({
+                                    "available": false,
+                                    "reason": format!("ScriptObjects chunk extraction failed: {error}")
+                                });
+                            }
+                        }
+                    } else {
+                        global_script_objects_report = serde_json::json!({
+                            "available": false,
+                            "reason": format!("expected exactly one ScriptObjects chunk (type 5), found {}", script_chunks.len())
+                        });
+                    }
+                }
+            } else {
+                global_script_objects_report = serde_json::json!({
+                    "available": false,
+                    "reason": "global IoStore TOC could not be inspected"
+                });
+            }
+        }
+        let header_path = output_dir.join("ContainerHeader.bin");
+        let header_chunk_index = header_matches[0];
+        let header_location = &toc.chunk_locations[header_chunk_index];
+        if header_location.length > options.max_file_bytes {
+            return Err(format!("ContainerHeader chunk exceeds per-file limit: {} bytes", header_location.length).into());
+        }
+        extract_unreal_iostore_chunk_from_report(&toc, header_chunk_index, &header_path, &options)?;
+        let header = inspect_unreal_iostore_container_header(&header_path)?;
+        if header.container_id != toc.container_id {
+            return Err(format!("ContainerHeader container ID {:#018x} does not match TOC ID {:#018x}", header.container_id, toc.container_id).into());
+        }
+        if header.packages.iter().any(|package| related_package_ids.contains(&package.package_id)) {
+            return Err("a package ID is declared by both the primary and a related IoStore container".into());
+        }
+        if header.package_count as usize > options.max_files {
+            return Err(format!("ContainerHeader package count {} exceeds extraction file limit {}", header.package_count, options.max_files).into());
+        }
+
+        let mut chunk_lookup = HashMap::<(u64, u16, u8), usize>::with_capacity(toc.chunks.len());
+        for (index, id) in toc.chunks.iter().enumerate() {
+            if chunk_lookup.insert((id.id, id.index, id.chunk_type), index).is_some() {
+                return Err(format!("duplicate IoStore chunk identity: id={:#018x}, index={}, type={}", id.id, id.index, id.chunk_type).into());
+            }
+        }
+        let mut known_package_ids: HashSet<u64> = header.packages.iter().map(|package| package.package_id).collect();
+        known_package_ids.extend(related_package_ids.iter().copied());
+        let optional_segment_package_ids: HashSet<u64> = header.optional_segment_packages
+            .iter().map(|package| package.package_id).collect();
+        let aggregate_file_count = header.packages.len()
+            .checked_add(related_package_ids.len())
+            .and_then(|count| count.checked_add(header.optional_segment_packages.len()))
+            .and_then(|count| count.checked_add(if global_script_objects_bytes_extracted > 0 { 1 } else { 0 }))
+            .ok_or("IoStore aggregate file count overflows")?;
+        if aggregate_file_count > options.max_files {
+            return Err(format!("primary, related and optional package count {aggregate_file_count} exceeds file limit {}", options.max_files).into());
+        }
+        let mut planned = Vec::with_capacity(header.packages.len());
+        let mut total_bytes = header_location.length.checked_add(related_total_bytes)
+            .and_then(|bytes| bytes.checked_add(global_script_objects_bytes_extracted))
+            .ok_or("IoStore aggregate extraction byte total overflows")?;
+        if total_bytes > options.max_total_bytes {
+            return Err("primary and related IoStore containers exceed the aggregate extraction byte limit".into());
+        }
+        let mut missing_chunks = Vec::new();
+        for package in &header.packages {
+            if let Some(&chunk_index) = chunk_lookup.get(&(package.package_id, 0, UE5_EXPORT_BUNDLE_DATA)) {
+                let length = toc.chunk_locations[chunk_index].length;
+                total_bytes = total_bytes.checked_add(length).ok_or("IoStore package byte total overflows")?;
+                if total_bytes > options.max_total_bytes {
+                    return Err(format!("ContainerHeader plus base packages exceed total extraction budget of {} bytes", options.max_total_bytes).into());
+                }
+                planned.push((package.package_id, chunk_index, package.imported_package_ids.clone()));
+            } else {
+                missing_chunks.push(format!("{:016x}", package.package_id));
+            }
+        }
+
+        let packages_dir = output_dir.join("packages");
+        fs::create_dir(&packages_dir)?;
+        let mut package_reports = Vec::with_capacity(planned.len());
+        let mut parsed_package_links: Vec<ParsedZenPackageLink> = related_package_links;
+        let mut warnings = Vec::new();
+        if !missing_chunks.is_empty() {
+            warnings.push(format!("{} package IDs have no matching UE5 ExportBundleData chunk (type 1, index 0)", missing_chunks.len()));
+        }
+        if header.optional_segment_package_count > 0 {
+            warnings.push(format!("{} optional-segment package entries were found but are not extracted by this base-package pass", header.optional_segment_package_count));
+        }
+        for (package_id, chunk_index, imported_ids) in planned {
+            let filename = format!("package-{package_id:016x}.zen");
+            let package_path = packages_dir.join(&filename);
+            let extracted = extract_unreal_iostore_chunk_from_report(&toc, chunk_index, &package_path, &options)?;
+            let zen = match inspect_unreal_zen_package_summary(&package_path, header.version) {
+                Ok(summary) => {
+                    let mut export_identities = summary.exports.iter().enumerate()
+                        .map(|(index, export)| ParsedZenExportIdentity {
+                            index: index as u32,
+                            kind: "export",
+                            public_export_hash: export.public_export_hash,
+                            name: export.object_name.clone(),
+                            segment_index: None,
+                        })
+                        .collect::<Vec<_>>();
+                    export_identities.extend(summary.cell_exports.iter().enumerate()
+                        .map(|(index, export)| ParsedZenExportIdentity {
+                            index: index as u32,
+                            kind: "cell_export",
+                            public_export_hash: export.public_export_hash,
+                            name: None,
+                            segment_index: None,
+                        }));
+                    parsed_package_links.push(ParsedZenPackageLink {
+                        package_id,
+                        imported_package_ids: imported_ids.clone(),
+                        imports: summary.imports_raw.clone(),
+                        cell_imports: summary.cell_imports_raw.clone(),
+                        imported_hashes: summary.imported_public_export_hashes.clone(),
+                        exports: export_identities,
+                    });
+                    let unresolved_imports: Vec<String> = imported_ids.iter()
+                        .filter(|id| !known_package_ids.contains(id) && !optional_segment_package_ids.contains(id))
+                        .map(|id| format!("{id:016x}")).collect();
+                    let optional_segment_imports: Vec<String> = imported_ids.iter()
+                        .filter(|id| optional_segment_package_ids.contains(id))
+                        .map(|id| format!("{id:016x}")).collect();
+                    serde_json::json!({
+                        "parsed": true,
+                        "container_header_version": summary.container_header_version,
+                        "summary_size": summary.summary_size,
+                        "import_count": summary.import_count,
+                        "export_count": summary.export_count,
+                        "export_bundle_entry_count": summary.export_bundle_entry_count,
+                        "dependency_bundle_header_count": summary.dependency_bundle_header_count,
+                        "dependency_entry_count": summary.dependency_entry_count,
+                        "dependency_edge_count": summary.dependency_edges.len(),
+                        "dependency_edges": summary.dependency_edges,
+                        "dependency_load_order": summary.dependency_load_order,
+                        "versioning_info": summary.versioning_info,
+                        "imported_public_export_hashes": summary.imported_public_export_hashes,
+                        "package_name": summary.package_name,
+                        "name_map_count": summary.name_map.len(),
+                        "cell_import_count": summary.cell_imports_raw.len(),
+                        "cell_export_count": summary.cell_exports.len(),
+                        "cell_exports": summary.cell_exports,
+                        "warnings": summary.warnings,
+                        "unresolved_container_imports": unresolved_imports,
+                        "optional_segment_container_imports": optional_segment_imports,
+                    })
+                }
+                Err(error) => {
+                    warnings.push(format!("package {package_id:016x}: extracted, but Zen summary parsing failed: {error}"));
+                    serde_json::json!({ "parsed": false, "error": error.to_string() })
+                }
+            };
+            package_reports.push(serde_json::json!({
+                "package_id": format!("{package_id:016x}"),
+                "chunk_index": chunk_index,
+                "file": format!("packages/{filename}"),
+                "bytes_extracted": extracted.bytes_extracted,
+                "blocks_read": extracted.blocks_read,
+                "imported_package_ids": imported_ids.iter().map(|id| format!("{id:016x}")).collect::<Vec<_>>(),
+                "zen": zen,
+            }));
+        }
+
+        // Optional-segment package-store entries are separate from base package
+        // entries. Non-zero multi-output chunk indices identify optional realms.
+        // Index-zero replacement packages need directory/package metadata that
+        // this pipeline does not yet decode, so they are reported, not guessed.
+        let optional_segments_dir = output_dir.join("optional-segments");
+        let mut optional_segment_reports = Vec::with_capacity(header.optional_segment_packages.len());
+        let mut optional_segment_chunks_extracted = 0usize;
+        for optional_package in &header.optional_segment_packages {
+            let candidates = optional_segment_chunk_candidates(
+                &toc.chunks, optional_package.package_id
+            );
+            match candidates.as_slice() {
+                [(chunk_index, segment_index)] => {
+                    let length = toc.chunk_locations[*chunk_index].length;
+                    if length > options.max_file_bytes {
+                        return Err(format!("optional segment {:#018x} exceeds per-file extraction limit", optional_package.package_id).into());
+                    }
+                    total_bytes = total_bytes.checked_add(length)
+                        .ok_or("optional-segment byte total overflows")?;
+                    if total_bytes > options.max_total_bytes {
+                        return Err(format!("base, related and optional segments exceed aggregate extraction limit of {} bytes", options.max_total_bytes).into());
+                    }
+                    if !optional_segments_dir.exists() {
+                        fs::create_dir(&optional_segments_dir)?;
+                    }
+                    let filename = format!("package-{:016x}-segment-{}.zen", optional_package.package_id, segment_index);
+                    let segment_path = optional_segments_dir.join(&filename);
+                    let extracted = extract_unreal_iostore_chunk_from_report(
+                        &toc, *chunk_index, &segment_path, &options
+                    )?;
+                    let summary = match inspect_unreal_zen_package_summary(&segment_path, header.version) {
+                        Ok(summary) => {
+                            // Optional segments can contribute additional public exports
+                            // for the same package identity. Index them as resolution
+                            // targets, while keeping them out of the base package load graph.
+                            let mut exports = summary.exports.iter().enumerate()
+                                .map(|(index, export)| ParsedZenExportIdentity {
+                                    index: index as u32,
+                                    kind: "export",
+                                    public_export_hash: export.public_export_hash,
+                                    name: export.object_name.clone(),
+                                    segment_index: Some(*segment_index),
+                                })
+                                .collect::<Vec<_>>();
+                            exports.extend(summary.cell_exports.iter().enumerate()
+                                .map(|(index, export)| ParsedZenExportIdentity {
+                                    index: index as u32,
+                                    kind: "cell_export",
+                                    public_export_hash: export.public_export_hash,
+                                    name: None,
+                                    segment_index: Some(*segment_index),
+                                }));
+                            let import_count = summary.import_count;
+                            let export_count = summary.export_count;
+                            let cell_export_count = summary.cell_exports.len();
+                            let cell_import_count = summary.cell_imports_raw.len();
+                            let dependency_edges = summary.dependency_edges.clone();
+                            let dependency_load_order = summary.dependency_load_order.clone();
+                            let summary_size = summary.summary_size;
+                            let warnings = summary.warnings.clone();
+                            parsed_package_links.push(ParsedZenPackageLink {
+                                package_id: optional_package.package_id,
+                                imported_package_ids: optional_package.imported_package_ids.clone(),
+                                imports: summary.imports_raw,
+                                cell_imports: summary.cell_imports_raw,
+                                imported_hashes: summary.imported_public_export_hashes.clone(),
+                                exports,
+                            });
+                            serde_json::json!({
+                                "parsed": true,
+                                "summary_size": summary_size,
+                                "import_count": import_count,
+                                "export_count": export_count,
+                                "cell_import_count": cell_import_count,
+                                "cell_export_count": cell_export_count,
+                                "dependency_edges": dependency_edges,
+                                "dependency_edge_count": dependency_edges.len(),
+                                "dependency_load_order": dependency_load_order,
+                                "imported_public_export_hashes": summary.imported_public_export_hashes,
+                                "indexed_as_import_target": true,
+                                "warnings": warnings,
+                            })
+                        }
+                        Err(error) => serde_json::json!({
+                            "parsed": false,
+                            "error": error.to_string(),
+                        }),
+                    };
+                    optional_segment_chunks_extracted += 1;
+                    optional_segment_reports.push(serde_json::json!({
+                        "package_id": format!("{:016x}", optional_package.package_id),
+                        "segment_index": segment_index,
+                        "chunk_index": segment_index,
+                        "toc_chunk_index": chunk_index,
+                        "file": format!("optional-segments/{filename}"),
+                        "bytes_extracted": extracted.bytes_extracted,
+                        "blocks_read": extracted.blocks_read,
+                        "zen": summary,
+                    }));
+                }
+                [] => {
+                    let has_index_zero = chunk_lookup.contains_key(&(
+                        optional_package.package_id, 0, UE5_EXPORT_BUNDLE_DATA
+                    ));
+                    optional_segment_reports.push(serde_json::json!({
+                        "package_id": format!("{:016x}", optional_package.package_id),
+                        "extracted": false,
+                        "reason": if has_index_zero {
+                            "only an index-zero package chunk is present; optional replacement identity requires directory/package metadata"
+                        } else {
+                            "no non-zero ExportBundleData chunk was found for this optional-segment package ID"
+                        },
+                    }));
+                }
+                _ => {
+                    optional_segment_reports.push(serde_json::json!({
+                        "package_id": format!("{:016x}", optional_package.package_id),
+                        "extracted": false,
+                        "candidate_chunk_indices": candidates.iter().map(|(_, index)| *index).collect::<Vec<_>>(),
+                        "reason": "multiple non-zero ExportBundleData chunks match this package ID; segment selection is ambiguous",
+                    }));
+                }
+            }
+        }
+        if optional_segment_chunks_extracted > 0 {
+            warnings.push(format!(
+                "extracted {optional_segment_chunks_extracted} optional-segment package chunks with unambiguous non-zero chunk indices"
+            ));
+        }
+        if optional_segment_chunks_extracted < header.optional_segment_package_count as usize {
+            warnings.push(format!(
+                "{} optional-segment package entries remain unextracted or ambiguous",
+                header.optional_segment_package_count as usize - optional_segment_chunks_extracted
+            ));
+        }
+
+        // Resolve both regular imports and UE5.6 Verse Cell imports. A cell
+        // import's package/hash identity is the same packed FPackageImportReference,
+        // but ScriptCell imports remain explicitly unresolved until global ScriptCells
+        // metadata is decoded.
+        let import_resolver = ZenImportResolver::new_with_optional_segments(
+            &parsed_package_links,
+            &global_script_objects_data,
+            &header.optional_segment_packages.iter()
+                .map(|package| package.package_id)
+                .collect::<Vec<_>>(),
+        );
+        for package_report in &mut package_reports {
+            let source_id = package_report["package_id"].as_str()
+                .and_then(|value| u64::from_str_radix(value, 16).ok());
+            let Some(source) = parsed_package_links.iter()
+                .find(|package| Some(package.package_id) == source_id && package.exports.iter().all(|export| export.segment_index.is_none()))
+            else {
+                continue;
+            };
+            let resolved = import_resolver.resolve(
+                &source.imports, "import",
+                &source.imported_package_ids, &source.imported_hashes,
+            );
+            let resolved_cells = import_resolver.resolve(
+                &source.cell_imports, "cell_import",
+                &source.imported_package_ids, &source.imported_hashes,
+            );
+            let resolved_count = resolved.iter()
+                .chain(resolved_cells.iter())
+                .filter(|item| item["resolved"] == true).count();
+            let dependency_edges = package_report["zen"]["dependency_edges"].as_array()
+                .cloned().unwrap_or_default();
+            let resolved_edges = resolve_zen_dependency_edges(
+                &dependency_edges, &resolved, &resolved_cells,
+            );
+            package_report["zen"]["resolved_imports"] = serde_json::Value::Array(resolved);
+            package_report["zen"]["resolved_cell_imports"] = serde_json::Value::Array(resolved_cells);
+            package_report["zen"]["resolved_import_count"] = serde_json::json!(resolved_count);
+            package_report["zen"]["resolved_dependency_edges"] = serde_json::Value::Array(resolved_edges);
+        }
+
+        // Resolve imports originating inside parsed optional segments as well.
+        // These packages are graph sources, not merely external export targets.
+        let mut graph_packages = package_reports.clone();
+        for optional_report in &mut optional_segment_reports {
+            let Some(segment_index) = optional_report["segment_index"].as_u64() else { continue };
+            let Some(package_id_text) = optional_report["package_id"].as_str().map(str::to_owned) else { continue };
+            let Ok(package_id) = u64::from_str_radix(&package_id_text, 16) else { continue };
+            let Some(source) = parsed_package_links.iter().find(|package| {
+                package.package_id == package_id
+                    && package.exports.iter().any(|export| export.segment_index == Some(segment_index as u16))
+            }) else { continue };
+            if optional_report["zen"]["parsed"] != true { continue; }
+            let resolved = import_resolver.resolve(
+                &source.imports, "import",
+                &source.imported_package_ids, &source.imported_hashes,
+            );
+            let resolved_cells = import_resolver.resolve(
+                &source.cell_imports, "cell_import",
+                &source.imported_package_ids, &source.imported_hashes,
+            );
+            let resolved_count = resolved.iter()
+                .chain(resolved_cells.iter())
+                .filter(|item| item["resolved"] == true).count();
+            let dependency_edges = optional_report["zen"]["dependency_edges"].as_array()
+                .cloned().unwrap_or_default();
+            let resolved_edges = resolve_zen_dependency_edges(
+                &dependency_edges, &resolved, &resolved_cells,
+            );
+            optional_report["zen"]["resolved_imports"] = serde_json::Value::Array(resolved);
+            optional_report["zen"]["resolved_cell_imports"] = serde_json::Value::Array(resolved_cells);
+            optional_report["zen"]["resolved_import_count"] = serde_json::json!(resolved_count);
+            optional_report["zen"]["resolved_dependency_edges"] = serde_json::Value::Array(resolved_edges);
+            graph_packages.push(serde_json::json!({
+                "package_id": package_id_text,
+                "segment_index": segment_index,
+                "zen": optional_report["zen"].clone(),
+            }));
+        }
+
+        // Publish cross-package arcs from base packages and optional segments.
+        // Every arc carries both command phases and exact package/export identities.
+        let mut container_dependency_edges = Vec::new();
+        for package_report in &graph_packages {
+            let source_package_id = package_report["package_id"].clone();
+            if let Some(edges) = package_report["zen"]["resolved_dependency_edges"].as_array() {
+                for edge in edges {
+                    if edge["target_resolution"]["resolved"] == true
+                        && edge["target_resolution"]["kind"] == "package_import"
+                    {
+                        container_dependency_edges.push(serde_json::json!({
+                            "source_package_id": source_package_id,
+                            "source_segment_index": package_report["segment_index"],
+                            "source_export_index": edge["source_export_index"],
+                            "source_export_kind": edge["source_export_kind"],
+                            "source_command_type": edge["source_command_type"],
+                            "dependency_command_type": edge["dependency_command_type"],
+                            "target_package_id": edge["target_resolution"]["target_package_id"],
+                            "target_segment_index": edge["target_resolution"]["target_segment_index"],
+                            "target_export_kind": edge["target_resolution"]["target_export_kind"],
+                            "target_export_index": edge["target_resolution"]["target_export_index"],
+                            "target_export_name": edge["target_resolution"]["target_export_name"],
+                            "source_import_map_kind": edge["target_kind"],
+                            "source_import_index": edge["target_index"],
+                        }));
+                    }
+                }
+            }
+        }
+
+        let related_container_count = related_container_reports.len();
+        let optional_segment_parse_failures = optional_segment_reports.iter()
+            .filter(|segment| segment["zen"]["parsed"] != true)
+            .count();
+        let incomplete_package_chunk_count = missing_chunks.len()
+            .saturating_add(optional_segment_parse_failures);
+        let report = serde_json::json!({
+            "format": "Unreal Engine 5 IoStore automatic analysis",
+            "toc_version": toc.version,
+            "container_id": format!("{:016x}", toc.container_id),
+            "container_header": {
+                "file": "ContainerHeader.bin",
+                "version": header.version,
+                "package_count": header.package_count,
+                "optional_segment_package_count": header.optional_segment_package_count,
+                "optional_segment_packages": header.optional_segment_packages.iter().map(|package| serde_json::json!({
+                    "package_id": format!("{:016x}", package.package_id),
+                    "imported_package_ids": package.imported_package_ids.iter()
+                        .map(|id| format!("{id:016x}")).collect::<Vec<_>>(),
+                    "shader_map_hash_count": package.shader_map_hashes.len(),
+                    "base_export_bundle_chunk_present": chunk_lookup.contains_key(&(package.package_id, 0, UE5_EXPORT_BUNDLE_DATA)),
+                })).collect::<Vec<_>>(),
+                "redirect_name_count": header.redirect_names.len(),
+                "localized_package_count": header.localized_packages.len(),
+                "package_redirect_count": header.package_redirects.len(),
+                "soft_package_reference_count": header.soft_package_ids.len(),
+            },
+            "global_script_objects": global_script_objects_report,
+            "global_script_objects_bytes_extracted": global_script_objects_bytes_extracted,
+            "related_containers": related_container_reports,
+            "related_container_count": related_container_count,
+            "base_packages_extracted": package_reports.len(),
+            "optional_segment_chunks_extracted": optional_segment_chunks_extracted,
+            "load_graph_package_count": graph_packages.len(),
+            "optional_segments": optional_segment_reports,
+            "base_package_chunks_missing": missing_chunks,
+            "packages": package_reports,
+            "container_dependency_edge_count": container_dependency_edges.len(),
+            "container_dependency_edges": container_dependency_edges,
+            "container_dependency_load_order": build_container_dependency_load_order(&graph_packages, incomplete_package_chunk_count, 1_000_000),
+            "optional_segment_parse_failures": optional_segment_parse_failures,
+            "warnings": warnings,
+            "limitations": [
+                "UE4 legacy ContainerHeader chunk type 10 is not handled by this UE5 pipeline",
+                "ContainerHeader versions 3–5 only",
+                "optional-segment chunks with non-zero indices are extracted when uniquely matched; index-zero replacement packages and ambiguous multi-segment matches remain unsupported",
+                "encrypted containers and Oodle compression are unsupported",
+                "related-container analysis is explicit: only supplied TOCs are indexed, and their packages are dependency targets rather than recursively analyzed source packages",
+                "global ScriptObjects are parsed only when a sibling global.utoc (or the selected TOC itself) contains exactly one unencrypted type-5 chunk; four known native Verse VM intrinsics are resolved by exact CityHash identity, while unknown ScriptCell hashes remain unresolved; cross-container package targets require explicit --related-container inputs, and related targets are not included in the global load-order graph",
+                "UObject property serialization, unversioned property mappings and bulk-data payload semantics are not yet decoded",
+                "the public-key signature over the TOC is not verified",
+            ],
+        });
+        let manifest_path = output_dir.join("analysis.json");
+        let mut manifest = fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
+        manifest.write_all(&serde_json::to_vec_pretty(&report)?)?;
+        manifest.write_all(b"\n")?;
+        manifest.sync_all()?;
+        Ok(report)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(output_dir);
+    }
+    result
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().cmd {
         Command::ValidateFootprint { path } => {
@@ -284,6 +1524,52 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
             print_json(&inspection)?;
+        }
+        Command::InspectUnrealPak { path } => {
+            let footer = inspect_unreal_pak_footer(path)?;
+            print_json(&footer)?;
+        }
+        Command::InspectUnrealPakIndex { path } => {
+            let index = inspect_unreal_pak_index(path)?;
+            print_json(&index)?;
+        }
+        Command::ExtractUnrealPak { path, output } => {
+            let report = extract_unreal_pak(path, output, &ExtractionOptions::default())?;
+            print_json(&report)?;
+        }
+        Command::InspectUnrealIoStore { path } => {
+            let report = inspect_unreal_iostore_toc(path)?;
+            print_json(&report)?;
+        }
+        Command::ExtractUnrealIoStoreChunk { path, chunk_index, output } => {
+            let report = extract_unreal_iostore_chunk(path, chunk_index, output, &ExtractionOptions::default())?;
+            print_json(&report)?;
+        }
+        Command::AnalyzeUnrealIoStore { path, related_containers, output } => {
+            let report = analyze_unreal_iostore(&path, &related_containers, &output)?;
+            print_json(&report)?;
+        }
+        Command::InspectUnrealZenPackage { path, container_header_version } => {
+            let report = inspect_unreal_zen_package_summary(path, container_header_version)?;
+            print_json(&report)?;
+        }
+        Command::ExtractUnrealZenExport { path, container_header_version, export_index, output } => {
+            let report = inspect_unreal_zen_package_summary(&path, container_header_version)?;
+            let payload = read_unreal_zen_export_payload(&path, &report, export_index)?;
+            let mut destination = fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
+            destination.write_all(&payload)?;
+            println!("extracted Zen export {export_index}: {} bytes -> {}", payload.len(), output.display());
+        }
+        Command::ExtractUnrealZenCellExport { path, container_header_version, export_index, output } => {
+            let report = inspect_unreal_zen_package_summary(&path, container_header_version)?;
+            let payload = read_unreal_zen_cell_export_payload(&path, &report, export_index)?;
+            let mut destination = fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
+            destination.write_all(&payload)?;
+            println!("extracted Zen Verse Cell export {export_index}: {} bytes -> {}", payload.len(), output.display());
+        }
+        Command::InspectUnrealContainerHeader { path } => {
+            let report = inspect_unreal_iostore_container_header(path)?;
+            print_json(&report)?;
         }
         Command::InspectUnitySerialized { path } => {
             let inspection = inspect_unity_serialized_file(path)?;
@@ -997,11 +2283,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 let mut record = StreamExport {
-                    file_path: &resource.file_path,
-                    path_id: resource.path_id,
-                    kind: resource.kind,
-                    source_stream: Some(stream_path_value.to_owned()),
-                    offset: Some(offset_value),
+                    file_path: &resource.file_path,                    path_id: resource.path_id,                    kind: resource.kind,                    source_stream: Some(stream_path_value.to_owned()),                    offset: Some(offset_value),
                     size: Some(size_value),
                     exported_file: None,
                     error: None,
@@ -1506,6 +2788,330 @@ fn unity_external_stream_metadata(
 /// interchange manifest. Unknown component payloads and unresolved PPtrs are retained.
 /// Build a per-instance copy of the affected component properties. Source graph
 /// nodes are never mutated: each PrefabInstance receives its own overlay payload.
+/// Analyze a PrefabInstance's source asset for Unity Prefab Variant inheritance.
+/// A root PrefabInstance inside a .prefab asset (no Transform parent) is treated
+/// as a variant link only when that asset has exactly one such root candidate.
+/// This is intentionally analysis-only: variant overrides are not flattened here.
+/// Compose one Prefab Variant level's object identities through every
+/// derived variant and finally into the concrete scene PrefabInstance.
+/// The returned intermediate key is always the object in this variant asset,
+/// matching the instance_snapshot emitted by build_unity_prefab_instance_export.
+fn compose_unity_prefab_variant_scene_mapping(
+    scene_instance: &reconstruction_analysis::UnityPrefabInstanceNode,
+    inheritance_chain: &[serde_json::Value],
+    level_index: usize,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+    prefab_mappings: &[reconstruction_analysis::UnityPrefabObjectMapping],
+) -> serde_json::Value {
+    use std::collections::BTreeSet;
+
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let same_ref = |left: &reconstruction_analysis::UnityAssetObjectReference,
+                    right: &reconstruction_analysis::UnityAssetObjectReference| {
+        left.path_id == right.path_id && normalize(&left.file_path) == normalize(&right.file_path)
+    };
+    let root_ref = |entry: &serde_json::Value| -> Option<reconstruction_analysis::UnityAssetObjectReference> {
+        Some(reconstruction_analysis::UnityAssetObjectReference {
+            file_path: entry["root_prefab_instance"]["file_path"].as_str()?.to_owned(),
+            path_id: entry["root_prefab_instance"]["path_id"].as_i64()?,
+        })
+    };
+    let Some(level) = inheritance_chain.get(level_index) else {
+        return serde_json::json!({"fully_composed":false,"mappings":[],"unresolved_mappings":[{"reason":"variant chain level is missing"}]});
+    };
+    let Some(level_root) = root_ref(level) else {
+        return serde_json::json!({"fully_composed":false,"mappings":[],"unresolved_mappings":[{"reason":"variant root PrefabInstance reference is incomplete"}]});
+    };
+    let Some(level_node) = all_prefabs.iter().find(|candidate| {
+        same_ref(
+            &reconstruction_analysis::UnityAssetObjectReference {
+                file_path: candidate.file_path.clone(), path_id: candidate.path_id
+            },
+            &level_root
+        )
+    }) else {
+        return serde_json::json!({"fully_composed":false,"mappings":[],"unresolved_mappings":[{"root_prefab_instance":level_root,"reason":"variant root PrefabInstance is absent from the asset graph"}]});
+    };
+
+    let level_mappings = prefab_mappings.iter().filter(|mapping| {
+        same_ref(&mapping.prefab_instance, &level_root)
+    }).collect::<Vec<_>>();
+    let mut mappings = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut seen_intermediate = BTreeSet::new();
+
+    let mut intermediate_mapping_counts = std::collections::BTreeMap::<(String, i64), usize>::new();
+    for mapping in &level_mappings {
+        *intermediate_mapping_counts.entry((
+            normalize(&mapping.instance_object.file_path),
+            mapping.instance_object.path_id
+        )).or_default() += 1;
+    }
+    let mut source_objects = level_mappings.iter()
+        .map(|mapping| mapping.instance_object.clone())
+        .collect::<Vec<_>>();
+    source_objects.extend(level_node.added_game_objects.iter().cloned());
+    source_objects.extend(level_node.added_components.iter().cloned());
+    source_objects.sort_by(|left, right| {
+        (normalize(&left.file_path), left.path_id).cmp(&(normalize(&right.file_path), right.path_id))
+    });
+    source_objects.dedup_by(|left, right| same_ref(left, right));
+    let source_object_count = source_objects.len();
+    let mut suppressed = Vec::new();
+
+    for intermediate in source_objects {
+        let intermediate_key = (normalize(&intermediate.file_path), intermediate.path_id);
+        if intermediate_mapping_counts.get(&intermediate_key).copied().unwrap_or_default() > 1 {
+            unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "reason":"variant asset object has multiple source-object mappings"
+            }));
+            continue;
+        }
+        if !seen_intermediate.insert(intermediate_key) {
+            unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "reason":"variant asset object has duplicate intermediate mappings"
+            }));
+            continue;
+        }
+        let mut current = intermediate.clone();
+        let mut failed = None;
+        let mut suppressed_by = None;
+
+        // Walk from this variant level toward the most-derived variant asset.
+        // A missing mapping is not automatically an error: a derived variant may
+        // intentionally remove the object, in which case earlier-level changes
+        // to that object are superseded and must not be materialized.
+        for next_level in inheritance_chain.iter().skip(level_index + 1) {
+            let Some(next_root) = root_ref(next_level) else {
+                failed = Some("derived variant root reference is incomplete");
+                break;
+            };
+            let Some(next_node) = all_prefabs.iter().find(|candidate| {
+                same_ref(
+                    &reconstruction_analysis::UnityAssetObjectReference {
+                        file_path: candidate.file_path.clone(),
+                        path_id: candidate.path_id
+                    },
+                    &next_root
+                )
+            }) else {
+                failed = Some("derived variant root PrefabInstance is absent from the asset graph");
+                break;
+            };
+            let removed_game_objects = next_node.removed_game_objects.iter()
+                .filter(|target| same_ref(target, &current)).count();
+            let removed_components = next_node.removed_components.iter()
+                .filter(|target| same_ref(target, &current)).count();
+            let removal_count = removed_game_objects + removed_components;
+            if removal_count > 1 {
+                failed = Some("object is ambiguously removed by a derived variant level");
+                break;
+            }
+            if removal_count == 1 {
+                suppressed_by = Some(serde_json::json!({
+                    "variant_root_prefab_instance": next_root,
+                    "operation": if removed_game_objects == 1 { "remove_game_object" } else { "remove_component" },
+                    "target": current
+                }));
+                break;
+            }
+
+            let candidates = prefab_mappings.iter().filter(|mapping| {
+                same_ref(&mapping.prefab_instance, &next_root)
+                    && same_ref(&mapping.source_object, &current)
+            }).collect::<Vec<_>>();
+            match candidates.as_slice() {
+                [mapping] => current = mapping.instance_object.clone(),
+                [] => {
+                    failed = Some("object has no mapping through a derived variant level and no matching removal operation");
+                    break;
+                }
+                _ => {
+                    failed = Some("object has multiple mappings through a derived variant level");
+                    break;
+                }
+            }
+        }
+
+        if let Some(suppressed_by) = suppressed_by {
+            suppressed.push(serde_json::json!({
+                "intermediate_instance_object": intermediate,
+                "suppressed_by": suppressed_by,
+                "reason": "object is intentionally removed by a more-derived variant; earlier-level state is superseded"
+            }));
+            continue;
+        }
+
+        if let Some(reason) = failed {
+            unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "last_resolved_object":current,
+                "reason":reason
+            }));
+            continue;
+        }
+
+        let scene_candidates = prefab_mappings.iter().filter(|mapping| {
+            same_ref(
+                &mapping.prefab_instance,
+                &reconstruction_analysis::UnityAssetObjectReference {
+                    file_path:scene_instance.file_path.clone(),
+                    path_id:scene_instance.path_id
+                }
+            ) && same_ref(&mapping.source_object, &current)
+        }).collect::<Vec<_>>();
+        match scene_candidates.as_slice() {
+            [mapping] => mappings.push(serde_json::json!({
+                "source_object":intermediate,
+                "intermediate_instance_object":intermediate,
+                "instance_object":mapping.instance_object,
+                "class_id":level_mappings.iter().find(|candidate| same_ref(&candidate.instance_object,&intermediate))
+                    .and_then(|candidate| candidate.class_id)
+                    .or(mapping.class_id),
+                "variant_level":level_index
+            })),
+            [] => unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "last_resolved_object":current,
+                "reason":"derived variant object has no mapping into the concrete scene instance"
+            })),
+            _ => unresolved.push(serde_json::json!({
+                "intermediate_instance_object":intermediate,
+                "last_resolved_object":current,
+                "reason":"derived variant object maps to multiple concrete scene objects"
+            }))
+        }
+    }
+
+    let mapping_count = level_mappings.len();
+    let composed_count = mappings.len();
+    let suppressed_count = suppressed.len();
+    serde_json::json!({
+        "format":"unity-prefab-variant-composed-mapping-v1",
+        "variant_root_prefab_instance":level_root,
+        "mapping_count":mapping_count,
+        "source_object_count":source_object_count,
+        "composed_count":composed_count,
+        "suppressed_count":suppressed_count,
+        "unresolved_count":unresolved.len(),
+        "fully_composed":unresolved.is_empty()
+            && composed_count + suppressed_count == source_object_count,
+        "mappings":mappings,
+        "suppressed_mappings":suppressed,
+        "unresolved_mappings":unresolved,
+        "materialized":false
+    })
+}
+
+fn analyze_unity_prefab_variant_inheritance(
+    instance: &reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+) -> serde_json::Value {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let is_prefab_asset = |path: &str| normalize(path).ends_with(".prefab");
+    let mut current = instance.source_prefab.clone();
+    let mut visited = BTreeSet::new();
+    let mut chain = Vec::<serde_json::Value>::new();
+    let mut unresolved = Vec::<serde_json::Value>::new();
+
+    while let Some(source_asset) = current {
+        if !is_prefab_asset(&source_asset.file_path) {
+            break;
+        }
+        let asset_key = normalize(&source_asset.file_path);
+        if !visited.insert(asset_key.clone()) {
+            unresolved.push(serde_json::json!({
+                "asset":source_asset,
+                "reason":"Prefab Variant inheritance cycle detected"
+            }));
+            break;
+        }
+
+        let roots = all_prefabs.iter().filter(|candidate| {
+            normalize(&candidate.file_path) == asset_key
+                && is_prefab_asset(&candidate.file_path)
+                && candidate.transform_parent.is_none()
+                && candidate.source_prefab.is_some()
+        }).collect::<Vec<_>>();
+
+        if roots.is_empty() {
+            break;
+        }
+        if roots.len() != 1 {
+            unresolved.push(serde_json::json!({
+                "asset":source_asset,
+                "candidate_count":roots.len(),
+                "reason":"multiple root PrefabInstances make variant classification ambiguous"
+            }));
+            break;
+        }
+
+        let root = roots[0];
+        let mut override_keys = BTreeMap::<(String, i64, String), usize>::new();
+        let mut duplicate_overrides = Vec::new();
+        for (index, modification) in root.modifications.iter().enumerate() {
+            let Some(target) = &modification.target else { continue };
+            let Some(property_path) = &modification.property_path else { continue };
+            let key = (
+                normalize(&target.file_path),
+                target.path_id,
+                property_path.clone()
+            );
+            if let Some(previous) = override_keys.insert(key, index) {
+                duplicate_overrides.push(serde_json::json!({
+                    "previous_index":previous,
+                    "overridden_index":index,
+                    "target":target,
+                    "property_path":property_path,
+                    "reason":"same variant level contains repeated overrides; serialized order is retained"
+                }));
+            }
+        }
+
+        chain.push(serde_json::json!({
+            "variant_asset":source_asset,
+            "root_prefab_instance":{
+                "file_path":root.file_path,
+                "path_id":root.path_id
+            },
+            "base_prefab":root.source_prefab,
+            "modification_count":root.modifications.len(),
+            "added_game_object_count":root.added_game_objects.len(),
+            "added_component_count":root.added_components.len(),
+            "removed_game_object_count":root.removed_game_objects.len(),
+            "removed_component_count":root.removed_components.len(),
+            "duplicate_override_keys":duplicate_overrides
+        }));
+        current = root.source_prefab.clone();
+    }
+
+    let is_variant = !chain.is_empty();
+    let depth = chain.len();
+    chain.reverse(); // base -> derived order
+    serde_json::json!({
+        "format":"unity-prefab-variant-inheritance-v1",
+        "classification":if is_variant {"variant_chain"} else {"regular_prefab_or_unclassified"},
+        "is_variant":is_variant,
+        "inheritance_depth":depth,
+        "base_prefab":chain.first().and_then(|entry|entry["base_prefab"].as_object())
+            .map(|_| chain.first().unwrap()["base_prefab"].clone()),
+        "chain":chain,
+        "unresolved":unresolved,
+        "inheritance_chain_resolved":unresolved.is_empty(),
+        "overrides_materialized":false,
+        "remaining_work":[
+            "map each variant level's target PPtrs through stripped-object mappings",
+            "merge base, intermediate and derived overrides with per-property precedence",
+            "apply variant additions/removals and hierarchy changes to concrete scene copies",
+            "validate variant classification against real Unity exports and nested-prefab edge cases"
+        ]
+    })
+}
+
 fn build_unity_prefab_instance_export(
     prefab: &reconstruction_analysis::UnityPrefabInstanceNode,
     components: &[reconstruction_analysis::UnityComponentNode],
@@ -1722,14 +3328,10 @@ fn build_unity_prefab_instance_export(
                     "property_path": property_path,
                     "reason": "override contains neither a scalar value nor an object reference"
                 }));
-            }
-            continue;
-        };
-        let state = &mut overlay["instance_state"];
-        let applied = if is_transform {
-            apply_unity_transform_override(state, property_path, value)
-        } else {
-            apply_unity_game_object_override(state, property_path, value)
+            }            continue;
+        };        let state = &mut overlay["instance_state"];
+        let applied = if is_transform {            apply_unity_transform_override(state, property_path, value)
+        } else {            apply_unity_game_object_override(state, property_path, value)
         };
         if applied {
             overlay["applied_properties"].as_array_mut().unwrap().push(
@@ -2027,49 +3629,271 @@ fn apply_unity_transform_override(
     true
 }
 
+/// Remove hierarchy references to Transforms that were explicitly removed by
+/// Prefab operations. The set is keyed by the Transform's serialized file and
+/// PathID, never by its owning GameObject identity.
+fn prune_unity_removed_transform_links(
+    game_objects: &mut [serde_json::Value],
+    removed_transforms: &std::collections::BTreeSet<(String, i64)>,
+) -> serde_json::Value {
+    let key = |file_path: &str, path_id: i64| {
+        (file_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
+    };
+    let mut removed_child_edges = 0usize;
+    let mut cleared_parent_edges = 0usize;
+
+    for game_object in game_objects {
+        if let Some(children) = game_object["transform"]["children"].as_array_mut() {
+            let before = children.len();
+            children.retain(|child| {
+                let (Some(file_path), Some(path_id)) = (
+                    child["file_path"].as_str(), child["path_id"].as_i64()
+                ) else { return true };
+                !removed_transforms.contains(&key(file_path, path_id))
+            });
+            removed_child_edges += before - children.len();
+        }
+
+        if let (Some(file_path), Some(path_id)) = (
+            game_object["transform"]["parent"]["file_path"].as_str(),
+            game_object["transform"]["parent"]["path_id"].as_i64()
+        ) {
+            if removed_transforms.contains(&key(file_path, path_id)) {
+                // Keep the original PPtr as deferred metadata. A later derived
+                // Prefab operation may reintroduce this exact Transform; dropping
+                // the reference here would make that hierarchy impossible to restore.
+                game_object["transform"]["removed_parent_reference"] =
+                    game_object["transform"]["parent"].clone();
+                game_object["transform"]["parent"] = serde_json::Value::Null;
+                cleared_parent_edges += 1;
+            }
+        }
+    }
+
+    serde_json::json!({
+        "removed_transform_count": removed_transforms.len(),
+        "removed_child_edges": removed_child_edges,
+        "cleared_parent_edges": cleared_parent_edges
+    })
+}
+
+/// Restore deferred parent PPtrs after all Prefab additions have been
+/// materialized. Only a unique Transform owner is accepted; unresolved and
+/// ambiguous references remain detached and are reported, never guessed.
+fn restore_unity_removed_parent_links(
+    game_objects: &mut [serde_json::Value],
+) -> serde_json::Value {
+    use std::collections::{BTreeMap, BTreeSet};
+    let key = |file_path: &str, path_id: i64| {
+        (file_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
+    };
+    let mut owners = BTreeMap::<(String, i64), Vec<usize>>::new();
+    for (index, object) in game_objects.iter().enumerate() {
+        let file = object["transform"]["file_path"].as_str()
+            .or_else(|| object["file_path"].as_str());
+        if let (Some(file), Some(path_id)) = (file, object["transform"]["path_id"].as_i64()) {
+            owners.entry(key(file, path_id)).or_default().push(index);
+        }
+    }
+
+    let mut restored = 0usize;
+    let mut unresolved = Vec::new();
+    let mut ambiguous = BTreeSet::new();
+    for index in 0..game_objects.len() {
+        let deferred = game_objects[index]["transform"]["removed_parent_reference"].clone();
+        if deferred.is_null() { continue; }
+        let (Some(file), Some(path_id)) = (
+            deferred["file_path"].as_str(), deferred["path_id"].as_i64()
+        ) else {
+            unresolved.push(serde_json::json!({
+                "game_object_path_id": game_objects[index]["path_id"],
+                "reason": "deferred parent reference is malformed",
+                "reference": deferred
+            }));
+            continue;
+        };
+        let parent_key = key(file, path_id);
+        match owners.get(&parent_key).map(Vec::as_slice) {
+            Some([_]) => {
+                game_objects[index]["transform"]["parent"] = deferred;
+                if let Some(transform) = game_objects[index]["transform"].as_object_mut() {
+                    transform.remove("removed_parent_reference");
+                }
+                restored += 1;
+            }
+            Some(_) => {
+                ambiguous.insert(parent_key.clone());
+                unresolved.push(serde_json::json!({
+                    "game_object_path_id": game_objects[index]["path_id"],
+                    "reason": "deferred parent Transform has multiple scene owners",
+                    "reference": deferred
+                }));
+            }
+            None => unresolved.push(serde_json::json!({
+                "game_object_path_id": game_objects[index]["path_id"],
+                "reason": "deferred parent Transform was not reintroduced",
+                "reference": deferred
+            })),
+        }
+    }
+
+    serde_json::json!({
+        "restored_parent_links": restored,
+        "unresolved_parent_link_count": unresolved.len(),
+        "ambiguous_parent_transform_count": ambiguous.len(),
+        "unresolved_parent_links": unresolved
+    })
+}
+
 /// Reconcile the exported Transform graph after Prefab overrides. A child's
 /// parent pointer is authoritative; child arrays are rebuilt for transforms
 /// represented in this scene while references to external files are preserved.
 fn reconcile_unity_scene_transform_hierarchy(
-    game_objects: &mut [serde_json::Value],
+    game_objects: &mut Vec<serde_json::Value>,
 ) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
 
     let key = |file_path: &str, path_id: i64| {
-        (file_path.replace('\\', "/").to_ascii_lowercase(), path_id)
+        (file_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
     };
-    let mut owners = BTreeMap::<(String, i64), usize>::new();
+    // Transform PPtrs are scoped to their serialized file, which can differ
+    // from the owning GameObject's file when Unity externalizes components.
+    let transform_identity = |object: &serde_json::Value| {
+        Some(key(
+            object["transform"]["file_path"].as_str()
+                .or_else(|| object["file_path"].as_str())?,
+            object["transform"]["path_id"].as_i64()?,
+        ))
+    };
+    // A Transform should have exactly one GameObject owner. Keep all owners
+    // until uniqueness is established; silently overwriting duplicates makes
+    // the resulting hierarchy depend on input iteration order.
+    let mut owners = BTreeMap::<(String, i64), Vec<usize>>::new();
     for (index, object) in game_objects.iter().enumerate() {
-        if let (Some(file), Some(path_id)) = (
-            object["file_path"].as_str(), object["transform"]["path_id"].as_i64()
-        ) {
-            owners.insert(key(file, path_id), index);
+        if let Some(identity) = transform_identity(object) {
+            owners.entry(identity).or_default().push(index);
         }
     }
+    let unique_owners = owners.iter()
+        .filter_map(|(transform, indices)| {
+            (indices.len() == 1).then_some((transform.clone(), indices[0]))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let ambiguous_owners = owners.iter()
+        .filter(|(_, indices)| indices.len() > 1)
+        .collect::<Vec<_>>();
+    let mut warnings = ambiguous_owners.iter().map(|((file, path_id), indices)| {
+        serde_json::json!({
+            "kind": "ambiguous_transform_owner",
+            "transform": {"file_path": file, "path_id": path_id},
+            "game_objects": indices.iter().map(|index| {
+                serde_json::json!({
+                    "file_path": game_objects[*index]["file_path"],
+                    "path_id": game_objects[*index]["path_id"]
+                })
+            }).collect::<Vec<_>>()
+        })
+    }).collect::<Vec<_>>();
 
-    // Remove stale in-scene child edges. External references are retained.
+    // Record authoritative parent data only when the serialized field exists.
+    // Missing parent data is not equivalent to a root Transform: preserve its
+    // existing child edges rather than deleting information we cannot verify.
+    let mut known_parents = BTreeMap::<(String, i64), Option<(String, i64)>>::new();
+    for (transform_key, &owner_index) in &unique_owners {
+        let transform = &game_objects[owner_index]["transform"];
+        let Some(transform_object) = transform.as_object() else { continue };
+        let Some(parent_value) = transform_object.get("parent") else { continue };
+        let parent_key = if parent_value.is_null() {
+            None
+        } else if let (Some(file), Some(path_id)) = (
+            parent_value["file_path"].as_str(), parent_value["path_id"].as_i64()
+        ) {
+            Some(key(file, path_id))
+        } else {
+            // Malformed parent metadata is unknown, not a root declaration.
+            continue;
+        };
+        known_parents.insert(transform_key.clone(), parent_key);
+    }
+
+    // Report contradictory serialized directions before normalizing them.
+    // m_Father is authoritative for a child's single parent; m_Children is its
+    // reverse index. Keep unknown/external edges, but count and explain proven
+    // stale reverse edges rather than silently dropping them.
+    let mut stale_child_edge_conflicts = Vec::new();
+    for object in game_objects.iter() {
+        let Some((parent_file, parent_id)) = (
+            object["transform"]["path_id"].as_i64().and_then(|path_id| {
+                object["transform"]["file_path"].as_str()
+                    .or_else(|| object["file_path"].as_str())
+                    .map(|file| (file, path_id))
+            })
+        ) else { continue };
+        let current_parent = key(parent_file, parent_id);
+        let Some(children) = object["transform"]["children"].as_array() else { continue };
+        for child in children {
+            let (Some(file), Some(path_id)) =
+                (child["file_path"].as_str(), child["path_id"].as_i64()) else { continue };
+            let child_key = key(file, path_id);
+            if let Some(Some(expected_parent)) = known_parents.get(&child_key) {
+                if expected_parent != &current_parent {
+                    stale_child_edge_conflicts.push(serde_json::json!({
+                        "kind": "child_parent_conflict",
+                        "listed_under": {"file_path": parent_file, "path_id": parent_id},
+                        "child_transform": {"file_path": file, "path_id": path_id},
+                        "declared_parent": {
+                            "file_path": expected_parent.0,
+                            "path_id": expected_parent.1
+                        }
+                    }));
+                }
+            } else if matches!(known_parents.get(&child_key), Some(None)) {
+                stale_child_edge_conflicts.push(serde_json::json!({
+                    "kind": "child_listed_under_declared_root",
+                    "listed_under": {"file_path": parent_file, "path_id": parent_id},
+                    "child_transform": {"file_path": file, "path_id": path_id}
+                }));
+            }
+        }
+    }
+    let stale_child_edges_removed = stale_child_edge_conflicts.len();
+    warnings.extend(stale_child_edge_conflicts);
+
+    // Remove a child edge only when the child's known parent explicitly
+    // contradicts the GameObject whose child list currently contains it.
     for object in game_objects.iter_mut() {
+        let parent_key = object["transform"]["path_id"].as_i64()
+            .and_then(|path_id| {
+                object["transform"]["file_path"].as_str()
+                    .or_else(|| object["file_path"].as_str())
+                    .map(|file| key(file, path_id))
+            });
         if let Some(children) = object["transform"]["children"].as_array_mut() {
             children.retain(|child| {
                 let (Some(file), Some(path_id)) = (
                     child["file_path"].as_str(), child["path_id"].as_i64()
                 ) else { return true };
-                !owners.contains_key(&key(file, path_id))
+                let child_key = key(file, path_id);
+                match (parent_key.as_ref(), known_parents.get(&child_key)) {
+                    (Some(current_parent), Some(expected_parent)) => {
+                        expected_parent.as_ref() == Some(current_parent)
+                    }
+                    // Unknown child ownership/parent data must remain visible.
+                    _ => true,
+                }
             });
         }
     }
 
     let mut parent_edges = BTreeMap::<(String, i64), (String, i64)>::new();
-    let mut warnings = Vec::new();
     let mut links = Vec::new();
     for child in game_objects.iter() {
-        let (Some(child_file), Some(child_id), Some(parent_file), Some(parent_id)) = (
-            child["file_path"].as_str(),
-            child["transform"]["path_id"].as_i64(),
+        let Some(child_key) = transform_identity(child) else { continue };
+        let (Some(parent_file), Some(parent_id)) = (
             child["transform"]["parent"]["file_path"].as_str(),
             child["transform"]["parent"]["path_id"].as_i64(),
         ) else { continue };
-        let child_key = key(child_file, child_id);
+        let (child_file, child_id) = (&child_key.0, child_key.1);
         let parent_key = key(parent_file, parent_id);
         if child_key == parent_key {
             warnings.push(serde_json::json!({
@@ -2078,38 +3902,38 @@ fn reconcile_unity_scene_transform_hierarchy(
             }));
             continue;
         }
-        if owners.contains_key(&parent_key) {
+        if !unique_owners.contains_key(&child_key) {
+            if owners.contains_key(&child_key) {
+                warnings.push(serde_json::json!({
+                    "kind": "ambiguous_child_transform_owner",
+                    "transform": {"file_path": child_file, "path_id": child_id}
+                }));
+            }
+            continue;
+        }
+        if owners.get(&parent_key).is_some_and(|indices| indices.len() > 1) {
+            warnings.push(serde_json::json!({
+                "kind": "ambiguous_parent_transform_owner",
+                "child_transform": {"file_path": child_file, "path_id": child_id},
+                "parent_transform": {"file_path": parent_file, "path_id": parent_id}
+            }));
+            continue;
+        }
+        if unique_owners.contains_key(&parent_key) {
             parent_edges.insert(child_key.clone(), parent_key.clone());
             links.push((child_key, parent_key));
-        }
-    }
-
-    for (child_key, parent_key) in &links {
-        let Some(&parent_index) = owners.get(parent_key) else { continue };
-        let Some(child_index) = owners.get(child_key) else { continue };
-        let child_file = game_objects[*child_index]["file_path"].as_str().unwrap_or("").to_owned();
-        let child_id = game_objects[*child_index]["transform"]["path_id"].as_i64().unwrap_or_default();
-        let children = game_objects[parent_index]["transform"]["children"]
-            .as_array_mut();
-        if let Some(children) = children {
-            if !children.iter().any(|entry| {
-                entry["path_id"].as_i64() == Some(child_id)
-                    && entry["file_path"].as_str().is_some_and(|file| {
-                        key(file, child_id).0 == key(&child_file, child_id).0
-                    })
-            }) {
-                children.push(serde_json::json!({"file_path": child_file, "path_id": child_id}));
-            }
         } else {
             warnings.push(serde_json::json!({
-                "kind": "missing_children_array",
-                "parent_transform": {"file_path": game_objects[parent_index]["file_path"], "path_id": game_objects[parent_index]["transform"]["path_id"]}
+                "kind": "unresolved_parent_transform",
+                "child_transform": {"file_path": child_file, "path_id": child_id},
+                "parent_transform": {"file_path": parent_file, "path_id": parent_id}
             }));
         }
     }
 
     // Detect cycles in the reconciled parent graph without recursion.
     let mut globally_seen = BTreeSet::new();
+    let mut cyclic_transforms = BTreeSet::new();
     for start in parent_edges.keys() {
         if globally_seen.contains(start) { continue; }
         let mut path = Vec::new();
@@ -2117,7 +3941,9 @@ fn reconcile_unity_scene_transform_hierarchy(
         let mut cursor = start.clone();
         loop {
             if let Some(&cycle_start) = local.get(&cursor) {
-                let cycle = path[cycle_start..].iter().map(|(file, id)| {
+                let cycle_nodes = path[cycle_start..].to_vec();
+                cyclic_transforms.extend(cycle_nodes.iter().cloned());
+                let cycle = cycle_nodes.iter().map(|(file, id)| {
                     serde_json::json!({"file_path": file, "path_id": id})
                 }).collect::<Vec<_>>();
                 warnings.push(serde_json::json!({"kind": "transform_parent_cycle", "transforms": cycle}));
@@ -2132,10 +3958,51 @@ fn reconcile_unity_scene_transform_hierarchy(
         globally_seen.extend(path);
     }
 
+    // Never materialize parent/child edges that participate in a cycle.
+    // Keep the serialized parent PPtrs as evidence, but omit cyclic edges from
+    // the reconstructed child lists and expose the cycle in diagnostics.
+    links.retain(|(child, _)| !cyclic_transforms.contains(child));
+    for object in game_objects.iter_mut() {
+        if let Some(children) = object["transform"]["children"].as_array_mut() {
+            children.retain(|child| {
+                let (Some(file), Some(path_id)) = (
+                    child["file_path"].as_str(), child["path_id"].as_i64()
+                ) else { return true };
+                !cyclic_transforms.contains(&key(file, path_id))
+            });
+        }
+    }
+
+    for (child_key, parent_key) in &links {
+        let Some(&parent_index) = unique_owners.get(parent_key) else { continue };
+        let Some(&child_index) = unique_owners.get(child_key) else { continue };
+        let Some((child_file, child_id)) = transform_identity(&game_objects[child_index]) else { continue };
+        // Parent PPtrs are authoritative for this edge. If an export omitted
+        // m_Children entirely, derive the reverse edge instead of losing a
+        // uniquely resolved relationship.
+        if !game_objects[parent_index]["transform"]["children"].is_array() {
+            game_objects[parent_index]["transform"]["children"] = serde_json::json!([]);
+        }
+        if let Some(children) = game_objects[parent_index]["transform"]["children"].as_array_mut() {
+            if !children.iter().any(|entry| {
+                entry["path_id"].as_i64() == Some(child_id)
+                    && entry["file_path"].as_str().is_some_and(|file| {
+                        key(file, child_id).0 == child_key.0
+                    })
+            }) {
+                children.push(serde_json::json!({"file_path": child_file, "path_id": child_id}));
+            }
+        }
+    }
+
     serde_json::json!({
         "reconciled": true,
         "scene_transform_count": owners.len(),
+        "unique_transform_owner_count": unique_owners.len(),
+        "ambiguous_transform_owner_count": ambiguous_owners.len(),
         "parent_child_links_rebuilt": links.len(),
+        "stale_child_edges_removed": stale_child_edges_removed,
+        "cyclic_transform_count": cyclic_transforms.len(),
         "warnings": warnings
     })
 }
@@ -2356,6 +4223,1643 @@ fn build_unity_gltf_skin_for_renderer(
     })
 }
 
+/// Report conservative candidates for PrefabInstances serialized inside a source
+/// Prefab asset. File membership alone does not prove which root Prefab owns them,
+/// so candidates remain explicitly unverified until a source-root mapping is available.
+fn build_unity_nested_prefab_candidates(
+    prefab: &reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+) -> Vec<serde_json::Value> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let normalize = |path: &str| {
+        path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase()
+    };
+    let Some(source) = prefab.source_prefab.as_ref() else { return Vec::new() };
+    let source_file = normalize(&source.file_path);
+    let root_key = (source_file.clone(), source.path_id);
+
+    // Keep ownership conservative: a Transform must have exactly one owner,
+    // and that owner must reach the source Prefab root through GameObject parents.
+    let mut objects_by_key = BTreeMap::new();
+    let mut transform_owners = BTreeMap::<(String, i64), Vec<(String, i64)>>::new();
+    for object in game_objects.iter().filter(|object| normalize(&object.file_path) == source_file) {
+        let object_key = (normalize(&object.file_path), object.path_id);
+        objects_by_key.entry(object_key.clone()).or_insert(object);
+        if let Some(transform) = object.transform.as_ref() {
+            transform_owners.entry((normalize(&transform.file_path), transform.path_id))
+                .or_default().push(object_key);
+        }
+    }
+
+    let resolve_owner_path = |parent_transform: &reconstruction_analysis::UnityAssetObjectReference|
+        -> Option<Vec<serde_json::Value>> {
+        let parent_key = (normalize(&parent_transform.file_path), parent_transform.path_id);
+        let owners = transform_owners.get(&parent_key)?;
+        if owners.len() != 1 { return None; }
+        let mut cursor = owners[0].clone();
+        let mut visited = BTreeSet::new();
+        let mut path = Vec::new();
+        loop {
+            if !visited.insert(cursor.clone()) { return None; }
+            let object = objects_by_key.get(&cursor)?;
+            path.push(serde_json::json!({
+                "file_path": object.file_path,
+                "path_id": object.path_id,
+                "name": object.name
+            }));
+            if cursor == root_key {
+                path.reverse();
+                return Some(path);
+            }
+            let parent = object.parent.as_ref()?;
+            cursor = (normalize(&parent.file_path), parent.path_id);
+        }
+    };
+
+    let mut seen = BTreeSet::new();
+    all_prefabs.iter()
+        .filter(|candidate| {
+            !(candidate.path_id == prefab.path_id
+                && normalize(&candidate.file_path) == normalize(&prefab.file_path))
+                && normalize(&candidate.file_path) == source_file
+        })
+        .filter(|candidate| seen.insert((normalize(&candidate.file_path), candidate.path_id)))
+        .map(|candidate| {
+            let ownership_path = candidate.transform_parent.as_ref().and_then(resolve_owner_path);
+            let ownership_verified = ownership_path.is_some();
+            serde_json::json!({
+                "prefab_instance": {"file_path": &candidate.file_path, "path_id": candidate.path_id},
+                "source_prefab": &candidate.source_prefab,
+                "transform_parent": &candidate.transform_parent,
+                "relationship": if ownership_verified {
+                    "nested_under_source_prefab_hierarchy"
+                } else {
+                    "same_source_asset_file_candidate"
+                },
+                "ownership_verified": ownership_verified,
+                "ownership_path": ownership_path.unwrap_or_default(),
+                "materialized": false,
+                "reason": if ownership_verified {
+                    "The parent Transform resolves uniquely through the source Prefab GameObject hierarchy"
+                } else {
+                    "The candidate is in the source asset file, but its parent Transform cannot be proven to belong to the source Prefab root hierarchy"
+                }
+            })
+        })
+        .collect()
+}
+
+/// Find the unique ownership chain from a nested PrefabInstance back to the
+/// scene Prefab. Each parent hop is proven against that parent's source-root hierarchy.
+fn find_unity_nested_prefab_parent_chain<'a>(
+    root: &'a reconstruction_analysis::UnityPrefabInstanceNode,
+    nested: &'a reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &'a [reconstruction_analysis::UnityPrefabInstanceNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+) -> Option<Vec<&'a reconstruction_analysis::UnityPrefabInstanceNode>> {
+    use std::collections::BTreeSet;
+
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let same_instance = |left: &reconstruction_analysis::UnityPrefabInstanceNode,
+                         right: &reconstruction_analysis::UnityPrefabInstanceNode| {
+        left.path_id == right.path_id && normalize(&left.file_path) == normalize(&right.file_path)
+    };
+    let mut chain = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut current = nested;
+
+    while !same_instance(current, root) {
+        let current_key = (normalize(&current.file_path), current.path_id);
+        if !visited.insert(current_key) { return None; }
+
+        let mut parents = Vec::new();
+        for possible_parent in all_prefabs {
+            if same_instance(possible_parent, current) { continue; }
+            let Some(source) = possible_parent.source_prefab.as_ref() else { continue };
+            if normalize(&source.file_path) != normalize(&current.file_path) { continue; }
+            let owns_current = build_unity_nested_prefab_candidates(
+                possible_parent, all_prefabs, game_objects
+            ).iter().any(|candidate| {
+                candidate["ownership_verified"] == true
+                    && candidate["prefab_instance"]["path_id"].as_i64() == Some(current.path_id)
+                    && candidate["prefab_instance"]["file_path"].as_str()
+                        .is_some_and(|path| normalize(path) == normalize(&current.file_path))
+            });
+            if owns_current { parents.push(possible_parent); }
+        }
+
+        if parents.len() != 1 { return None; }
+        let parent = parents[0];
+        chain.push(parent);
+        if same_instance(parent, root) { return Some(chain); }
+        current = parent;
+    }
+    Some(chain)
+}
+
+/// Compose every hop from a nested PrefabInstance through all owning Prefabs
+/// until the concrete scene instance. Any missing or ambiguous hop blocks materialization.
+fn compose_unity_recursive_nested_prefab_mappings(
+    root: &reconstruction_analysis::UnityPrefabInstanceNode,
+    nested: &reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+    mappings: &[reconstruction_analysis::UnityPrefabObjectMapping],
+) -> serde_json::Value {
+    use std::collections::BTreeMap;
+
+    let Some(chain) = find_unity_nested_prefab_parent_chain(
+        root, nested, all_prefabs, game_objects
+    ) else {
+        return serde_json::json!({
+            "format":"unity-nested-prefab-recursive-mapping-v1",
+            "mapping_count":0,"composed_count":0,"unresolved_count":1,
+            "fully_composed":false,"mappings":[],
+            "unresolved_mappings":[{
+                "reason":"nested Prefab ownership chain to the scene Prefab root is missing, ambiguous, or cyclic"
+            }],
+            "materialized":false
+        });
+    };
+    let Some(immediate_parent) = chain.first() else {
+        return serde_json::json!({
+            "format":"unity-nested-prefab-recursive-mapping-v1",
+            "mapping_count":0,"composed_count":0,"unresolved_count":1,
+            "fully_composed":false,"mappings":[],
+            "unresolved_mappings":[{"reason":"nested Prefab has no owning parent instance"}],
+            "materialized":false
+        });
+    };
+
+    let mut result = compose_unity_nested_prefab_mappings(immediate_parent, nested, mappings);
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let key = |reference: &serde_json::Value| -> Option<(String, i64)> {
+        Some((normalize(reference["file_path"].as_str()?), reference["path_id"].as_i64()?))
+    };
+    let mut unresolved = result["unresolved_mappings"].as_array().cloned().unwrap_or_default();
+    let mut composed = result["mappings"].as_array().cloned().unwrap_or_default();
+
+    // The first composition has already crossed the immediate parent. Walk
+    // remaining ancestors, mapping each intermediate object to its next owner.
+    for ancestor in chain.iter().skip(1) {
+        let ancestor_key = (
+            normalize(&ancestor.file_path),
+            ancestor.path_id
+        );
+        let mut by_source = BTreeMap::<(String, i64), Vec<&reconstruction_analysis::UnityPrefabObjectMapping>>::new();
+        for mapping in mappings.iter().filter(|mapping| {
+            normalize(&mapping.prefab_instance.file_path) == ancestor_key.0
+                && mapping.prefab_instance.path_id == ancestor_key.1
+        }) {
+            by_source.entry((
+                normalize(&mapping.source_object.file_path),
+                mapping.source_object.path_id
+            )).or_default().push(mapping);
+        }
+
+        for entry in &mut composed {
+            let Some(current_key) = key(&entry["instance_object"]) else {
+                unresolved.push(serde_json::json!({
+                    "source_object":entry["source_object"],
+                    "reason":"intermediate composed object reference is invalid"
+                }));
+                entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
+                continue;
+            };
+            match by_source.get(&current_key).map(Vec::as_slice) {
+                Some([mapping]) => {
+                    entry["instance_object"] = serde_json::json!({
+                        "file_path":mapping.instance_object.file_path,
+                        "path_id":mapping.instance_object.path_id
+                    });
+                    entry["class_id"] = serde_json::json!(
+                        entry["class_id"].as_i64().or(mapping.class_id.map(i64::from))
+                    );
+                }
+                Some(_) => {
+                    unresolved.push(serde_json::json!({
+                        "source_object":entry["source_object"],
+                        "intermediate_instance_object":entry["instance_object"],
+                        "reason":"ancestor mapping is ambiguous"
+                    }));
+                    entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
+                }                None => {
+                    unresolved.push(serde_json::json!({
+                        "source_object":entry["source_object"],                        "intermediate_instance_object":entry["instance_object"],
+                        "reason":"ancestor mapping is missing"
+                    }));                    entry["recursive_mapping_valid"] = serde_json::Value::Bool(false);
+                }
+            }        }
+    }
+
+    let mapping_count = result["mapping_count"].as_u64().unwrap_or_default();
+    let valid_count = composed.iter().filter(|entry| entry["recursive_mapping_valid"] != false).count();
+    let chain_depth = chain.len();
+    result["format"] = serde_json::json!("unity-nested-prefab-recursive-mapping-v1");
+    result["composed_count"] = serde_json::json!(valid_count);
+    result["unresolved_count"] = serde_json::json!(unresolved.len());
+    result["fully_composed"] = serde_json::json!(
+        mapping_count > 0 && unresolved.is_empty() && valid_count == composed.len()
+    );
+    result["chain_depth"] = serde_json::json!(chain_depth);
+    result["parent_chain"] = serde_json::Value::Array(chain.iter().map(|parent| {
+        serde_json::json!({"file_path":parent.file_path,"path_id":parent.path_id})
+    }).collect());
+    result["mappings"] = serde_json::Value::Array(composed);
+    result["unresolved_mappings"] = serde_json::Value::Array(unresolved);
+    result
+}
+
+/// Discover every descendant PrefabInstance below a scene Prefab in deterministic
+/// breadth-first order. A node is expanded only after its ownership is proven.
+fn build_unity_recursive_nested_prefab_candidates(
+    root: &reconstruction_analysis::UnityPrefabInstanceNode,
+    all_prefabs: &[reconstruction_analysis::UnityPrefabInstanceNode],
+    game_objects: &[reconstruction_analysis::UnityGameObjectHierarchyNode],
+) -> Vec<serde_json::Value> {
+    use std::collections::BTreeSet;
+
+    let normalize = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let instance_key = |prefab: &reconstruction_analysis::UnityPrefabInstanceNode| {
+        (normalize(&prefab.file_path), prefab.path_id)
+    };
+    let mut queue = vec![(root, 1usize)];
+    let mut visited = BTreeSet::from([instance_key(root)]);
+    let mut candidates_out = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < queue.len() {
+        let (parent, depth) = queue[cursor];
+        cursor += 1;
+        for mut candidate in build_unity_nested_prefab_candidates(parent, all_prefabs, game_objects) {
+            candidate["parent_prefab_instance"] = serde_json::json!({
+                "file_path":parent.file_path,"path_id":parent.path_id
+            });
+            candidate["nesting_depth"] = serde_json::json!(depth);
+            if candidate["ownership_verified"] == true {
+                if let (Some(file_path), Some(path_id)) = (
+                    candidate["prefab_instance"]["file_path"].as_str(),
+                    candidate["prefab_instance"]["path_id"].as_i64()
+                ) {
+                    if let Some(child) = all_prefabs.iter().find(|prefab| {
+                        prefab.path_id == path_id && normalize(&prefab.file_path) == normalize(file_path)
+                    }) {
+                        if visited.insert(instance_key(child)) {
+                            queue.push((child, depth + 1));
+                        } else {
+                            candidate["ownership_verified"] = serde_json::Value::Bool(false);
+                            candidate["reason"] = serde_json::json!(
+                                "nested Prefab ownership traversal encountered a cycle or duplicate instance"
+                            );
+                        }
+                    } else {
+                        candidate["ownership_verified"] = serde_json::Value::Bool(false);
+                        candidate["reason"] = serde_json::json!(
+                            "nested PrefabInstance is absent from the indexed asset graph"
+                        );
+                    }
+                }
+            }
+            candidates_out.push(candidate);
+        }
+    }
+    candidates_out
+}
+
+/// Compose a nested Prefab's source-to-instance mappings through its owning Prefab.
+/// The nested instance lives inside the parent source asset; the parent instance maps
+/// that intermediate object into the concrete scene instance. Every hop must be unique.
+fn compose_unity_nested_prefab_mappings(
+    parent: &reconstruction_analysis::UnityPrefabInstanceNode,
+    nested: &reconstruction_analysis::UnityPrefabInstanceNode,
+    mappings: &[reconstruction_analysis::UnityPrefabObjectMapping],
+) -> serde_json::Value {
+    use std::collections::BTreeMap;
+
+    let key = |reference: &reconstruction_analysis::UnityAssetObjectReference| {
+        (reference.file_path.replace('\\', "/").to_ascii_lowercase(), reference.path_id)
+    };
+    let same_instance = |left: &reconstruction_analysis::UnityAssetObjectReference,
+                         right: &reconstruction_analysis::UnityAssetObjectReference| {
+        key(left) == key(right)
+    };
+    let parent_ref = reconstruction_analysis::UnityAssetObjectReference {
+        file_path: parent.file_path.clone(),
+        path_id: parent.path_id,
+    };
+    let nested_ref = reconstruction_analysis::UnityAssetObjectReference {
+        file_path: nested.file_path.clone(),
+        path_id: nested.path_id,
+    };
+
+    let mut parent_by_source = BTreeMap::<(String, i64), Vec<&reconstruction_analysis::UnityPrefabObjectMapping>>::new();
+    for mapping in mappings.iter().filter(|mapping| same_instance(&mapping.prefab_instance, &parent_ref)) {
+        parent_by_source.entry(key(&mapping.source_object)).or_default().push(mapping);
+    }
+
+    let mut composed = Vec::new();
+    let mut unresolved = Vec::new();
+    for nested_mapping in mappings.iter().filter(|mapping| same_instance(&mapping.prefab_instance, &nested_ref)) {
+        match parent_by_source.get(&key(&nested_mapping.instance_object)).map(Vec::as_slice) {
+            Some([parent_mapping]) => composed.push(serde_json::json!({
+                "source_object": nested_mapping.source_object,
+                "intermediate_instance_object": nested_mapping.instance_object,
+                "instance_object": parent_mapping.instance_object,
+                "class_id": nested_mapping.class_id.or(parent_mapping.class_id),
+                "nested_prefab_instance": nested_ref,
+                "parent_prefab_instance": parent_ref
+            })),
+            Some(_) => unresolved.push(serde_json::json!({
+                "source_object": nested_mapping.source_object,
+                "intermediate_instance_object": nested_mapping.instance_object,
+                "reason": "intermediate source object maps to multiple parent instance objects"
+            })),
+            None => unresolved.push(serde_json::json!({
+                "source_object": nested_mapping.source_object,
+                "intermediate_instance_object": nested_mapping.instance_object,
+                "reason": "intermediate source object has no mapping in the parent Prefab instance"
+            })),
+        }
+    }
+
+    let mut unresolved_operation_mappings = Vec::new();
+    let mut operation_mapping_count = 0usize;
+    for reference in nested.added_game_objects.iter().chain(nested.added_components.iter()) {
+        match parent_by_source.get(&key(reference)).map(Vec::as_slice) {
+            Some([parent_mapping]) => {
+                operation_mapping_count += 1;
+                composed.push(serde_json::json!({
+                    "source_object": reference,
+                    "intermediate_instance_object": reference,
+                    "instance_object": parent_mapping.instance_object,
+                    "class_id": parent_mapping.class_id,
+                    "nested_prefab_instance": nested_ref,
+                    "parent_prefab_instance": parent_ref,
+                    "mapping_kind": "nested_added_operation"
+                }));
+            }
+            Some(_) => unresolved_operation_mappings.push(serde_json::json!({
+                "target": reference,
+                "reason": "added nested object maps to multiple parent instance objects"
+            })),
+            None => unresolved_operation_mappings.push(serde_json::json!({
+                "target": reference,
+                "reason": "added nested object has no unique parent instance mapping"
+            })),
+        }
+    }
+
+    let mapping_count = mappings.iter().filter(|mapping| same_instance(&mapping.prefab_instance, &nested_ref)).count();
+    let composed_count = composed.len();
+    serde_json::json!({
+        "format": "unity-nested-prefab-composed-mapping-v1",
+        "mapping_count": mapping_count,
+        "composed_count": composed_count,
+        "unresolved_count": unresolved.len(),
+        "operation_mapping_count": operation_mapping_count,
+        "unresolved_operation_mapping_count": unresolved_operation_mappings.len(),
+        "fully_composed": mapping_count > 0 && unresolved.is_empty()
+            && composed_count >= mapping_count,
+        "mappings": composed,
+        "unresolved_mappings": unresolved,
+        "unresolved_operation_mappings": unresolved_operation_mappings,
+        "materialized": false
+    })
+}
+
+/// Apply scalar overrides from a nested Prefab snapshot to its uniquely composed
+/// scene objects. PPtr rewrites and add/remove operations are deliberately kept
+/// unresolved until their targets can be mapped without crossing instance boundaries.
+fn materialize_unity_nested_prefab_overlays(
+    nested_export: &serde_json::Value,
+    composed_mapping: &serde_json::Value,
+    game_objects: &mut Vec<serde_json::Value>,
+) -> serde_json::Value {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let key = |reference: &serde_json::Value| -> Option<(String, i64)> {
+        Some((
+            reference["file_path"].as_str()?.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(),
+            reference["path_id"].as_i64()?,
+        ))
+    };
+    let scalar = |value: &serde_json::Value| -> Option<serde_json::Value> {
+        let object = value.as_object()?;
+        ["String", "Signed", "Unsigned", "Float", "Bool"]
+            .iter()
+            .find_map(|name| object.get(*name).cloned())
+    };
+    let mut intermediate_to_scene = BTreeMap::<(String, i64), (String, i64)>::new();
+    let mut duplicate_intermediates = BTreeSet::new();
+    let suppressed_intermediates = composed_mapping["suppressed_mappings"].as_array()
+        .into_iter().flatten()
+        .filter_map(|mapping| key(&mapping["intermediate_instance_object"]))
+        .collect::<BTreeSet<_>>();
+    let mut suppressed_operations = 0usize;
+    for mapping in composed_mapping["mappings"].as_array().into_iter().flatten() {
+        let (Some(intermediate), Some(scene)) = (
+            key(&mapping["intermediate_instance_object"]),
+            key(&mapping["instance_object"]),
+        ) else { continue };
+        if intermediate_to_scene.insert(intermediate.clone(), scene).is_some() {
+            duplicate_intermediates.insert(intermediate);
+        }
+    }
+
+    let mut source_to_intermediate = BTreeMap::<(String, i64), (String, i64)>::new();
+    let mut duplicate_sources = BTreeSet::new();
+    for entry in nested_export["instance_snapshot"]["objects"].as_array().into_iter().flatten() {
+        let (Some(source), Some(intermediate)) = (
+            key(&entry["source_object"]), key(&entry["instance_object"])
+        ) else { continue };
+        if source_to_intermediate.insert(source.clone(), intermediate).is_some() {
+            duplicate_sources.insert(source);
+        }
+    }
+    let mut applied_object_overrides = 0usize;
+    let mut applied_component_overrides = 0usize;
+    let mut unresolved_targets = Vec::new();
+    let mut unsupported_reference_overrides = 0usize;
+    let mut unsupported_operations = 0usize;
+
+    for entry in nested_export["instance_snapshot"]["objects"].as_array().into_iter().flatten() {
+        let Some(intermediate_key) = key(&entry["instance_object"]) else {
+            unresolved_targets.push(serde_json::json!({"entry": entry, "reason": "snapshot object has an invalid instance reference"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&intermediate_key) {
+            unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "reason": "intermediate object has multiple composed scene mappings"}));
+            continue;
+        }
+        if suppressed_intermediates.contains(&intermediate_key) {
+            suppressed_operations += 1;
+            continue;
+        }
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate_key) else {
+            unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "reason": "snapshot object has no composed scene mapping"}));
+            continue;
+        };
+        let matching_objects = game_objects.iter().enumerate().filter(|(_, object)| {
+            key(&serde_json::json!({"file_path": object["file_path"], "path_id": object["path_id"]})).as_ref() == Some(scene_key)
+        }).map(|(index, _)| index).collect::<Vec<_>>();
+        let class_id = entry["class_id"].as_i64().unwrap_or_default();
+
+        if class_id == 1 {
+            if matching_objects.len() != 1 {
+                unresolved_targets.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "scene_object": scene_key,
+                    "reason": if matching_objects.is_empty() { "composed GameObject is absent from the scene" } else { "composed GameObject has multiple scene owners" }
+                }));
+                continue;
+            }
+            let game_object = &mut game_objects[matching_objects[0]];
+            let applied = entry["object_overlay"]["applied_properties"].as_array().cloned().unwrap_or_default();
+            for property in applied {
+                let Some(path) = property["property_path"].as_str() else { continue };
+                let Some(value) = property.get("value").and_then(scalar) else {
+                    continue;
+                };
+                let field = match (path, value) {
+                    ("m_Name", value) if value.is_string() => Some(("name", value)),
+                    ("m_Layer", value) if value.is_i64() || value.is_u64() => Some(("layer", value)),
+                    ("m_TagString", value) if value.is_string() => Some(("tag", value)),
+                    ("m_IsActive", value) if value.is_boolean() => Some(("active", value)),
+                    _ => None,
+                };
+                if let Some((field, value)) = field {
+                    game_object[field] = value;
+                    applied_object_overrides += 1;
+                } else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "unsupported nested GameObject scalar override"}));
+                }
+            }
+        } else if class_id == 4 {
+            let owners = game_objects.iter_mut().filter(|object| {
+                key(&serde_json::json!({
+                    "file_path": object["transform"]["file_path"].as_str().unwrap_or(object["file_path"].as_str().unwrap_or("")),
+                    "path_id": object["transform"]["path_id"]
+                })).as_ref() == Some(scene_key)
+            }).collect::<Vec<_>>();
+            if owners.len() != 1 {
+                unresolved_targets.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "scene_transform": scene_key,
+                    "reason": if owners.is_empty() { "composed Transform has no scene GameObject owner" } else { "composed Transform has multiple scene GameObject owners" }
+                }));
+                continue;
+            }
+            let owner = owners.into_iter().next().unwrap();
+            let applied = entry["object_overlay"]["applied_properties"].as_array().cloned().unwrap_or_default();
+            for property in applied {
+                let Some(path) = property["property_path"].as_str() else { continue };
+                let Some(value) = property.get("value").and_then(scalar) else {
+                    continue;
+                };
+                let Some((field, axis)) = path.split_once('.') else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "unsupported nested Transform property path"}));
+                    continue;
+                };
+                let (json_field, index) = match (field, axis) {
+                    ("m_LocalPosition", "x") => ("local_position", 0),
+                    ("m_LocalPosition", "y") => ("local_position", 1),
+                    ("m_LocalPosition", "z") => ("local_position", 2),
+                    ("m_LocalScale", "x") => ("local_scale", 0),
+                    ("m_LocalScale", "y") => ("local_scale", 1),
+                    ("m_LocalScale", "z") => ("local_scale", 2),
+                    ("m_LocalRotation", "x") => ("local_rotation", 0),
+                    ("m_LocalRotation", "y") => ("local_rotation", 1),
+                    ("m_LocalRotation", "z") => ("local_rotation", 2),
+                    ("m_LocalRotation", "w") => ("local_rotation", 3),
+                    _ => {
+                        unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "unsupported nested Transform scalar override"}));
+                        continue;
+                    }
+                };
+                let Some(number) = value.as_f64() else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "nested Transform override is not numeric"}));
+                    continue;
+                };
+                if let Some(slot) = owner["transform"][json_field].as_array_mut().and_then(|values| values.get_mut(index)) {
+                    *slot = serde_json::json!(number);
+                    applied_object_overrides += 1;
+                } else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "scene Transform component is missing the target channel"}));
+                }
+            }
+        } else {
+            let mut matching_components = Vec::new();
+            for (owner_index, object) in game_objects.iter().enumerate() {
+                for (component_index, component) in object["components"].as_array().into_iter().flatten().enumerate() {
+                    if key(&serde_json::json!({"file_path": component["file_path"], "path_id": component["path_id"]})).as_ref() == Some(scene_key) {
+                        matching_components.push((owner_index, component_index));
+                    }
+                }
+            }
+            if matching_components.len() != 1 {
+                unresolved_targets.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "scene_component": scene_key,
+                    "reason": if matching_components.is_empty() { "composed component is absent from the scene" } else { "composed component appears more than once in the scene" }
+                }));
+                continue;
+            }
+            let (owner_index, component_index) = matching_components[0];
+            let applied = entry["component_overlay"]["applied_properties"].as_array().cloned().unwrap_or_default();
+            let component = &mut game_objects[owner_index]["components"][component_index];
+            for property in applied {
+                let Some(path) = property["property_path"].as_str() else { continue };
+                let Some(value) = property.get("value").and_then(scalar) else {
+                    continue;
+                };
+                if let Some(properties) = component["properties"].as_array_mut() {
+                    let encoded_value = property["value"].clone();
+                    if let Some(existing) = properties.iter_mut().find(|value| value["property_path"].as_str() == Some(path)) {
+                        existing["value"] = encoded_value.clone();
+                    } else {
+                        properties.push(serde_json::json!({"property_path": path, "value": encoded_value}));
+                    }
+                    if path == "m_Enabled" {
+                        if let Some(enabled) = value.as_bool() { component["enabled"] = serde_json::json!(enabled); }
+                    }
+                    applied_component_overrides += 1;
+                } else {
+                    unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "property_path": path, "reason": "scene component has no decoded property array"}));
+                }
+            }
+        }
+    }
+
+    // Remap nested PPtrs through the child source -> intermediate -> scene
+    // chain. References outside the nested source graph are intentionally retained.
+    let mut applied_reference_overrides = 0usize;
+    let mut unresolved_reference_overrides = Vec::new();
+    for entry in nested_export["instance_snapshot"]["objects"].as_array().into_iter().flatten() {
+        let Some(intermediate_key) = key(&entry["instance_object"]) else { continue };
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate_key) else { continue };
+        let class_id = entry["class_id"].as_i64().unwrap_or_default();
+        let properties = if class_id == 1 || class_id == 4 {
+            entry["object_overlay"]["applied_properties"].as_array()
+        } else {
+            entry["component_overlay"]["applied_properties"].as_array()
+        };
+        let Some(properties) = properties else { continue };
+        for property in properties {
+            let Some(reference) = property.get("object_reference") else { continue };
+            let Some(source_target) = key(reference) else {
+                unresolved_reference_overrides.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "property_path": property["property_path"],
+                    "reason": "nested PPtr has an invalid target reference"
+                }));
+                continue;
+            };
+            let intermediate_target = if intermediate_to_scene.contains_key(&source_target) {
+                Some(source_target.clone())
+            } else if duplicate_sources.contains(&source_target) {
+                unresolved_reference_overrides.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "property_path": property["property_path"],
+                    "target": reference,
+                    "reason": "nested PPtr source target has multiple instance mappings"
+                }));
+                None
+            } else {
+                source_to_intermediate.get(&source_target).cloned()
+            };
+            let Some(intermediate_target) = intermediate_target else {
+                // A reference outside this nested Prefab is an asset dependency,
+                // not an object to clone into the scene.
+                continue;
+            };
+            let Some(scene_target) = intermediate_to_scene.get(&intermediate_target) else {
+                unresolved_reference_overrides.push(serde_json::json!({
+                    "instance_object": entry["instance_object"],
+                    "property_path": property["property_path"],
+                    "target": reference,
+                    "reason": "nested PPtr target has no composed scene mapping"
+                }));
+                continue;
+            };
+            let target_ref = serde_json::json!({
+                "file_path": scene_target.0,
+                "path_id": scene_target.1
+            });
+            let Some(path) = property["property_path"].as_str() else { continue };
+            if class_id == 1 {
+                let Some(owner_index) = game_objects.iter().position(|object| {
+                    key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(scene_key)
+                }) else {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"mapped GameObject disappeared before PPtr application"}));
+                    continue;
+                };
+                if let Some(index) = path.strip_prefix("m_Component.Array.data[").and_then(|v| v.split_once(']')).filter(|(_,suffix)| *suffix == ".component").and_then(|(v,_)| v.parse::<usize>().ok()) {
+                    if let Some(slot) = game_objects[owner_index]["components"].as_array_mut().and_then(|values| values.get_mut(index)) {
+                        *slot = target_ref;
+                        applied_reference_overrides += 1;
+                    } else {
+                        unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"GameObject component reference slot is absent"}));
+                    }
+                } else {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"unsupported nested GameObject PPtr property"}));
+                }
+            } else if class_id == 4 {
+                let owners = game_objects.iter_mut().filter(|object| {
+                    key(&serde_json::json!({
+                        "file_path":object["transform"]["file_path"].as_str().unwrap_or(object["file_path"].as_str().unwrap_or("")),
+                        "path_id":object["transform"]["path_id"]
+                    })).as_ref() == Some(scene_key)
+                }).collect::<Vec<_>>();
+                if owners.len() != 1 {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"mapped Transform does not have exactly one scene owner"}));
+                    continue;
+                }
+                let owner = owners.into_iter().next().unwrap();
+                if path == "m_Father" {
+                    owner["transform"]["parent"] = target_ref;
+                    applied_reference_overrides += 1;
+                } else if let Some(index) = path.strip_prefix("m_Children.Array.data[").and_then(|v| v.strip_suffix(']')).and_then(|v| v.parse::<usize>().ok()) {
+                    if let Some(slot) = owner["transform"]["children"].as_array_mut().and_then(|values| values.get_mut(index)) {
+                        *slot = target_ref;
+                        applied_reference_overrides += 1;
+                    } else {
+                        unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"Transform child reference slot is absent"}));
+                    }
+                } else {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"unsupported nested Transform PPtr property"}));
+                }
+            } else {
+                let matches = game_objects.iter_mut().flat_map(|object| object["components"].as_array_mut().into_iter().flatten())
+                    .filter(|component| key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(scene_key))
+                    .collect::<Vec<_>>();
+                if matches.len() != 1 {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"mapped component does not occur exactly once in the scene"}));
+                    continue;
+                }
+                let component = matches.into_iter().next().unwrap();
+                if let Some(edge) = component["references"].as_array_mut().and_then(|values| values.iter_mut().find(|edge| edge["property_path"].as_str() == Some(path))) {
+                    edge["target_file_path"] = serde_json::json!(scene_target.0);
+                    edge["target_path_id"] = serde_json::json!(scene_target.1);
+                    edge["target_resolved"] = serde_json::json!(true);
+                    applied_reference_overrides += 1;
+                } else {
+                    unresolved_reference_overrides.push(serde_json::json!({"instance_object":entry["instance_object"],"property_path":path,"reason":"component PPtr edge is absent from the scene copy"}));
+                }
+            }
+        }
+    }
+
+    // Remove only operations whose targets map uniquely into the scene.
+    // Removing a GameObject also removes its owned Transform/components and
+    // descendants, then prunes stale child references from surviving parents.
+    let mut removed_components_materialized = 0usize;
+    let mut removed_component_keys = BTreeSet::<(String, i64)>::new();
+    let mut removed_game_objects_materialized = 0usize;
+    let mut unresolved_operations = Vec::new();
+    let map_operation_target = |target: &serde_json::Value| -> Option<(String, i64)> {
+        let target_key = key(target)?;
+        if intermediate_to_scene.contains_key(&target_key) {
+            Some(target_key)
+        } else {
+            source_to_intermediate.get(&target_key).cloned()
+        }
+    };
+    let operation_is_suppressed = |target: &serde_json::Value| {
+        key(target).is_some_and(|target_key| {
+            suppressed_intermediates.contains(&target_key)
+                || source_to_intermediate.get(&target_key)
+                    .is_some_and(|intermediate| suppressed_intermediates.contains(intermediate))
+        })
+    };
+    let operations = &nested_export["instance_snapshot"];
+    for operation in operations["removed_components"].as_array().into_iter().flatten() {
+        if operation_is_suppressed(&operation["target"]) {
+            suppressed_operations += 1;
+            continue;
+        }
+        if operation["resolved"] != true {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":"source operation target was not resolved"}));
+            continue;
+        }
+        let Some(intermediate) = map_operation_target(&operation["target"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":"removed component has no composed scene mapping"}));
+            continue;
+        };
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate) else {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":"removed component mapping does not reach a scene object"}));
+            continue;
+        };
+        let mut matches = Vec::new();
+        for (owner_index, object) in game_objects.iter().enumerate() {
+            for (component_index, component) in object["components"].as_array().into_iter().flatten().enumerate() {
+                if key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(scene_key) {
+                    matches.push((owner_index, component_index));
+                }
+            }
+        }
+        if matches.len() != 1 {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":if matches.is_empty() {"mapped component is absent from scene"} else {"mapped component occurs more than once in scene"}}));
+            continue;
+        }
+        let (owner_index, component_index) = matches[0];
+        removed_component_keys.insert(scene_key.clone());
+        if let Some(components) = game_objects[owner_index]["components"].as_array_mut() {
+            components.remove(component_index);
+            removed_components_materialized += 1;
+        }
+    }
+
+    let mut removed_game_object_keys = BTreeSet::<(String, i64)>::new();
+    let mut removed_transform_keys = BTreeSet::<(String, i64)>::new();
+    for operation in operations["removed_game_objects"].as_array().into_iter().flatten() {
+        if operation_is_suppressed(&operation["target"]) {
+            suppressed_operations += 1;
+            continue;
+        }
+        if operation["resolved"] != true {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":"source operation target was not resolved"}));
+            continue;
+        }
+        let Some(intermediate) = map_operation_target(&operation["target"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":"removed GameObject has no composed scene mapping"}));
+            continue;
+        };
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate) else {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":"removed GameObject mapping does not reach a scene object"}));
+            continue;
+        };
+        let matches = game_objects.iter().filter(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(scene_key)
+        }).count();
+        if matches != 1 {
+            unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":if matches == 0 {"mapped GameObject is absent from scene"} else {"mapped GameObject occurs more than once in scene"}}));
+            continue;
+        }
+        removed_game_object_keys.insert(scene_key.clone());
+    }
+
+    for scene_key in removed_game_object_keys.clone() {
+        if let Some(object) = game_objects.iter().find(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(&scene_key)
+        }) {
+            if let Some(transform_key) = key(&object["transform"]) {
+                removed_transform_keys.insert(transform_key);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for object in game_objects.iter() {
+            let Some(object_key) = key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})) else { continue };
+            if removed_game_object_keys.contains(&object_key) { continue; }
+            let parent = key(&object["transform"]["parent"]);
+            if parent.as_ref().is_some_and(|parent_key| removed_transform_keys.contains(parent_key)) {
+                removed_game_object_keys.insert(object_key);
+                if let Some(transform_key) = key(&object["transform"]) {
+                    changed |= removed_transform_keys.insert(transform_key);
+                }
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    removed_game_objects_materialized = removed_game_object_keys.len();
+    if !removed_game_object_keys.is_empty() {
+        // Removing a GameObject also removes every component it owns. Track
+        // those component identities so surviving PPtrs cannot appear valid.
+        for object in game_objects.iter().filter(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]}))
+                .is_some_and(|object_key| removed_game_object_keys.contains(&object_key))
+        }) {
+            for component in object["components"].as_array().into_iter().flatten() {
+                if let Some(component_key) = key(component) {
+                    if removed_component_keys.insert(component_key) {
+                        removed_components_materialized += 1;
+                    }
+                }
+            }
+        }
+        for object in game_objects.iter_mut() {
+            if let Some(children) = object["transform"]["children"].as_array_mut() {
+                children.retain(|child| key(child).is_none_or(|child| !removed_transform_keys.contains(&child)));
+            }
+        }
+        game_objects.retain(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]}))
+                .is_none_or(|object_key| !removed_game_object_keys.contains(&object_key))
+        });
+
+    }
+
+    // Check dangling references independently of GameObject removal: removing
+    // a component alone must invalidate PPtrs from surviving components too.
+    // A surviving component may still point at an object removed by this
+    // operation (including one of its owned Transforms). Do not silently
+    // report a complete materialization while retaining a dangling PPtr.
+    for object in game_objects.iter_mut() {
+        let owner = serde_json::json!({
+            "file_path": object["file_path"],
+            "path_id": object["path_id"]
+        });
+        if let Some(components) = object["components"].as_array_mut() {
+            for component in components {
+                let component_reference = serde_json::json!({
+                    "file_path": component["file_path"],
+                    "path_id": component["path_id"]
+                });
+                if let Some(references) = component["references"].as_array_mut() {
+                    for edge in references {
+                        let target = key(&serde_json::json!({
+                            "file_path": edge["target_file_path"],
+                            "path_id": edge["target_path_id"]
+                        }));
+                        if target.as_ref().is_some_and(|target| {
+                            removed_game_object_keys.contains(target)
+                                || removed_transform_keys.contains(target)
+                                || removed_component_keys.contains(target)
+                        }) {
+                            edge["target_resolved"] = serde_json::Value::Bool(false);
+                            unresolved_operations.push(serde_json::json!({
+                                "operation": "remove_game_object",
+                                "owner": owner,
+                                "component": component_reference,
+                                "property_path": edge["property_path"],
+                                "removed_target": {
+                                    "file_path": edge["target_file_path"],
+                                    "path_id": edge["target_path_id"]
+                                },
+                                "reason": "surviving component still references a removed GameObject, Transform, or component"
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A composed mapping proves identity, not current existence: an earlier
+    // variant level may already have removed the mapped target. Added objects
+    // must not revive dangling internal PPtrs merely by carrying a valid map.
+    fn scene_contains_reference(
+        game_objects: &[serde_json::Value],
+        target: &(String, i64),
+    ) -> bool {
+        let reference_key = |reference: &serde_json::Value| -> Option<(String, i64)> {
+            Some((
+                reference["file_path"].as_str()?.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(),
+                reference["path_id"].as_i64()?,
+            ))
+        };
+        game_objects.iter().any(|object| {
+            reference_key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(target)
+                || reference_key(&object["transform"]).as_ref() == Some(target)
+                || object["components"].as_array().into_iter().flatten().any(|component| {
+                    reference_key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(target)
+                })
+        })
+    }
+
+    // Added GameObjects can reference other objects added by the same prefab
+    // level. Pre-index their uniquely mapped identities so the result does not
+    // depend on the serialized operation order; existence is checked again
+    // after the full batch has been processed.
+    let pending_added_game_object_reference_keys = operations["added_game_objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|operation| operation["resolved"] == true)
+        .flat_map(|operation| {
+            let mut mapped_keys = Vec::new();
+            let mut add_mapped_key = |reference: &serde_json::Value| {
+                let Some(intermediate) = key(reference) else {
+                    return;
+                };
+                if duplicate_intermediates.contains(&intermediate) {
+                    return;
+                }
+                if let Some(scene_key) = intermediate_to_scene.get(&intermediate) {
+                    mapped_keys.push(scene_key.clone());
+                }
+            };
+            add_mapped_key(&operation["target"]);
+            add_mapped_key(&operation["game_object"]["transform"]);
+            for component in operation["game_object"]["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                add_mapped_key(component);
+            }
+            mapped_keys
+        })
+        .collect::<BTreeSet<_>>();
+
+    let mut added_game_objects_materialized = 0usize;
+    let mut added_components_materialized = 0usize;
+    for operation in operations["added_game_objects"].as_array().into_iter().flatten() {
+        if operation_is_suppressed(&operation["target"]) {
+            suppressed_operations += 1;
+            continue;
+        }
+        if operation["resolved"] != true {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"source added GameObject is unresolved"}));
+            continue;
+        }
+        let Some(intermediate) = map_operation_target(&operation["target"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has no composed scene mapping"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&intermediate) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has an ambiguous scene mapping"}));
+            continue;
+        }
+        let Some(scene_key) = intermediate_to_scene.get(&intermediate).cloned() else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject mapping does not reach a scene object"}));
+            continue;
+        };
+        let existing = game_objects.iter().filter(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(&scene_key)
+        }).count();
+        if existing == 1 {
+            added_game_objects_materialized += 1;
+            continue;
+        }
+        if existing > 1 {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"mapped added GameObject already occurs more than once in scene"}));
+            continue;
+        }
+        if removed_game_object_keys.contains(&scene_key) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject conflicts with a removal of the same scene object"}));
+            continue;
+        }
+        let source = &operation["game_object"];
+        let Some(source_transform) = key(&source["transform"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has no valid Transform reference"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&source_transform) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject Transform mapping is ambiguous"}));
+            continue;
+        }
+        let Some(scene_transform) = intermediate_to_scene.get(&source_transform) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject Transform has no composed scene mapping"}));
+            continue;
+        };
+        if removed_transform_keys.contains(scene_transform) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject Transform was removed by another operation"}));
+            continue;
+        }
+        let source_file = operation["target"]["file_path"].as_str().unwrap_or_default()
+            .replace('\\', "/").to_ascii_lowercase();
+        let remap_reference = |reference: &serde_json::Value| -> Option<serde_json::Value> {
+            if reference.is_null() { return Some(serde_json::Value::Null); }
+            let target = key(reference)?;
+            if duplicate_intermediates.contains(&target) { return None; }
+            if let Some(mapped) = intermediate_to_scene.get(&target) {
+                return Some(serde_json::json!({"file_path":mapped.0,"path_id":mapped.1}));
+            }
+            if target.0 == source_file { None } else { Some(reference.clone()) }
+        };
+        let parent = match remap_reference(&source["parent"]) {
+            Some(value) => value,
+            None => {
+                unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject parent has no unique scene mapping"}));
+                continue;
+            }
+        };
+        if let Some(parent_key) = key(&parent) {
+            if removed_transform_keys.contains(&parent_key) {
+                unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"parent":parent,"reason":"added GameObject parent was removed by another operation"}));
+                continue;
+            }
+            // A previous variant level may already have removed this parent.
+            // Per-call removal sets are local, so also verify mapped scene parents
+            // against the current scene state before creating a child beneath them.
+            if parent_key.0 == scene_key.0 {
+                let parent_owners = game_objects.iter().filter(|object| {
+                    key(&object["transform"]).as_ref() == Some(&parent_key)
+                }).count();
+                if parent_owners == 0
+                    && pending_added_game_object_reference_keys.contains(&parent_key)
+                {
+                    // The parent may be added later in this same operation
+                    // batch. Its existence is checked after all additions.
+                } else if parent_owners != 1 {
+                    unresolved_operations.push(serde_json::json!({
+                        "operation":"add_game_object",
+                        "target":operation["target"],
+                        "parent":parent,
+                        "reason":if parent_owners == 0 {
+                            "added GameObject parent is absent from the scene after earlier materialization"
+                        } else {
+                            "added GameObject parent has multiple scene Transform owners"
+                        }
+                    }));
+                    continue;
+                }
+            }
+        }
+        let mut children = Vec::new();
+        let mut children_valid = true;
+        for child in source["children"].as_array().into_iter().flatten() {
+            if let Some(value) = remap_reference(child) {
+                let Some(child_key) = key(&value) else {
+                    children_valid = false;
+                    break;
+                };
+                if removed_transform_keys.contains(&child_key) {
+                    children_valid = false;
+                    break;
+                }
+                if child_key.0 == scene_key.0 {
+                    let child_owners = game_objects.iter().filter(|object| {
+                        key(&object["transform"]).as_ref() == Some(&child_key)
+                    }).count();
+                    if child_owners == 0
+                        && !pending_added_game_object_reference_keys.contains(&child_key)
+                    {
+                        children_valid = false;
+                        break;
+                    }
+                    if child_owners > 1 {
+                        children_valid = false;
+                        break;
+                    }
+                }
+                children.push(value);
+            } else { children_valid = false; break; }
+        }
+        if !children_valid {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"one or more added GameObject child Transforms have no unique scene mapping"}));
+            continue;
+        }
+        let mut components = Vec::new();
+        let mut components_valid = true;
+        for source_component in source["components"].as_array().into_iter().flatten() {
+            let Some(component_key) = key(source_component) else { components_valid = false; break };
+            if duplicate_intermediates.contains(&component_key) {
+                components_valid = false;
+                break;
+            }
+            let Some(scene_component_key) = intermediate_to_scene.get(&component_key) else {
+                components_valid = false;
+                break;
+            };
+            let mut component = source_component.clone();
+            component["file_path"] = serde_json::json!(scene_component_key.0);
+            component["path_id"] = serde_json::json!(scene_component_key.1);
+            component["owner"] = serde_json::json!({"file_path":scene_key.0,"path_id":scene_key.1});
+            if let Some(references) = component["references"].as_array_mut() {
+                for edge in references {
+                    let target = serde_json::json!({
+                        "file_path":edge["target_file_path"],
+                        "path_id":edge["target_path_id"]
+                    });
+                    if let Some(mapped) = remap_reference(&target) {
+                        if !mapped.is_null() {
+                            if let Some(mapped_key) = key(&mapped) {
+                                if !scene_contains_reference(game_objects, &mapped_key)
+                                    && !pending_added_game_object_reference_keys.contains(&mapped_key)
+                                {
+                                    components_valid = false;
+                                    break;
+                                }
+                            } else {
+                                components_valid = false;
+                                break;
+                            }
+                            edge["target_file_path"] = mapped["file_path"].clone();
+                            edge["target_path_id"] = mapped["path_id"].clone();
+                            edge["target_resolved"] = serde_json::json!(true);
+                        }
+                    } else {
+                        components_valid = false;
+                        break;
+                    }
+                }
+            }
+            if !components_valid { break; }
+            components.push(component);
+        }
+        if !components_valid {
+            unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"added GameObject has a component or component reference without a unique scene mapping"}));
+            continue;
+        }
+        game_objects.push(serde_json::json!({
+            "file_path":scene_key.0,
+            "path_id":scene_key.1,
+            "name":source["name"],
+            "active":source["active"],
+            "layer":source["layer"],
+            "tag":source["tag"],
+            "transform":{
+                "file_path":scene_transform.0,
+                "path_id":scene_transform.1,
+                "local_position":source["local_position"],
+                "local_rotation":source["local_rotation"],
+                "local_scale":source["local_scale"],
+                "parent":parent,
+                "children":children
+            },
+            "components":components,
+            "mesh_links":[],
+            "material_slots":[],
+            "skinning":[]
+        }));
+        added_game_objects_materialized += 1;
+    }
+
+    // Resolve deferred intra-batch references only after every added
+    // GameObject had a chance to materialize. A mapped identity alone is not
+    // enough: if its owner failed to materialize, keep the PPtr explicitly
+    // unresolved and report the incomplete operation.
+    let materialized_scene_reference_keys = game_objects
+        .iter()
+        .flat_map(|object| {
+            let game_object = key(&serde_json::json!({
+                "file_path": object["file_path"],
+                "path_id": object["path_id"]
+            }));
+            let transform = key(&object["transform"]);
+            let components = object["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|component| key(component))
+                .collect::<Vec<_>>();
+            game_object.into_iter().chain(transform).chain(components)
+        })
+        .collect::<BTreeSet<_>>();
+    let materialized_transform_owner_counts = game_objects
+        .iter()
+        .filter_map(|object| key(&object["transform"]))
+        .fold(BTreeMap::<(String, i64), usize>::new(), |mut counts, transform| {
+            *counts.entry(transform).or_default() += 1;
+            counts
+        });
+
+    for object in game_objects.iter_mut() {
+        let owner = serde_json::json!({
+            "file_path": object["file_path"],
+            "path_id": object["path_id"]
+        });
+        if let Some(components) = object["components"].as_array_mut() {
+            for component in components {
+                let component_identity = serde_json::json!({
+                    "file_path": component["file_path"],
+                    "path_id": component["path_id"]
+                });
+                if let Some(references) = component["references"].as_array_mut() {
+                    for edge in references {
+                        let target = key(&serde_json::json!({
+                            "file_path": edge["target_file_path"],
+                            "path_id": edge["target_path_id"]
+                        }));
+                        if let Some(target) = target.filter(|target| {
+                            pending_added_game_object_reference_keys.contains(target)
+                        }) {
+                            if !materialized_scene_reference_keys.contains(&target) {
+                                edge["target_resolved"] = serde_json::Value::Bool(false);
+                                unresolved_operations.push(serde_json::json!({
+                                    "operation": "add_game_object",
+                                    "owner": owner,
+                                    "component": component_identity,
+                                    "property_path": edge["property_path"],
+                                    "unresolved_target": {
+                                        "file_path": edge["target_file_path"],
+                                        "path_id": edge["target_path_id"]
+                                    },
+                                    "reason": "added GameObject reference targets another added object that did not materialize"
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Hierarchy edges are dependencies too: an added child may point to a
+    // Transform scheduled for addition later in this batch. Validate those
+    // deferred parent/child links after all GameObjects have been processed.
+    for object in game_objects.iter_mut() {
+        let owner = serde_json::json!({
+            "file_path": object["file_path"],
+            "path_id": object["path_id"]
+        });
+        if let Some(transform) = object.get_mut("transform") {
+            if let Some(parent_key) = key(&transform["parent"]).filter(|target| {
+                pending_added_game_object_reference_keys.contains(target)
+            }) {
+                let parent_owners = materialized_transform_owner_counts
+                    .get(&parent_key).copied().unwrap_or_default();
+                if parent_owners != 1 {
+                    transform["parent_resolved"] = serde_json::Value::Bool(false);
+                    unresolved_operations.push(serde_json::json!({
+                        "operation": "add_game_object",
+                        "owner": owner,
+                        "hierarchy_edge": "parent",
+                        "unresolved_target": {
+                            "file_path": parent_key.0,
+                            "path_id": parent_key.1
+                        },
+                        "reason": if parent_owners == 0 {
+                            "added GameObject hierarchy parent target did not materialize"
+                        } else {
+                            "added GameObject hierarchy parent has multiple scene owners"
+                        }
+                    }));
+                }
+            }
+            if let Some(children) = transform["children"].as_array_mut() {
+                for child in children {
+                    let Some(child_key) = key(child).filter(|target| {
+                        pending_added_game_object_reference_keys.contains(target)
+                    }) else { continue };
+                    let child_owners = materialized_transform_owner_counts
+                        .get(&child_key).copied().unwrap_or_default();
+                    if child_owners != 1 {
+                        child["target_resolved"] = serde_json::Value::Bool(false);
+                        unresolved_operations.push(serde_json::json!({
+                            "operation": "add_game_object",
+                            "owner": owner,
+                            "hierarchy_edge": "child",
+                            "unresolved_target": {
+                                "file_path": child_key.0,
+                                "path_id": child_key.1
+                            },
+                            "reason": if child_owners == 0 {
+                                "added GameObject hierarchy child target did not materialize"
+                            } else {
+                                "added GameObject hierarchy child has multiple scene owners"
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    // As with added GameObjects, components in one prefab operation batch
+    // may reference one another. Keep their mapped identities available during
+    // validation, then verify actual materialization after the whole batch.
+    let pending_added_component_keys = operations["added_components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|operation| {
+            let intermediate = map_operation_target(&operation["target"])?;
+            if duplicate_intermediates.contains(&intermediate) {
+                return None;
+            }
+            intermediate_to_scene.get(&intermediate).cloned()
+        })
+        .collect::<BTreeSet<_>>();
+
+    for operation in operations["added_components"].as_array().into_iter().flatten() {
+        if operation_is_suppressed(&operation["target"]) {
+            suppressed_operations += 1;
+            continue;
+        }
+        if operation["resolved"] != true {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"source added component is unresolved"}));
+            continue;
+        }
+        let Some(intermediate) = map_operation_target(&operation["target"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component has no composed scene mapping"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&intermediate) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component has an ambiguous scene mapping"}));
+            continue;
+        }
+        let Some(scene_component_key) = intermediate_to_scene.get(&intermediate).cloned() else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component mapping does not reach a scene object"}));
+            continue;
+        };
+        let existing = game_objects.iter().flat_map(|object| object["components"].as_array().into_iter().flatten())
+            .filter(|component| key(&serde_json::json!({"file_path":component["file_path"],"path_id":component["path_id"]})).as_ref() == Some(&scene_component_key))
+            .count();
+        if existing == 1 {
+            added_components_materialized += 1;
+            continue;
+        }
+        if existing > 1 {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"mapped added component already occurs more than once in scene"}));
+            continue;
+        }
+        if removed_component_keys.contains(&scene_component_key) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component conflicts with a removal of the same scene component"}));
+            continue;
+        }
+        let source = &operation["component"];
+        let Some(owner_intermediate) = key(&source["owner"]) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner reference is invalid"}));
+            continue;
+        };
+        if duplicate_intermediates.contains(&owner_intermediate) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner mapping is ambiguous"}));
+            continue;
+        }
+        let Some(owner_scene) = intermediate_to_scene.get(&owner_intermediate) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner has no composed scene mapping"}));
+            continue;
+        };
+        if removed_game_object_keys.contains(owner_scene) {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"owner":owner_scene,"reason":"added component owner was removed by another operation"}));
+            continue;
+        }
+        let Some(owner_index) = game_objects.iter().position(|object| {
+            key(&serde_json::json!({"file_path":object["file_path"],"path_id":object["path_id"]})).as_ref() == Some(owner_scene)
+        }) else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component owner is absent from scene"}));
+            continue;
+        };
+        let source_file = operation["target"]["file_path"].as_str().unwrap_or_default()
+            .replace('\\', "/").to_ascii_lowercase();
+        let mut component = source.clone();
+        component["file_path"] = serde_json::json!(scene_component_key.0);
+        component["path_id"] = serde_json::json!(scene_component_key.1);
+        component["owner"] = serde_json::json!({"file_path":owner_scene.0,"path_id":owner_scene.1});
+        let mut references_valid = true;
+        if let Some(references) = component["references"].as_array_mut() {
+            for edge in references {
+                let target = key(&serde_json::json!({"file_path":edge["target_file_path"],"path_id":edge["target_path_id"]}));
+                let Some(target) = target else { references_valid = false; break };
+                if duplicate_intermediates.contains(&target) { references_valid = false; break; }
+                if let Some(mapped) = intermediate_to_scene.get(&target) {
+                    if !scene_contains_reference(game_objects, mapped)
+                        && !pending_added_component_keys.contains(mapped)
+                    {
+                        references_valid = false;
+                        break;
+                    }
+                    edge["target_file_path"] = serde_json::json!(mapped.0);
+                    edge["target_path_id"] = serde_json::json!(mapped.1);
+                    edge["target_resolved"] = serde_json::json!(true);
+                } else if target.0 == source_file {
+                    references_valid = false;
+                    break;
+                }
+            }
+        }
+        if !references_valid {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"added component contains a reference without a unique scene mapping"}));
+            continue;
+        }
+        if let Some(components) = game_objects[owner_index]["components"].as_array_mut() {
+            components.push(component);
+            added_components_materialized += 1;
+        } else {
+            unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"scene owner has no component collection"}));
+        }
+    }
+
+    // A pending component identity is only a provisional dependency. Once
+    // the batch is complete, ensure every such target really exists; otherwise
+    // downgrade the surviving PPtr and keep the materialization incomplete.
+    let materialized_scene_reference_keys = game_objects
+        .iter()
+        .flat_map(|object| {
+            let game_object = key(&serde_json::json!({
+                "file_path": object["file_path"],
+                "path_id": object["path_id"]
+            }));
+            let transform = key(&object["transform"]);
+            let components = object["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|component| key(component))
+                .collect::<Vec<_>>();
+            game_object.into_iter().chain(transform).chain(components)
+        })
+        .collect::<BTreeSet<_>>();
+    for object in game_objects.iter_mut() {
+        let owner = serde_json::json!({
+            "file_path": object["file_path"],
+            "path_id": object["path_id"]
+        });
+        if let Some(components) = object["components"].as_array_mut() {
+            for component in components {
+                let component_identity = serde_json::json!({
+                    "file_path": component["file_path"],
+                    "path_id": component["path_id"]
+                });
+                if let Some(references) = component["references"].as_array_mut() {
+                    for edge in references {
+                        let target = key(&serde_json::json!({
+                            "file_path": edge["target_file_path"],
+                            "path_id": edge["target_path_id"]
+                        }));
+                        if let Some(target) = target.filter(|target| {
+                            pending_added_component_keys.contains(target)
+                        }) {
+                            if !materialized_scene_reference_keys.contains(&target) {
+                                edge["target_resolved"] = serde_json::Value::Bool(false);
+                                unresolved_operations.push(serde_json::json!({
+                                    "operation": "add_component",
+                                    "owner": owner,
+                                    "component": component_identity,
+                                    "property_path": edge["property_path"],
+                                    "unresolved_target": {
+                                        "file_path": edge["target_file_path"],
+                                        "path_id": edge["target_path_id"]
+                                    },
+                                    "reason": "added component reference targets another added component that did not materialize"
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsupported_operations += unresolved_operations.len();
+
+    let fully_materialized = unresolved_targets.is_empty()
+        && unsupported_reference_overrides == 0
+        && unresolved_reference_overrides.is_empty()
+        && unresolved_operations.is_empty();
+    let mut remaining_work = Vec::new();
+    if !unresolved_targets.is_empty() {
+        remaining_work.push("resolve missing or ambiguous object/component scene mappings");
+    }
+    if unsupported_reference_overrides > 0 || !unresolved_reference_overrides.is_empty() {
+        remaining_work.push("resolve unsupported or ambiguous PPtr overrides");
+    }
+    if !unresolved_operations.is_empty() {
+        remaining_work.push("resolve add/remove operations whose targets or owners are not uniquely mapped");
+    }
+
+    serde_json::json!({
+        "attempted": true,
+        "scalar_overlays_applied": applied_object_overrides + applied_component_overrides,
+        "object_and_transform_overlays_applied": applied_object_overrides,
+        "component_overlays_applied": applied_component_overrides,
+        "unresolved_target_count": unresolved_targets.len(),
+        "unresolved_targets": unresolved_targets,
+        "unsupported_reference_override_count": unsupported_reference_overrides,
+        "reference_overrides_applied": applied_reference_overrides,
+        "unresolved_reference_override_count": unresolved_reference_overrides.len(),
+        "unresolved_reference_overrides": unresolved_reference_overrides,
+        "suppressed_operations": suppressed_operations,
+        "removed_game_objects_materialized": removed_game_objects_materialized,
+        "removed_components_materialized": removed_components_materialized,
+        "added_game_objects_materialized": added_game_objects_materialized,
+        "added_components_materialized": added_components_materialized,
+        "unresolved_operation_count": unresolved_operations.len(),
+        "unresolved_operations": unresolved_operations,
+        "unmaterialized_add_remove_operation_count": unsupported_operations,
+        "scalar_overlays_materialized": unresolved_targets.is_empty(),
+        "reference_overrides_materialized": unsupported_reference_overrides == 0 && unresolved_reference_overrides.is_empty(),
+        "fully_materialized": fully_materialized,
+        "remaining_work": remaining_work
+    })
+}
+
+/// Reconnect Prefab-added GameObjects through Transform identities, not GameObject IDs.
+/// Unity PPtrs target the Transform component and may live in a different serialized file
+/// from the owning GameObject. The operation is idempotent and refuses ambiguous owners.
+fn reconnect_unity_added_game_object_parent_links(
+    game_objects: &mut [serde_json::Value],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let normalize = |path: &str| {
+        path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase()
+    };
+    let transform_key = |object: &serde_json::Value| -> Option<(String, i64)> {
+        Some((
+            normalize(
+                object["transform"]["file_path"].as_str()
+                    .or_else(|| object["file_path"].as_str())?
+            ),
+            object["transform"]["path_id"].as_i64()?,
+        ))
+    };
+    let reference_key = |reference: &serde_json::Value| -> Option<(String, i64)> {
+        Some((
+            normalize(reference["file_path"].as_str()?),
+            reference["path_id"].as_i64()?,
+        ))
+    };
+
+    let added_objects = game_objects.iter()
+        .filter(|object| object.get("prefab_instance_path_id").is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut roots = Vec::new();
+    let mut unresolved = Vec::new();
+
+    for added in added_objects {
+        let Some(file_path) = added["file_path"].as_str() else { continue };
+        let Some(path_id) = added["path_id"].as_i64() else { continue };
+        let Some((child_file, child_id)) = transform_key(&added) else {
+            unresolved.push(serde_json::json!({
+                "game_object":{"file_path":file_path,"path_id":path_id},
+                "reason":"added GameObject has no resolvable Transform identity"
+            }));
+            continue;
+        };
+        let child_transform = serde_json::json!({"file_path":child_file,"path_id":child_id});
+        let child_key = (normalize(&child_file), child_id);
+        let parent = &added["transform"]["parent"];
+        if parent.is_null() {
+            roots.push(serde_json::json!({
+                "file_path":file_path,
+                "path_id":path_id,
+                "transform_path_id":child_id,
+                "prefab_instance_path_id":added["prefab_instance_path_id"]
+            }));
+            continue;
+        }
+        let Some(parent_key) = reference_key(parent) else {
+            unresolved.push(serde_json::json!({
+                "game_object":{"file_path":file_path,"path_id":path_id},
+                "parent_transform":parent,
+                "reason":"added GameObject parent reference is malformed"
+            }));
+            continue;
+        };
+        let matches = game_objects.iter().enumerate()
+            .filter(|(_, candidate)| transform_key(candidate).as_ref() == Some(&parent_key))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            unresolved.push(serde_json::json!({
+                "game_object":{"file_path":file_path,"path_id":path_id},
+                "parent_transform":parent,
+                "reason":if matches.is_empty() {
+                    "parent Transform is not owned by an exported scene GameObject"
+                } else {
+                    "parent Transform has multiple exported GameObject owners"
+                }
+            }));
+            continue;
+        }
+
+        let parent_object = &mut game_objects[matches[0]];
+        let Some(children) = parent_object["transform"]["children"].as_array_mut() else {
+            unresolved.push(serde_json::json!({
+                "game_object":{"file_path":file_path,"path_id":path_id},
+                "parent_transform":parent,
+                "reason":"resolved parent GameObject has no exported child list"
+            }));
+            continue;
+        };
+        let already_linked = children.iter().any(|child| {
+            reference_key(child).as_ref() == Some(&child_key)
+        });
+        if !already_linked {
+            children.push(child_transform);
+        }
+    }
+
+    (roots, unresolved)
+}
+
 fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
     let mut scene_files = BTreeSet::new();
@@ -2368,8 +5872,11 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         scene_files.insert(roots.scene_file.clone());
     }
 
+    let normalize_asset_path = |path: &str| {
+        path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase()
+    };
     let component_index = graph.components.iter()
-        .map(|component| ((component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id), component))
+        .map(|component| ((normalize_asset_path(&component.file_path), component.path_id), component))
         .collect::<BTreeMap<_, _>>();
     // PrefabInstance records can live in sharedassets files. Attribute them to a
     // scene through m_TransformParent when the owning Transform is unambiguous.
@@ -2377,7 +5884,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
     for game_object in &graph.game_objects {
         if let (Some(scene), Some(transform)) = (&game_object.scene_file, &game_object.transform) {
             transform_scenes.entry((
-                transform.file_path.replace('\\', "/").to_ascii_lowercase(),
+                normalize_asset_path(&transform.file_path),
                 transform.path_id,
             )).or_default().insert(scene.clone());
         }
@@ -2385,12 +5892,12 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
     let scenes = scene_files.iter().map(|scene_file| {
         let scene_prefab_nodes = graph.prefab_instances.iter()
             .filter(|prefab| {
-                if prefab.file_path == *scene_file {
+                if normalize_asset_path(&prefab.file_path) == normalize_asset_path(scene_file) {
                     return true;
                 }
                 let Some(parent) = &prefab.transform_parent else { return false };
                 let key = (
-                    parent.file_path.replace('\\', "/").to_ascii_lowercase(),
+                    normalize_asset_path(&parent.file_path),
                     parent.path_id,
                 );
                 transform_scenes.get(&key).is_some_and(|owners| {
@@ -2398,15 +5905,75 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 })
             })
             .collect::<Vec<_>>();
-        let prefabs = scene_prefab_nodes.iter()
+        let mut prefabs = scene_prefab_nodes.iter()
             .map(|prefab| build_unity_prefab_instance_export(
                 prefab, &graph.components, &graph.game_objects, &graph.objects,
                 &graph.prefab_object_mappings
             ))
             .collect::<Vec<_>>();
+        for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
+            exported["variant_inheritance"] =
+                analyze_unity_prefab_variant_inheritance(prefab, &graph.prefab_instances);
+        }        let mut nested_prefab_candidate_count = 0usize;
+        let mut nested_prefab_mapping_composed_count = 0usize;
+        let mut nested_prefab_mapping_unresolved_count = 0usize;
+        let mut nested_prefab_mapping_fully_composed_count = 0usize;        for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
+            let mut candidates = build_unity_recursive_nested_prefab_candidates(
+                prefab, &graph.prefab_instances, &graph.game_objects
+            );
+            // For every proven nested owner, attach the same isolated instance
+            // snapshot used by top-level Prefabs. This exposes its overrides,
+            // added/removed objects and unresolved operations without claiming            // that the nested hierarchy has already been flattened into the scene.
+            for candidate in &mut candidates {
+                let reference = &candidate["prefab_instance"];
+                let (Some(file_path), Some(path_id)) = (
+                    reference["file_path"].as_str(), reference["path_id"].as_i64()
+                ) else { continue };
+                if candidate["ownership_verified"] != true { continue; }
+                if let Some(nested) = graph.prefab_instances.iter().find(|nested| {
+                    nested.path_id == path_id
+                        && nested.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                            &file_path.replace('\\', "/")
+                        )
+                }) {
+                    candidate["instance_export"] = build_unity_prefab_instance_export(
+                        nested, &graph.components, &graph.game_objects, &graph.objects,
+                        &graph.prefab_object_mappings
+                    );
+                    candidate["instance_export_available"] = serde_json::Value::Bool(true);
+                    candidate["composed_instance_mapping"] = compose_unity_recursive_nested_prefab_mappings(
+                        prefab, nested, &graph.prefab_instances, &graph.game_objects,
+                        &graph.prefab_object_mappings
+                    );                    let composition = &candidate["composed_instance_mapping"];
+                    nested_prefab_mapping_composed_count += composition["composed_count"]
+                        .as_u64().unwrap_or_default() as usize;
+                    nested_prefab_mapping_unresolved_count += composition["unresolved_count"]
+                        .as_u64().unwrap_or_default() as usize;
+                    if composition["fully_composed"] == true {
+                        nested_prefab_mapping_fully_composed_count += 1;
+                    }
+                } else {
+                    candidate["instance_export_available"] = serde_json::Value::Bool(false);
+                }
+            }
+            let candidate_count = candidates.len();
+            nested_prefab_candidate_count += candidate_count;
+            exported["nested_prefab_candidates"] = serde_json::Value::Array(candidates);
+            let verified_count = exported["nested_prefab_candidates"].as_array()
+                .into_iter().flatten()
+                .filter(|candidate| candidate["ownership_verified"] == true)
+                .count();
+            exported["nested_prefab_analysis"] = serde_json::json!({
+                "candidate_count": candidate_count,
+                "ownership_verified_count": verified_count,
+                "ownership_unverified_count": candidate_count.saturating_sub(verified_count),
+                "ownership_verified": verified_count == candidate_count && candidate_count > 0,
+                "materialized": false
+            });
+        }
 
         let reference_key = |file_path: &str, path_id: i64| {
-            (file_path.replace('\\', "/").to_ascii_lowercase(), path_id)
+            (file_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
         };
         let mut removed_instances = BTreeSet::new();
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter()) {
@@ -2490,6 +6057,131 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                     "skinning": []
                 })
             }).collect::<Vec<_>>();
+
+        // Materialize variant inheritance from base to most-derived before applying
+        // scene-instance overrides. This preserves Unity's override precedence:
+        // base -> intermediate variant -> derived variant -> scene instance.
+        let mut variant_materialization_reports = Vec::new();
+        let mut variant_level_count = 0usize;
+        let mut variant_composed_mapping_count = 0usize;
+        for (scene_prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter_mut()) {
+            let inheritance = exported["variant_inheritance"].clone();
+            if inheritance["is_variant"] != true {
+                continue;
+            }
+            if inheritance["inheritance_chain_resolved"] != true {
+                let report = serde_json::json!({
+                    "scene_prefab_instance":{"file_path":scene_prefab.file_path,"path_id":scene_prefab.path_id},
+                    "attempted":false,
+                    "reason":"variant inheritance chain is cyclic, ambiguous, or incomplete",
+                    "inheritance":inheritance
+                });
+                exported["variant_materialization"] = report.clone();
+                variant_materialization_reports.push(report);
+                continue;
+            }
+            let chain = inheritance["chain"].as_array().cloned().unwrap_or_default();
+            let mut level_reports = Vec::new();
+            for (level_index, level) in chain.iter().enumerate() {
+                let Some(root_file) = level["root_prefab_instance"]["file_path"].as_str() else {
+                    level_reports.push(serde_json::json!({
+                        "level_index":level_index,
+                        "attempted":false,
+                        "reason":"variant root PrefabInstance file path is missing"
+                    }));
+                    continue;
+                };
+                let Some(root_id) = level["root_prefab_instance"]["path_id"].as_i64() else {
+                    level_reports.push(serde_json::json!({
+                        "level_index":level_index,
+                        "attempted":false,
+                        "reason":"variant root PrefabInstance PathID is missing"
+                    }));
+                    continue;
+                };
+                let Some(variant_node) = graph.prefab_instances.iter().find(|candidate| {
+                    candidate.path_id == root_id
+                        && candidate.file_path.replace('\\', "/").eq_ignore_ascii_case(
+                            &root_file.replace('\\', "/")
+                        )
+                }) else {
+                    level_reports.push(serde_json::json!({
+                        "level_index":level_index,
+                        "root_prefab_instance":{"file_path":root_file,"path_id":root_id},
+                        "attempted":false,
+                        "reason":"variant root PrefabInstance is absent from the asset graph"
+                    }));
+                    continue;
+                };
+
+                let composed_mapping = compose_unity_prefab_variant_scene_mapping(
+                    scene_prefab,
+                    &chain,
+                    level_index,
+                    &graph.prefab_instances,
+                    &graph.prefab_object_mappings
+                );
+                variant_composed_mapping_count += composed_mapping["composed_count"]
+                    .as_u64().unwrap_or_default() as usize;
+                if composed_mapping["fully_composed"] != true {
+                    level_reports.push(serde_json::json!({
+                        "level_index":level_index,
+                        "variant_asset":level["variant_asset"],
+                        "composed_mapping":composed_mapping,
+                        "attempted":false,
+                        "reason":"variant object mappings do not resolve uniquely into the concrete scene"
+                    }));
+                    continue;
+                }
+
+                let variant_export = build_unity_prefab_instance_export(
+                    variant_node,
+                    &graph.components,
+                    &graph.game_objects,
+                    &graph.objects,
+                    &graph.prefab_object_mappings
+                );
+                let materialization = materialize_unity_nested_prefab_overlays(
+                    &variant_export,
+                    &composed_mapping,
+                    &mut game_objects
+                );
+                variant_level_count += 1;
+                level_reports.push(serde_json::json!({
+                    "level_index":level_index,
+                    "variant_asset":level["variant_asset"],
+                    "root_prefab_instance":{"file_path":root_file,"path_id":root_id},
+                    "composed_mapping":composed_mapping,
+                    "materialization":materialization,
+                    "unapplied_override_count":variant_export["unapplied_overrides"].as_array().map_or(0, Vec::len),
+                    "applied_before_scene_instance_overrides":true
+                }));
+            }
+            let attempted_count = level_reports.iter()
+                .filter(|report| report["attempted"] != false && report.get("materialization").is_some())
+                .count();
+            let unresolved_level_count = level_reports.len().saturating_sub(attempted_count);
+            let report = serde_json::json!({
+                "attempted":attempted_count > 0,
+                "inheritance_depth":chain.len(),
+                "materialized_level_count":attempted_count,
+                "unresolved_level_count":unresolved_level_count,
+                "levels":level_reports,
+                "fully_materialized":attempted_count == chain.len()
+                    && level_reports.iter().all(|level| {
+                        level["materialization"]["unresolved_target_count"].as_u64().unwrap_or_default() == 0
+                            && level["materialization"]["unresolved_reference_override_count"].as_u64().unwrap_or_default() == 0
+                            && level["materialization"]["unresolved_operation_count"].as_u64().unwrap_or_default() == 0
+                            && level["unapplied_override_count"].as_u64().unwrap_or_default() == 0
+                    }),
+                "override_precedence":"base_to_derived_then_scene_instance"
+            });
+            exported["variant_materialization"] = report.clone();
+            variant_materialization_reports.push(serde_json::json!({
+                "scene_prefab_instance":{"file_path":scene_prefab.file_path,"path_id":scene_prefab.path_id},
+                "report":report
+            }));
+        }
 
         // Apply each PrefabInstance's local object/component overlays to the scene copy.
         // Shared source assets and the analysis graph remain immutable.
@@ -2605,84 +6297,66 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }
         }
 
-        // Remove dangling hierarchy edges left by stripped objects removed from this
-        // Prefab instance. References outside this scene remain untouched.
-        for game_object in &mut game_objects {
-            if let Some(children) = game_object["transform"]["children"].as_array_mut() {
-                children.retain(|child| {
-                    let (Some(file_path), Some(path_id)) = (
-                        child["file_path"].as_str(), child["path_id"].as_i64()
-                    ) else { return true };
-                    !removed_instances.contains(&reference_key(file_path, path_id))
-                });
-            }
-            if let (Some(file_path), Some(path_id)) = (
-                game_object["transform"]["parent"]["file_path"].as_str(),
-                game_object["transform"]["parent"]["path_id"].as_i64()
-            ) {
-                if removed_instances.contains(&reference_key(file_path, path_id)) {
-                    game_object["transform"]["parent"] = serde_json::Value::Null;
+        // Apply nested Prefab overlays and operations only after ownership and
+        // source-to-scene mappings have been proven unique. Unresolved references
+        // and add/remove operations remain visible in the per-candidate reports.
+        let mut nested_prefab_materialization_reports = Vec::new();
+        let variant_materialized_level_count = variant_level_count;
+        let variant_composed_object_mapping_count = variant_composed_mapping_count;
+        let mut nested_prefab_scalar_overlay_count = 0usize;
+        for prefab in &mut prefabs {
+            let Some(candidates) = prefab["nested_prefab_candidates"].as_array_mut() else { continue };
+            for candidate in candidates {
+                if candidate["ownership_verified"] != true
+                    || candidate["composed_instance_mapping"]["fully_composed"] != true
+                    || candidate["instance_export_available"] != true
+                {
+                    continue;
                 }
-            }
-        }
-
-        // Reconnect added GameObjects to their resolved parent Transform. Unparented
-        // additions are exposed as explicit additional scene roots, not silently lost.
-        let mut added_root_game_objects = Vec::new();
-        let mut unresolved_added_parent_links = Vec::new();
-        let added_objects = game_objects.iter()
-            .filter(|value| value.get("prefab_instance_path_id").is_some())
-            .cloned()
-            .collect::<Vec<_>>();
-        for added in added_objects {
-            let (Some(file_path), Some(path_id)) = (
-                added["file_path"].as_str(), added["path_id"].as_i64()
-            ) else { continue };
-            let child_transform = added["transform"]["path_id"].as_i64().map(|transform_id| {
-                serde_json::json!({"file_path": file_path, "path_id": transform_id})
-            });
-            let parent = &added["transform"]["parent"];
-            if let (Some(parent_file), Some(parent_id), Some(child_transform)) = (
-                parent["file_path"].as_str(), parent["path_id"].as_i64(), child_transform
-            ) {
-                if let Some(parent_game_object) = game_objects.iter_mut().find(|value| {
-                    value["transform"]["path_id"].as_i64() == Some(parent_id)
-                        && value["file_path"].as_str().is_some_and(|candidate| {
-                            candidate.replace('\\', "/").eq_ignore_ascii_case(&parent_file.replace('\\', "/"))
-                        })
-                }) {
-                    let children = parent_game_object["transform"]["children"].as_array_mut();
-                    if let Some(children) = children {
-                        if !children.iter().any(|value| {
-                            value["path_id"].as_i64() == Some(path_id)
-                                && value["file_path"].as_str().is_some_and(|candidate| candidate.eq_ignore_ascii_case(file_path))
-                        }) {
-                            children.push(child_transform);
-                        }
-                    } else {
-                        unresolved_added_parent_links.push(serde_json::json!({
-                            "game_object": {"file_path": file_path, "path_id": path_id},
-                            "parent_transform": parent,
-                            "reason": "resolved parent GameObject has no exported child list"
-                        }));
-                    }
-                } else {
-                    unresolved_added_parent_links.push(serde_json::json!({
-                        "game_object": {"file_path": file_path, "path_id": path_id},
-                        "parent_transform": parent,
-                        "reason": "parent Transform is not owned by an exported scene GameObject"
-                    }));
-                }
-            } else {
-                added_root_game_objects.push(serde_json::json!({
-                    "file_path": file_path,
-                    "path_id": path_id,
-                    "transform_path_id": added["transform"]["path_id"],
-                    "prefab_instance_path_id": added["prefab_instance_path_id"]
+                let nested_export = candidate["instance_export"].clone();
+                let composed_mapping = candidate["composed_instance_mapping"].clone();
+                let report = materialize_unity_nested_prefab_overlays(
+                    &nested_export, &composed_mapping, &mut game_objects
+                );
+                nested_prefab_scalar_overlay_count += report["scalar_overlays_applied"].as_u64().unwrap_or_default() as usize;
+                candidate["materialization"] = report.clone();
+                nested_prefab_materialization_reports.push(serde_json::json!({
+                    "prefab_instance": candidate["prefab_instance"],
+                    "report": report
                 }));
             }
         }
 
+        // GameObject and Transform PPtrs have independent PathID identities.
+        // Derive the removed Transform set from the indexed owners before pruning
+        // hierarchy edges; comparing Transform references with GameObject IDs can
+        // leave dangling m_Children/m_Father links whenever those IDs differ.
+        let removed_transform_instances = graph.game_objects.iter()
+            .filter(|game_object| {
+                removed_instances.contains(&reference_key(&game_object.file_path, game_object.path_id))
+            })
+            .filter_map(|game_object| game_object.transform.as_ref())
+            .map(|transform| reference_key(&transform.file_path, transform.path_id))
+            .collect::<BTreeSet<_>>();
+        let removed_transform_links = prune_unity_removed_transform_links(
+            &mut game_objects, &removed_transform_instances
+        );
+        // Added GameObjects have already been merged above. Restore a removed
+        // parent only when its Transform identity now has exactly one owner.
+        let restored_removed_parent_links =
+            restore_unity_removed_parent_links(&mut game_objects);
+
+        // Reconnect added GameObjects by their actual Transform PPtrs. GameObject
+        // PathIDs are not interchangeable with Transform PathIDs.
+        let (added_root_game_objects, unresolved_added_parent_links) =
+            reconnect_unity_added_game_object_parent_links(&mut game_objects);
+
+        let nested_prefab_ownership_verified_count = prefabs.iter()
+            .flat_map(|prefab| prefab["nested_prefab_candidates"].as_array().into_iter().flatten())
+            .filter(|candidate| candidate["ownership_verified"] == true)
+            .count();
+        let nested_prefab_ownership_unverified_count =
+            nested_prefab_candidate_count.saturating_sub(nested_prefab_ownership_verified_count);
         let transform_hierarchy = reconcile_unity_scene_transform_hierarchy(&mut game_objects);
 
         // Rebuild resource links from the final component copies, after Prefab overrides.
@@ -2727,13 +6401,16 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             .map(|roots| serde_json::to_value(roots).unwrap_or(serde_json::Value::Null))
             .collect::<Vec<_>>();
         for root in &mut roots {
-            for field in ["root_game_objects", "root_transforms"] {
+            for (field, removed) in [
+                ("root_game_objects", &removed_instances),
+                ("root_transforms", &removed_transform_instances),
+            ] {
                 if let Some(values) = root[field].as_array_mut() {
                     values.retain(|reference| {
                         let (Some(file_path), Some(path_id)) = (
                             reference["file_path"].as_str(), reference["path_id"].as_i64()
                         ) else { return true };
-                        !removed_instances.contains(&reference_key(file_path, path_id))
+                        !removed.contains(&reference_key(file_path, path_id))
                     });
                 }
             }
@@ -2766,9 +6443,43 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "added_root_game_objects": added_root_game_objects,
                 "unresolved_added_parent_links": unresolved_added_parent_links,
                 "transform_hierarchy": transform_hierarchy,
+            "removed_transform_links": removed_transform_links,
+            "restored_removed_parent_links": restored_removed_parent_links,
                 "dangling_removed_hierarchy_edges_pruned": true,
                 "fully_materialized": false,
-                "remaining_work": ["nested Prefabs and variants", "complete Unity runtime component semantics"]
+                "nested_prefab_candidate_count": nested_prefab_candidate_count,
+                "nested_prefab_ownership_verified_count": nested_prefab_ownership_verified_count,
+                "nested_prefab_ownership_unverified_count": nested_prefab_ownership_unverified_count,
+                "nested_prefab_ownership_verified": nested_prefab_candidate_count > 0
+                    && nested_prefab_ownership_verified_count == nested_prefab_candidate_count,
+                "nested_prefab_mapping_composed_count": nested_prefab_mapping_composed_count,
+                "nested_prefab_mapping_unresolved_count": nested_prefab_mapping_unresolved_count,
+                "nested_prefab_mapping_fully_composed_count": nested_prefab_mapping_fully_composed_count,
+                "nested_prefab_scalar_overlay_count": nested_prefab_scalar_overlay_count,
+                "nested_prefab_reference_override_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["reference_overrides_applied"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_unresolved_reference_override_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["unresolved_reference_override_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_removed_game_object_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["removed_game_objects_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_removed_component_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["removed_components_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_added_game_object_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["added_game_objects_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_added_component_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["added_components_materialized"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_unresolved_operation_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["unresolved_operation_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_unmaterialized_add_remove_operation_count": nested_prefab_materialization_reports.iter()
+                    .map(|entry| entry["report"]["unmaterialized_add_remove_operation_count"].as_u64().unwrap_or_default() as usize).sum::<usize>(),
+                "nested_prefab_materialization_reports": nested_prefab_materialization_reports,
+            "variant_materialization_reports": variant_materialization_reports,
+            "variant_materialized_level_count": variant_materialized_level_count,
+            "variant_composed_object_mapping_count": variant_composed_object_mapping_count,
+                "nested_prefab_scalar_overlays_materialized": nested_prefab_materialization_reports.iter().all(|entry| entry["report"]["scalar_overlays_materialized"] == true)
+                    && !nested_prefab_materialization_reports.is_empty(),
+                "nested_prefabs_materialized": false,
+                "remaining_work": ["finalize hierarchy conflict semantics for nested and variant add/remove operations", "validate variant and nested-Prefab reconstruction against real Unity exports", "complete Unity runtime component semantics"]
             }
         })
     }).collect::<Vec<_>>();
@@ -3040,6 +6751,65 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn optional_segment_candidate_selection_uses_nonzero_package_chunk_indices() {
+        let chunks = vec![
+            reconstruction_formats::IoStoreChunkId { id: 0xAA, index: 0, chunk_type: 1 },
+            reconstruction_formats::IoStoreChunkId { id: 0xAA, index: 1, chunk_type: 1 },
+            reconstruction_formats::IoStoreChunkId { id: 0xAA, index: 2, chunk_type: 1 },
+            reconstruction_formats::IoStoreChunkId { id: 0xAA, index: 1, chunk_type: 2 },
+            reconstruction_formats::IoStoreChunkId { id: 0xBB, index: 1, chunk_type: 1 },
+        ];
+        assert_eq!(
+            optional_segment_chunk_candidates(&chunks, 0xAA),
+            vec![(1, 1), (2, 2)]
+        );
+        assert!(optional_segment_chunk_candidates(&chunks, 0xCC).is_empty());
+    }
+
+    #[test]
+    fn parses_related_iostore_container_arguments() {
+        let cli = Cli::try_parse_from([
+            "reconstruction-cli",
+            "analyze-unreal-io-store",
+            "--path", "main.utoc",
+            "--related-container", "base.utoc",
+            "--related-container", "patch.utoc",
+            "--output", "analysis",
+        ]).unwrap();
+        match cli.cmd {
+            Command::AnalyzeUnrealIoStore { path, related_containers, output } => {
+                assert_eq!(path, PathBuf::from("main.utoc"));
+                assert_eq!(related_containers, vec![PathBuf::from("base.utoc"), PathBuf::from("patch.utoc")]);
+                assert_eq!(output, PathBuf::from("analysis"));
+            }
+            _ => panic!("CLI parsed the wrong subcommand"),
+        }
+    }
+
+    #[test]
+    fn parses_verse_cell_export_cli_arguments() {
+        let cli = Cli::try_parse_from([
+            "reconstruction-cli",
+            "extract-unreal-zen-cell-export",
+            "--path", "package.zen",
+            "--container-header-version", "5",
+            "--export-index", "7",
+            "--output", "cell.bin",
+        ]).unwrap();
+        match cli.cmd {
+            Command::ExtractUnrealZenCellExport {
+                path, container_header_version, export_index, output,
+            } => {
+                assert_eq!(path, PathBuf::from("package.zen"));
+                assert_eq!(container_header_version, 5);
+                assert_eq!(export_index, 7);
+                assert_eq!(output, PathBuf::from("cell.bin"));
+            }
+            _ => panic!("CLI parsed the wrong subcommand"),
+        }
+    }
+
 
 
     #[test]
@@ -3152,17 +6922,14 @@ mod tests {
         let renderer_a = serde_json::json!({"kind":"SkinnedMeshRenderer","path_id":100,"references":[
             {"property_path":"m_Bones.Array.data[0]","target_file_path":"scene-a","target_path_id":10,"target_resolved":true}
         ]});
-        let renderer_b = serde_json::json!({"kind":"SkinnedMeshRenderer","path_id":200,"references":[
-            {"property_path":"m_Bones.Array.data[0]","target_file_path":"scene-b","target_path_id":20,"target_resolved":true}
+        let renderer_b = serde_json::json!({"kind":"SkinnedMeshRenderer","path_id":200,"references":[            {"property_path":"m_Bones.Array.data[0]","target_file_path":"scene-b","target_path_id":20,"target_resolved":true}
         ]});
         let bind_poses = [[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]];
         let skin_a = build_unity_gltf_skin_for_renderer(&renderer_a, &objects, &bind_poses).unwrap();
-        let skin_b = build_unity_gltf_skin_for_renderer(&renderer_b, &objects, &bind_poses).unwrap();
-        assert_eq!(skin_a.joints[0].name, "RigA");
+        let skin_b = build_unity_gltf_skin_for_renderer(&renderer_b, &objects, &bind_poses).unwrap();        assert_eq!(skin_a.joints[0].name, "RigA");
         assert_eq!(skin_b.joints[0].name, "RigB");
         assert_ne!(skin_a.joints[0].translation, skin_b.joints[0].translation);
     }
-
     #[test]
     fn refuses_unresolved_bones_and_parents_missing_from_the_skin() {
         let component = serde_json::json!({
@@ -3183,8 +6950,7 @@ mod tests {
     }
 
     #[test]
-    fn exports_skinned_mesh_bone_references_without_guessing_owners() {
-        let component = serde_json::json!({
+    fn exports_skinned_mesh_bone_references_without_guessing_owners() {        let component = serde_json::json!({
             "file_path":"level0","path_id":50,"kind":"SkinnedMeshRenderer",
             "references":[
                 {"property_path":"m_RootBone","target_file_path":"level0","target_path_id":20,"target_resolved":true},
@@ -3204,6 +6970,2027 @@ mod tests {
         assert_eq!(output["bones"][1]["resolved"], false);
         assert_eq!(output["bones"][1]["game_object_resolution"], "unresolved");
         assert_eq!(output["mesh"]["path_id"], 90);
+    }
+
+    #[test]
+    fn verifies_nested_prefab_ownership_only_through_the_source_root_hierarchy() {
+        use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
+        use reconstruction_analysis::UnityAssetObjectReference as Ref;
+        use reconstruction_analysis::UnityGameObjectHierarchyNode as GameObject;
+
+        let outer = Prefab {
+            file_path: "level0".into(), path_id: 100,
+            source_prefab: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 1 }),
+            transform_parent: None, modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: Vec::new(), removed_components: Vec::new(),
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+        };
+        let nested = Prefab {
+            file_path: "assets/character.prefab".into(), path_id: 200,
+            source_prefab: Some(Ref { file_path: "assets/weapon.prefab".into(), path_id: 2 }),
+            transform_parent: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 30 }),
+            modifications: Vec::new(), added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
+            unresolved_references: Vec::new(),
+        };
+        let unrelated = Prefab {
+            file_path: "assets/environment.prefab".into(), path_id: 300,
+            source_prefab: None, transform_parent: None, modifications: Vec::new(),
+            added_components: Vec::new(), added_game_objects: Vec::new(),
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
+            unresolved_references: Vec::new(),
+        };
+        let root = GameObject {
+            file_path: "assets/character.prefab".into(), path_id: 1,
+            transform: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 10 }),
+            components: Vec::new(), parent: None, children: Vec::new(),
+            name: Some("Character".into()), layer: None, tag: None, active: None,
+            scene_file: None, local_position: None, local_rotation: None, local_scale: None,
+        };
+        let socket = GameObject {
+            file_path: "assets/character.prefab".into(), path_id: 3,
+            transform: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 30 }),
+            components: Vec::new(),
+            parent: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 1 }),
+            children: Vec::new(), name: Some("WeaponSocket".into()),
+            layer: None, tag: None, active: None, scene_file: None,
+            local_position: None, local_rotation: None, local_scale: None,
+        };
+
+        let candidates = build_unity_nested_prefab_candidates(
+            &outer, &[outer.clone(), nested.clone(), unrelated], &[root.clone(), socket.clone()]
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["prefab_instance"]["path_id"], 200);
+        assert_eq!(candidates[0]["relationship"], "nested_under_source_prefab_hierarchy");
+        assert_eq!(candidates[0]["ownership_verified"], true);
+        assert_eq!(candidates[0]["ownership_path"].as_array().unwrap().len(), 2);
+        assert_eq!(candidates[0]["ownership_path"][0]["path_id"], 1);
+        assert_eq!(candidates[0]["ownership_path"][1]["path_id"], 3);
+        assert_eq!(candidates[0]["materialized"], false);
+
+        let mut missing_parent = nested.clone();
+        missing_parent.transform_parent = None;
+        let unverified = build_unity_nested_prefab_candidates(
+            &outer, &[missing_parent], &[root.clone(), socket.clone()]
+        );
+        assert_eq!(unverified[0]["ownership_verified"], false);
+        assert_eq!(unverified[0]["relationship"], "same_source_asset_file_candidate");
+
+        // A shared Transform must never be attributed to whichever GameObject
+        // happened to be encountered first.
+        let mut duplicate_socket = socket.clone();
+        duplicate_socket.path_id = 4;
+        duplicate_socket.name = Some("DuplicateOwner".into());
+        let ambiguous = build_unity_nested_prefab_candidates(
+            &outer, &[nested], &[root, socket, duplicate_socket]
+        );
+        assert_eq!(ambiguous[0]["ownership_verified"], false);
+        assert!(ambiguous[0]["ownership_path"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn analyzes_prefab_variant_inheritance_and_detects_cycles_and_ambiguity() {
+        use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
+        use reconstruction_analysis::UnityAssetObjectReference as Ref;
+        use reconstruction_analysis::UnityPrefabModification as Modification;
+
+        let variant = |file: &str, id: i64, base: &str, base_id: i64| Prefab {
+            file_path:file.into(),path_id:id,
+            source_prefab:Some(Ref{file_path:base.into(),path_id:base_id}),
+            transform_parent:None,
+            modifications:vec![Modification {
+                target:Some(Ref{file_path:base.into(),path_id:base_id + 10}),
+                property_path:Some("m_Name".into()),value:None,object_reference:None
+            }],
+            added_components:Vec::new(),added_game_objects:Vec::new(),
+            removed_components:Vec::new(),removed_game_objects:Vec::new(),
+            unresolved_references:Vec::new()
+        };
+        let scene_instance = Prefab {
+            file_path:"level0".into(),path_id:1,
+            source_prefab:Some(Ref{file_path:"Assets/Derived.prefab".into(),path_id:100}),
+            transform_parent:None,modifications:Vec::new(),added_components:Vec::new(),
+            added_game_objects:Vec::new(),removed_components:Vec::new(),
+            removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let derived = variant("Assets/Derived.prefab",200,"Assets/Middle.prefab",300);
+        let middle = variant("Assets/Middle.prefab",300,"Assets/Base.prefab",400);
+        let chain = analyze_unity_prefab_variant_inheritance(
+            &scene_instance,&[derived.clone(),middle.clone()]
+        );
+        assert_eq!(chain["is_variant"],true);
+        assert_eq!(chain["inheritance_depth"],2);
+        assert_eq!(chain["chain"][0]["variant_asset"]["file_path"],"Assets/Middle.prefab");
+        assert_eq!(chain["chain"][1]["variant_asset"]["file_path"],"Assets/Derived.prefab");
+        assert_eq!(chain["overrides_materialized"],false);
+
+        let cyclic_derived = variant("Assets/Derived.prefab",200,"Assets/Middle.prefab",300);
+        let cyclic_middle = variant("Assets/Middle.prefab",300,"Assets/Derived.prefab",200);
+        let cyclic = analyze_unity_prefab_variant_inheritance(
+            &scene_instance,&[cyclic_derived,cyclic_middle]
+        );
+        assert_eq!(cyclic["is_variant"],true);
+        assert_eq!(cyclic["inheritance_chain_resolved"],false);
+        assert!(cyclic["unresolved"][0]["reason"].as_str().unwrap().contains("cycle"));
+
+        let ambiguous = analyze_unity_prefab_variant_inheritance(
+            &scene_instance,&[
+                derived.clone(),
+                variant("Assets/Derived.prefab",201,"Assets/Base.prefab",400)
+            ]
+        );
+        assert_eq!(ambiguous["is_variant"],false);
+        assert_eq!(ambiguous["inheritance_chain_resolved"],false);
+        assert!(ambiguous["unresolved"][0]["reason"].as_str().unwrap().contains("ambiguous"));
+    }
+
+    #[test]
+    fn applies_variant_overrides_in_base_to_derived_precedence() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":900,
+            "name":"Original","layer":0,"tag":"Untagged","active":true,
+            "components":[],
+            "transform":{"file_path":"level0","path_id":901,"local_position":[0.0,0.0,0.0],
+                "local_scale":[1.0,1.0,1.0],"local_rotation":[0.0,0.0,0.0,1.0],
+                "parent":null,"children":[]}
+        })];
+        let make_export = |asset: &str, instance_id: i64, source_id: i64, value: &str| {
+            serde_json::json!({
+                "instance_snapshot":{
+                    "objects":[{
+                        "source_object":{"file_path":asset,"path_id":source_id},
+                        "instance_object":{"file_path":asset,"path_id":instance_id},
+                        "class_id":1,
+                        "object_overlay":{"applied_properties":[{
+                            "property_path":"m_Name","value":{"String":value}
+                        }]}
+                    }]
+                }
+            })
+        };
+        let make_mapping = |asset: &str, instance_id: i64| serde_json::json!({
+            "mappings":[{
+                "intermediate_instance_object":{"file_path":asset,"path_id":instance_id},
+                "instance_object":{"file_path":"level0","path_id":900}
+            }]
+        });
+
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &make_export("Assets/Middle.prefab",70,7,"Base override"),
+            &make_mapping("Assets/Middle.prefab",70),
+            &mut scene
+        );
+        assert_eq!(base_report["object_and_transform_overlays_applied"],1);
+        assert_eq!(scene[0]["name"],"Base override");
+
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &make_export("Assets/Derived.prefab",700,70,"Derived override"),
+            &make_mapping("Assets/Derived.prefab",700),
+            &mut scene
+        );
+        assert_eq!(derived_report["object_and_transform_overlays_applied"],1);
+        assert_eq!(scene[0]["name"],"Derived override");
+    }
+
+    #[test]
+    fn derived_variant_hierarchy_override_replaces_base_parent_and_rebuilds_child_edges() {
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":900,"name":"Child","components":[],
+                "transform":{"file_path":"level0","path_id":901,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":910,"name":"BaseParent","components":[],
+                "transform":{"file_path":"level0","path_id":911,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":920,"name":"DerivedParent","components":[],
+                "transform":{"file_path":"level0","path_id":921,"parent":null,"children":[]}
+            })
+        ];
+        let make_export = |asset: &str, child_id: i64, parent_id: i64, parent_source_id: i64| {
+            serde_json::json!({
+                "instance_snapshot":{
+                    "objects":[
+                        {
+                            "source_object":{"file_path":asset,"path_id":7},
+                            "instance_object":{"file_path":asset,"path_id":child_id},
+                            "class_id":4,
+                            "object_overlay":{"applied_properties":[{
+                                "property_path":"m_Father",
+                                "object_reference":{"file_path":asset,"path_id":parent_source_id}
+                            }]}
+                        },
+                        {
+                            "source_object":{"file_path":asset,"path_id":parent_source_id},
+                            "instance_object":{"file_path":asset,"path_id":parent_id},
+                            "class_id":4,
+                            "object_overlay":{"applied_properties":[]}
+                        }
+                    ]
+                }
+            })
+        };
+        let make_mapping = |asset: &str, child_id: i64, parent_id: i64, parent_scene_transform: i64| {
+            serde_json::json!({
+                "mappings":[
+                    {
+                        "intermediate_instance_object":{"file_path":asset,"path_id":child_id},
+                        "instance_object":{"file_path":"level0","path_id":901}
+                    },
+                    {
+                        "intermediate_instance_object":{"file_path":asset,"path_id":parent_id},
+                        "instance_object":{"file_path":"level0","path_id":parent_scene_transform}
+                    }
+                ]
+            })
+        };
+
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &make_export("Assets/Base.prefab",70,80,8),
+            &make_mapping("Assets/Base.prefab",70,80,911),
+            &mut scene
+        );
+        assert_eq!(base_report["reference_overrides_materialized"],true);
+        assert_eq!(scene[0]["transform"]["parent"]["path_id"],911);
+
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &make_export("Assets/Derived.prefab",700,800,80),
+            &make_mapping("Assets/Derived.prefab",700,800,921),
+            &mut scene
+        );
+        assert_eq!(derived_report["reference_overrides_materialized"],true);
+        assert_eq!(scene[0]["transform"]["parent"]["path_id"],921);
+
+        let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut scene);
+        assert_eq!(scene[0]["transform"]["parent"]["path_id"],921);
+        assert_eq!(scene[1]["transform"]["children"].as_array().unwrap().len(),0);
+        assert_eq!(scene[2]["transform"]["children"][0]["path_id"],901);
+        assert_eq!(hierarchy["cyclic_transform_count"],0);
+    }
+
+    #[test]
+    fn composes_variant_level_mappings_through_derived_variants_into_scene() {
+        use reconstruction_analysis::{
+            UnityAssetObjectReference as Ref,
+            UnityPrefabInstanceNode as Prefab,
+            UnityPrefabObjectMapping as Mapping,
+        };
+
+        let prefab = |file: &str, id: i64, source: &str, source_id: i64| Prefab {
+            file_path:file.into(),path_id:id,
+            source_prefab:Some(Ref{file_path:source.into(),path_id:source_id}),
+            transform_parent:None,modifications:Vec::new(),added_components:Vec::new(),
+            added_game_objects:Vec::new(),removed_components:Vec::new(),
+            removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let scene = prefab("level0",1,"Assets/Derived.prefab",100);
+        let middle_root = prefab("Assets/Middle.prefab",300,"Assets/Base.prefab",400);
+        let derived_root = prefab("Assets/Derived.prefab",200,"Assets/Middle.prefab",300);
+        let chain = vec![
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/Middle.prefab","path_id":400},
+                "root_prefab_instance":{"file_path":"Assets/Middle.prefab","path_id":300}
+            }),
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/Derived.prefab","path_id":100},
+                "root_prefab_instance":{"file_path":"Assets/Derived.prefab","path_id":200}
+            })
+        ];
+        let mappings = vec![
+            Mapping {
+                prefab_instance:Ref{file_path:"Assets/Middle.prefab".into(),path_id:300},
+                source_object:Ref{file_path:"Assets/Base.prefab".into(),path_id:7},
+                instance_object:Ref{file_path:"Assets/Middle.prefab".into(),path_id:70},
+                class_id:Some(1)
+            },
+            Mapping {
+                prefab_instance:Ref{file_path:"Assets/Derived.prefab".into(),path_id:200},
+                source_object:Ref{file_path:"Assets/Middle.prefab".into(),path_id:70},
+                instance_object:Ref{file_path:"Assets/Derived.prefab".into(),path_id:700},
+                class_id:Some(1)
+            },
+            Mapping {
+                prefab_instance:Ref{file_path:"level0".into(),path_id:1},
+                source_object:Ref{file_path:"Assets/Derived.prefab".into(),path_id:700},
+                instance_object:Ref{file_path:"level0".into(),path_id:7000},
+                class_id:Some(1)
+            }
+        ];
+        let prefabs = vec![middle_root,derived_root];
+        let middle = compose_unity_prefab_variant_scene_mapping(
+            &scene,&chain,0,&prefabs,&mappings
+        );
+        assert_eq!(middle["fully_composed"],true);
+        assert_eq!(middle["mappings"][0]["intermediate_instance_object"]["path_id"],70);
+        assert_eq!(middle["mappings"][0]["instance_object"]["path_id"],7000);
+
+        let derived = compose_unity_prefab_variant_scene_mapping(
+            &scene,&chain,1,&prefabs,&mappings
+        );
+        assert_eq!(derived["fully_composed"],true);
+        assert_eq!(derived["mappings"][0]["intermediate_instance_object"]["path_id"],700);
+        assert_eq!(derived["mappings"][0]["instance_object"]["path_id"],7000);
+
+        let ambiguous_mappings = mappings.iter().cloned().chain(std::iter::once(Mapping {
+            prefab_instance:Ref{file_path:"Assets/Derived.prefab".into(),path_id:200},
+            source_object:Ref{file_path:"Assets/Middle.prefab".into(),path_id:70},
+            instance_object:Ref{file_path:"Assets/Derived.prefab".into(),path_id:701},
+            class_id:Some(1)
+        })).collect::<Vec<_>>();
+        let ambiguous = compose_unity_prefab_variant_scene_mapping(
+            &scene,&chain,0,&prefabs,&ambiguous_mappings
+        );
+        assert_eq!(ambiguous["fully_composed"],false);
+        assert!(ambiguous["unresolved_mappings"][0]["reason"].as_str().unwrap().contains("multiple mappings"));
+    }
+
+    #[test]
+    fn materializes_derived_removal_without_reporting_superseded_base_overrides() {
+        let base_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [{
+                    "instance_object":{"file_path":"Assets/Middle.prefab","path_id":70},
+                    "class_id":1,
+                    "object_overlay":{"applied_properties":[
+                        {"property_path":"m_Name","value":{"String":"Base name"}}
+                    ]}
+                }],
+                "removed_game_objects":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Middle.prefab","path_id":70}
+                }],
+                "removed_components":[],
+                "added_game_objects":[],
+                "added_components":[]
+            }
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[],
+            "suppressed_mappings":[{
+                "intermediate_instance_object":{"file_path":"Assets/Middle.prefab","path_id":70},
+                "suppressed_by":{"operation":"remove_game_object","target":{"file_path":"Assets/Middle.prefab","path_id":70}}
+            }]
+        });
+        let mut scene = Vec::new();
+        let report = materialize_unity_nested_prefab_overlays(&base_export, &composed, &mut scene);
+        assert_eq!(report["unresolved_target_count"],0);
+        assert_eq!(report["unresolved_operation_count"],0);
+        assert_eq!(report["suppressed_operations"],2);
+        assert_eq!(report["fully_materialized"],true);
+        assert!(scene.is_empty());
+    }
+
+    #[test]
+    fn variant_mapping_composition_treats_derived_removal_as_intentional_suppression() {
+        use reconstruction_analysis::{
+            UnityAssetObjectReference as Ref,
+            UnityPrefabInstanceNode as Prefab,
+            UnityPrefabObjectMapping as Mapping,
+        };
+
+        let prefab = |file: &str, id: i64, source: &str, source_id: i64| Prefab {
+            file_path: file.into(), path_id: id,
+            source_prefab: Some(Ref { file_path: source.into(), path_id: source_id }),
+            transform_parent: None, modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: Vec::new(), removed_components: Vec::new(),
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+        };
+        let scene = prefab("level0", 1, "Assets/Derived.prefab", 100);
+        let middle = prefab("Assets/Middle.prefab", 300, "Assets/Base.prefab", 400);
+        let mut derived = prefab("Assets/Derived.prefab", 200, "Assets/Middle.prefab", 300);
+        derived.removed_game_objects.push(Ref {
+            file_path: "Assets/Middle.prefab".into(), path_id: 70,
+        });
+        let chain = vec![
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/Middle.prefab","path_id":400},
+                "root_prefab_instance":{"file_path":"Assets/Middle.prefab","path_id":300}
+            }),
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/Derived.prefab","path_id":100},
+                "root_prefab_instance":{"file_path":"Assets/Derived.prefab","path_id":200}
+            })
+        ];
+        let mappings = vec![
+            Mapping {
+                prefab_instance: Ref { file_path:"Assets/Middle.prefab".into(), path_id:300 },
+                source_object: Ref { file_path:"Assets/Base.prefab".into(), path_id:7 },
+                instance_object: Ref { file_path:"Assets/Middle.prefab".into(), path_id:70 },
+                class_id: Some(1),
+            }
+        ];
+
+        let composed = compose_unity_prefab_variant_scene_mapping(
+            &scene, &chain, 0, &[middle, derived], &mappings
+        );
+        assert_eq!(composed["fully_composed"], true);
+        assert_eq!(composed["source_object_count"], 1);
+        assert_eq!(composed["composed_count"], 0);
+        assert_eq!(composed["suppressed_count"], 1);
+        assert_eq!(composed["unresolved_count"], 0);
+        assert_eq!(composed["mappings"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            composed["suppressed_mappings"][0]["suppressed_by"]["operation"],
+            "remove_game_object"
+        );
+        assert_eq!(
+            composed["suppressed_mappings"][0]["suppressed_by"]["target"]["path_id"],
+            70
+        );
+    }
+
+    #[test]
+    fn composes_three_level_variant_chain_with_intermediate_added_component_removal() {
+        use reconstruction_analysis::{
+            UnityAssetObjectReference as Ref,
+            UnityPrefabInstanceNode as Prefab,
+            UnityPrefabObjectMapping as Mapping,
+        };
+
+        let prefab = |file: &str, id: i64, source: &str, source_id: i64| Prefab {
+            file_path: file.into(), path_id: id,
+            source_prefab: Some(Ref { file_path: source.into(), path_id: source_id }),
+            transform_parent: None, modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: Vec::new(), removed_components: Vec::new(),
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+        };
+        let scene = prefab("level0", 1, "Assets/Derived.prefab", 100);
+        let mut base = prefab("Assets/BaseVariant.prefab", 200, "Assets/Base.prefab", 300);
+        base.added_components.push(Ref {
+            file_path: "Assets/BaseVariant.prefab".into(), path_id: 70,
+        });
+        let mut middle = prefab("Assets/MiddleVariant.prefab", 400, "Assets/BaseVariant.prefab", 200);
+        middle.removed_components.push(Ref {
+            file_path: "Assets/BaseVariant.prefab".into(), path_id: 70,
+        });
+        let derived = prefab("Assets/Derived.prefab", 600, "Assets/MiddleVariant.prefab", 400);
+        let chain = vec![
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/BaseVariant.prefab","path_id":300},
+                "root_prefab_instance":{"file_path":"Assets/BaseVariant.prefab","path_id":200}
+            }),
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/MiddleVariant.prefab","path_id":500},
+                "root_prefab_instance":{"file_path":"Assets/MiddleVariant.prefab","path_id":400}
+            }),
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/Derived.prefab","path_id":100},
+                "root_prefab_instance":{"file_path":"Assets/Derived.prefab","path_id":600}
+            })
+        ];
+        let mappings = vec![
+            Mapping {
+                prefab_instance: Ref { file_path:"Assets/BaseVariant.prefab".into(), path_id:200 },
+                source_object: Ref { file_path:"Assets/Base.prefab".into(), path_id:10 },
+                instance_object: Ref { file_path:"Assets/BaseVariant.prefab".into(), path_id:80 },
+                class_id: Some(23),
+            },
+            Mapping {
+                prefab_instance: Ref { file_path:"Assets/MiddleVariant.prefab".into(), path_id:400 },
+                source_object: Ref { file_path:"Assets/BaseVariant.prefab".into(), path_id:80 },
+                instance_object: Ref { file_path:"Assets/MiddleVariant.prefab".into(), path_id:180 },
+                class_id: Some(23),
+            },
+            Mapping {
+                prefab_instance: Ref { file_path:"Assets/Derived.prefab".into(), path_id:600 },
+                source_object: Ref { file_path:"Assets/MiddleVariant.prefab".into(), path_id:180 },
+                instance_object: Ref { file_path:"Assets/Derived.prefab".into(), path_id:280 },
+                class_id: Some(23),
+            },
+            Mapping {
+                prefab_instance: Ref { file_path:"level0".into(), path_id:1 },
+                source_object: Ref { file_path:"Assets/Derived.prefab".into(), path_id:280 },
+                instance_object: Ref { file_path:"level0".into(), path_id:380 },
+                class_id: Some(23),
+            },
+        ];
+
+        let composed = compose_unity_prefab_variant_scene_mapping(
+            &scene, &chain, 0, &[base, middle, derived], &mappings
+        );
+
+        assert_eq!(composed["source_object_count"], 2);
+        assert_eq!(composed["composed_count"], 1);
+        assert_eq!(composed["suppressed_count"], 1);
+        assert_eq!(composed["unresolved_count"], 0);
+        assert_eq!(composed["fully_composed"], true);
+        assert_eq!(composed["mappings"][0]["intermediate_instance_object"]["path_id"], 80);
+        assert_eq!(composed["mappings"][0]["instance_object"]["path_id"], 380);
+        assert_eq!(composed["suppressed_mappings"][0]["intermediate_instance_object"]["path_id"], 70);
+        assert_eq!(composed["suppressed_mappings"][0]["suppressed_by"]["operation"], "remove_component");
+    }
+
+    #[test]
+    fn composes_three_level_nested_prefab_chain_to_the_concrete_scene() {
+        use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
+        use reconstruction_analysis::UnityAssetObjectReference as Ref;
+        use reconstruction_analysis::UnityGameObjectHierarchyNode as GameObject;
+        use reconstruction_analysis::UnityPrefabObjectMapping as Mapping;
+
+        let root = Prefab {
+            file_path:"level0".into(),path_id:100,
+            source_prefab:Some(Ref{file_path:"assets/character.prefab".into(),path_id:1}),
+            transform_parent:None,modifications:Vec::new(),added_components:Vec::new(),
+            added_game_objects:Vec::new(),removed_components:Vec::new(),
+            removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let middle = Prefab {
+            file_path:"assets/character.prefab".into(),path_id:200,
+            source_prefab:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:2}),
+            transform_parent:Some(Ref{file_path:"assets/character.prefab".into(),path_id:30}),
+            modifications:Vec::new(),added_components:Vec::new(),added_game_objects:Vec::new(),
+            removed_components:Vec::new(),removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let leaf = Prefab {
+            file_path:"assets/weapon.prefab".into(),path_id:300,
+            source_prefab:Some(Ref{file_path:"assets/scope.prefab".into(),path_id:5}),
+            transform_parent:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:40}),
+            modifications:Vec::new(),added_components:Vec::new(),added_game_objects:Vec::new(),
+            removed_components:Vec::new(),removed_game_objects:Vec::new(),unresolved_references:Vec::new()
+        };
+        let game_objects = vec![
+            GameObject {
+                file_path:"assets/character.prefab".into(),path_id:1,
+                transform:Some(Ref{file_path:"assets/character.prefab".into(),path_id:10}),
+                components:Vec::new(),parent:None,children:Vec::new(),name:Some("Character".into()),
+                layer:None,tag:None,active:None,scene_file:None,local_position:None,
+                local_rotation:None,local_scale:None
+            },
+            GameObject {
+                file_path:"assets/character.prefab".into(),path_id:3,
+                transform:Some(Ref{file_path:"assets/character.prefab".into(),path_id:30}),
+                components:Vec::new(),parent:Some(Ref{file_path:"assets/character.prefab".into(),path_id:1}),
+                children:Vec::new(),name:Some("WeaponSocket".into()),layer:None,tag:None,
+                active:None,scene_file:None,local_position:None,local_rotation:None,local_scale:None
+            },
+            GameObject {
+                file_path:"assets/weapon.prefab".into(),path_id:2,
+                transform:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:20}),
+                components:Vec::new(),parent:None,children:Vec::new(),name:Some("Weapon".into()),
+                layer:None,tag:None,active:None,scene_file:None,local_position:None,
+                local_rotation:None,local_scale:None
+            },
+            GameObject {
+                file_path:"assets/weapon.prefab".into(),path_id:4,
+                transform:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:40}),
+                components:Vec::new(),parent:Some(Ref{file_path:"assets/weapon.prefab".into(),path_id:2}),
+                children:Vec::new(),name:Some("ScopeSocket".into()),layer:None,tag:None,
+                active:None,scene_file:None,local_position:None,local_rotation:None,local_scale:None
+            }
+        ];
+        let prefabs = vec![root.clone(),middle.clone(),leaf.clone()];
+        let candidates = build_unity_recursive_nested_prefab_candidates(&root,&prefabs,&game_objects);
+        assert_eq!(candidates.len(),2);
+        assert_eq!(candidates[0]["nesting_depth"],1);
+        assert_eq!(candidates[1]["nesting_depth"],2);
+        assert_eq!(candidates[1]["ownership_verified"],true);
+
+        let mappings = vec![
+            Mapping {
+                instance_object:Ref{file_path:"level0".into(),path_id:3000},
+                source_object:Ref{file_path:"assets/character.prefab".into(),path_id:3},
+                prefab_instance:Ref{file_path:"level0".into(),path_id:100},class_id:Some(1)
+            },
+            Mapping {
+                instance_object:Ref{file_path:"assets/character.prefab".into(),path_id:3},
+                source_object:Ref{file_path:"assets/weapon.prefab".into(),path_id:4},
+                prefab_instance:Ref{file_path:"assets/character.prefab".into(),path_id:200},class_id:Some(1)
+            },
+            Mapping {
+                instance_object:Ref{file_path:"assets/weapon.prefab".into(),path_id:4},
+                source_object:Ref{file_path:"assets/scope.prefab".into(),path_id:7},
+                prefab_instance:Ref{file_path:"assets/weapon.prefab".into(),path_id:300},class_id:Some(1)
+            }
+        ];
+        let composed = compose_unity_recursive_nested_prefab_mappings(
+            &root,&leaf,&prefabs,&game_objects,&mappings
+        );
+        assert_eq!(composed["fully_composed"],true);
+        assert_eq!(composed["chain_depth"],2);
+        assert_eq!(composed["mappings"][0]["source_object"]["path_id"],7);
+        assert_eq!(composed["mappings"][0]["intermediate_instance_object"]["path_id"],4);
+        assert_eq!(composed["mappings"][0]["instance_object"]["file_path"],"level0");
+        assert_eq!(composed["mappings"][0]["instance_object"]["path_id"],3000);
+    }
+
+    #[test]
+    fn reports_surviving_component_references_to_removed_game_objects() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "resolved": true,
+                    "target": {"file_path":"assets/source.prefab","path_id":20}
+                }],
+                "removed_components": [],
+                "added_game_objects": [],
+                "added_components": []
+            }
+        });
+        let composed = serde_json::json!({
+            "mappings": [{
+                "intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":20},
+                "instance_object":{"file_path":"level0","path_id":2}
+            }]
+        });
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":2,
+                "transform":{"file_path":"level0","path_id":22,"parent":null,"children":[]},
+                "components":[{"file_path":"level0","path_id":21}]
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":3,
+                "transform":{"file_path":"level0","path_id":30,"parent":null,"children":[]},
+                "components":[{
+                    "file_path":"level0","path_id":31,
+                    "references":[{
+                        "property_path":"m_Target",
+                        "target_file_path":"level0",
+                        "target_path_id":2,
+                        "target_resolved":true
+                    },{
+                        "property_path":"m_ComponentTarget",
+                        "target_file_path":"level0",
+                        "target_path_id":21,
+                        "target_resolved":true
+                    }]
+                }]
+            })
+        ];
+
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 3);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], false);
+        assert_eq!(scene[0]["components"][0]["references"][1]["target_resolved"], false);
+        assert_eq!(report["removed_components_materialized"], 1);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter()
+            .any(|operation| operation["removed_target"]["path_id"] == 21
+                && operation["reason"] == "surviving component still references a removed GameObject, Transform, or component"));
+    }
+
+    #[test]
+    fn materializes_composed_nested_prefab_scalar_overrides_into_scene_copies() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [
+                    {
+                        "instance_object": {"file_path":"assets/character.prefab","path_id":20},
+                        "class_id": 1,
+                        "object_overlay": {"applied_properties":[
+                            {"property_path":"m_Name","value":{"String":"Nested weapon"}},
+                            {"property_path":"m_IsActive","value":{"Bool":false}}
+                        ]}
+                    },
+                    {
+                        "instance_object": {"file_path":"assets/character.prefab","path_id":21},
+                        "class_id": 4,
+                        "object_overlay": {"applied_properties":[
+                            {"property_path":"m_LocalPosition.x","value":{"Float":12.5}}
+                        ]}
+                    }
+                ],
+                "added_game_objects": [],
+                "added_components": [],
+                "removed_game_objects": [],
+                "removed_components": []
+            }
+        });
+        let composed = serde_json::json!({
+            "fully_composed": true,
+            "mappings": [
+                {
+                    "intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":20},
+                    "instance_object":{"file_path":"level0","path_id":200}
+                },
+                {
+                    "intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":21},
+                    "instance_object":{"file_path":"level0","path_id":201}
+                }
+            ]
+        });
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":200,"name":"Original","active":true,
+            "transform":{"file_path":"level0","path_id":201,"local_position":[0.0,0.0,0.0],
+                "local_rotation":[0.0,0.0,0.0,1.0],"local_scale":[1.0,1.0,1.0]},
+            "components":[]
+        })];
+
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["scalar_overlays_applied"], 3);
+        assert_eq!(report["object_and_transform_overlays_applied"], 3);
+        assert_eq!(report["unresolved_target_count"], 0);
+        assert_eq!(report["scalar_overlays_materialized"], true);
+        assert_eq!(report["fully_materialized"], true);
+        assert_eq!(scene[0]["name"], "Nested weapon");
+        assert_eq!(scene[0]["active"], false);
+        assert_eq!(scene[0]["transform"]["local_position"][0], 12.5);
+    }
+
+    #[test]
+    fn materializes_nested_component_scalar_overrides_without_replacing_reference_edges() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {"objects":[{
+                "instance_object":{"file_path":"assets/character.prefab","path_id":30},
+                "class_id":23,
+                "component_overlay":{"applied_properties":[
+                    {"property_path":"m_Enabled","value":{"Bool":false}},
+                    {"property_path":"m_Opacity","value":{"Float":0.25}}
+                ]}
+            }]}
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[{
+                "intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":30},
+                "instance_object":{"file_path":"level0","path_id":300}
+            }]
+        });
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":200,
+            "components":[{
+                "file_path":"level0","path_id":300,"enabled":true,
+                "properties":[{"property_path":"m_Opacity","value":{"Float":1.0}}],
+                "references":[{"property_path":"m_Mesh","target_file_path":"assets/shared.assets","target_path_id":77,"target_resolved":true}]
+            }]
+        })];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["component_overlays_applied"], 2);
+        assert_eq!(report["scalar_overlays_materialized"], true);
+        assert_eq!(scene[0]["components"][0]["enabled"], false);
+        assert_eq!(scene[0]["components"][0]["properties"][0]["value"]["Float"], 0.25);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 77);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], true);
+    }
+
+    #[test]
+    fn remaps_nested_prefab_component_pptr_to_the_composed_scene_instance() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {"objects":[
+                {
+                    "instance_object":{"file_path":"assets/character.prefab","path_id":30},
+                    "source_object":{"file_path":"assets/character.prefab","path_id":3},
+                    "class_id":23,
+                    "component_overlay":{"applied_properties":[
+                        {"property_path":"m_Target","object_reference":{"file_path":"assets/character.prefab","path_id":4}}
+                    ]}
+                },
+                {
+                    "instance_object":{"file_path":"assets/character.prefab","path_id":31},
+                    "source_object":{"file_path":"assets/character.prefab","path_id":4},
+                    "class_id":1,
+                    "object_overlay":{"applied_properties":[]}
+                }
+            ]}
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":30},"instance_object":{"file_path":"level0","path_id":300}},
+                {"intermediate_instance_object":{"file_path":"assets/character.prefab","path_id":31},"instance_object":{"file_path":"level0","path_id":301}}
+            ]
+        });
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":200,
+            "components":[{
+                "file_path":"level0","path_id":300,
+                "references":[{"property_path":"m_Target","target_file_path":"assets/character.prefab","target_path_id":4,"target_resolved":true}]
+            }]
+        })];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["reference_overrides_applied"], 1);
+        assert_eq!(report["unresolved_reference_override_count"], 0);
+        assert_eq!(report["reference_overrides_materialized"], true);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_file_path"], "level0");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 301);
+    }
+
+    #[test]
+    fn removes_uniquely_mapped_nested_prefab_game_object_subtree_and_component() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "target":{"file_path":"assets/parent.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components": [{
+                    "target":{"file_path":"assets/parent.prefab","path_id":31},
+                    "resolved":true
+                }],
+                "added_game_objects": [],
+                "added_components": []
+            }
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":31},"instance_object":{"file_path":"level0","path_id":301}}
+            ]
+        });
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":100,
+                "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[{"file_path":"level0","path_id":201}]},
+                "components":[]
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":200,
+                "transform":{"file_path":"level0","path_id":201,"parent":{"file_path":"level0","path_id":101},"children":[]},
+                "components":[{"file_path":"level0","path_id":301}]
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":300,
+                "transform":{"file_path":"level0","path_id":302,"parent":null,"children":[]},
+                "components":[{"file_path":"level0","path_id":303}]
+            })
+        ];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["removed_game_objects_materialized"], 2);
+        assert_eq!(report["removed_components_materialized"], 1);
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 300);
+        assert_eq!(scene[0]["components"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn materializes_nested_prefab_added_game_objects_and_components_with_unique_mappings() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "added_game_objects": [{
+                    "target":{"file_path":"assets/parent.prefab","path_id":50},
+                    "resolved":true,
+                    "game_object":{
+                        "file_path":"assets/parent.prefab","path_id":50,
+                        "name":"Nested addition","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"assets/parent.prefab","path_id":51},
+                        "local_position":[1.0,2.0,3.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":null,"children":[],"components":[]
+                    }
+                }],
+                "added_components": [{
+                    "target":{"file_path":"assets/parent.prefab","path_id":61},
+                    "resolved":true,
+                    "component":{
+                        "file_path":"assets/parent.prefab","path_id":61,
+                        "owner":{"file_path":"assets/parent.prefab","path_id":50},
+                        "kind":"MeshRenderer","enabled":true,"properties":[],"references":[]
+                    }
+                }],
+                "removed_game_objects":[],
+                "removed_components":[]
+            }
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":50},"instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":51},"instance_object":{"file_path":"level0","path_id":501}},
+                {"intermediate_instance_object":{"file_path":"assets/parent.prefab","path_id":61},"instance_object":{"file_path":"level0","path_id":601}}
+            ]
+        });
+        let mut scene = Vec::new();
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["added_game_objects_materialized"], 1);
+        assert_eq!(report["added_components_materialized"], 1);
+        assert_eq!(report["unresolved_operation_count"], 0);
+        assert_eq!(report["unmaterialized_add_remove_operation_count"], 0);
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 500);
+        assert_eq!(scene[0]["name"], "Nested addition");
+        assert_eq!(scene[0]["transform"]["path_id"], 501);
+        assert_eq!(scene[0]["components"][0]["path_id"], 601);
+        assert_eq!(scene[0]["components"][0]["owner"]["path_id"], 500);
+    }
+
+    #[test]
+    fn refuses_added_nested_game_object_when_its_parent_was_removed() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "target":{"file_path":"assets/source.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components": [],
+                "added_game_objects": [{
+                    "target":{"file_path":"assets/source.prefab","path_id":50},
+                    "resolved":true,
+                    "game_object":{
+                        "file_path":"assets/source.prefab","path_id":50,
+                        "name":"Orphaned addition","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"assets/source.prefab","path_id":51},
+                        "local_position":[0.0,0.0,0.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":{"file_path":"assets/source.prefab","path_id":11},
+                        "children":[],"components":[]
+                    }
+                }],
+                "added_components": []
+            }
+        });
+        let composed = serde_json::json!({
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":11},"instance_object":{"file_path":"level0","path_id":101}},
+                {"intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":50},"instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"assets/source.prefab","path_id":51},"instance_object":{"file_path":"level0","path_id":501}}
+            ]
+        });
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert!(scene.is_empty());
+        assert_eq!(report["removed_game_objects_materialized"], 1);
+        assert_eq!(report["added_game_objects_materialized"], 0);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
+            operation["reason"] == "added GameObject parent was removed by another operation"
+        }));
+    }
+
+    #[test]
+    fn marks_added_game_object_reference_unresolved_when_pending_target_is_rejected() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Parent",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let export = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[{
+                    "target":{"file_path":"Assets/Batch.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components":[],
+                "added_components":[],
+                "added_game_objects":[
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":40},
+                        "game_object":{
+                            "file_path":"Assets/Batch.prefab","path_id":40,
+                            "name":"Surviving owner","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":41},
+                            "parent":null,"children":[],
+                            "components":[{
+                                "file_path":"Assets/Batch.prefab","path_id":42,
+                                "kind":"MonoBehaviour","enabled":true,"properties":[],
+                                "references":[{
+                                    "property_path":"m_Target",
+                                    "target_file_path":"Assets/Batch.prefab",
+                                    "target_path_id":50,"target_resolved":true
+                                }]
+                            }]
+                        }
+                    },
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":50},
+                        "game_object":{
+                            "file_path":"Assets/Batch.prefab","path_id":50,
+                            "name":"Rejected child","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":51},
+                            "parent":{"file_path":"Assets/Batch.prefab","path_id":11},
+                            "children":[],"components":[]
+                        }
+                    }
+                ]
+            }
+        });
+        let mapping = serde_json::json!({
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":10},
+                 "instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":11},
+                 "instance_object":{"file_path":"level0","path_id":101}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":40},
+                 "instance_object":{"file_path":"level0","path_id":400}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":41},
+                 "instance_object":{"file_path":"level0","path_id":401}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":42},
+                 "instance_object":{"file_path":"level0","path_id":402}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":50},
+                 "instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":51},
+                 "instance_object":{"file_path":"level0","path_id":501}}
+            ]
+        });
+
+        let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
+
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 400);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 500);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], false);
+        assert_eq!(report["added_game_objects_materialized"], 1);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
+            operation["reason"] == "added GameObject reference targets another added object that did not materialize"
+        }));
+    }
+
+    #[test]
+    fn refuses_variant_added_game_object_when_an_earlier_variant_removed_its_parent() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Base parent","components":[],
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]}
+        })];
+        let base_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[{
+                    "target":{"file_path":"Assets/Base.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components":[],
+                "added_game_objects":[],
+                "added_components":[]
+            }
+        });
+        let base_mapping = serde_json::json!({
+            "mappings":[{
+                "intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},
+                "instance_object":{"file_path":"level0","path_id":100}
+            }]
+        });
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &base_removal,&base_mapping,&mut scene
+        );
+        assert_eq!(base_report["removed_game_objects_materialized"],1);
+        assert!(scene.is_empty());
+
+        let derived_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[],
+                "removed_components":[],
+                "added_game_objects":[{
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":50},
+                    "resolved":true,
+                    "game_object":{
+                        "file_path":"Assets/Derived.prefab","path_id":50,
+                        "name":"Orphaned child","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"Assets/Derived.prefab","path_id":51},
+                        "local_position":[0.0,0.0,0.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":{"file_path":"Assets/Derived.prefab","path_id":11},
+                        "children":[],"components":[]
+                    }
+                }],
+                "added_components":[]
+            }
+        });
+        let derived_mapping = serde_json::json!({
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":50},"instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":51},"instance_object":{"file_path":"level0","path_id":501}},
+                {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":11},"instance_object":{"file_path":"level0","path_id":101}}
+            ]
+        });
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &derived_addition,&derived_mapping,&mut scene
+        );
+        assert!(scene.is_empty());
+        assert_eq!(derived_report["added_game_objects_materialized"],0);
+        assert_eq!(derived_report["fully_materialized"],false);
+        assert!(derived_report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
+            operation["reason"] == "added GameObject parent is absent from the scene after earlier materialization"
+        }));
+    }
+
+    #[test]
+    fn derived_variant_removes_game_object_added_by_base_variant() {
+        let mut scene = Vec::new();
+        let base_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[],
+                "removed_components":[],
+                "added_game_objects":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Base.prefab","path_id":10},
+                    "game_object":{
+                        "file_path":"Assets/Base.prefab","path_id":10,
+                        "name":"Added by base","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"Assets/Base.prefab","path_id":11},
+                        "local_position":[0.0,0.0,0.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":null,"children":[],
+                        "components":[{"file_path":"Assets/Base.prefab","path_id":12,"owner":{"file_path":"Assets/Base.prefab","path_id":10},"references":[]}]
+                    }
+                }],
+                "added_components":[]
+            }
+        });
+        let base_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":11},"instance_object":{"file_path":"level0","path_id":101}},
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":12},"instance_object":{"file_path":"level0","path_id":102}}
+        ]});
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &base_addition,&base_mapping,&mut scene
+        );
+        assert_eq!(base_report["added_game_objects_materialized"],1);
+        assert_eq!(scene.len(),1);
+        assert_eq!(scene[0]["components"][0]["path_id"],102);
+
+        let derived_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":20}
+                }],
+                "removed_components":[],
+                "added_game_objects":[],
+                "added_components":[]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":20},"instance_object":{"file_path":"level0","path_id":100}}
+        ]});
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &derived_removal,&derived_mapping,&mut scene
+        );
+        assert!(scene.is_empty());
+        assert_eq!(derived_report["removed_game_objects_materialized"],1);
+        assert_eq!(derived_report["removed_components_materialized"],1);
+        assert_eq!(derived_report["fully_materialized"],true);
+    }
+
+    #[test]
+    fn reports_surviving_component_references_to_removed_component_without_game_object_removal() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],
+                "removed_components":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Source.prefab","path_id":20}
+                }],
+                "added_game_objects":[],"added_components":[]
+            }
+        });
+        let composed = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Source.prefab","path_id":20},
+             "instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":100,
+                "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+                "components":[{"file_path":"level0","path_id":200,"references":[]}]
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":300,
+                "transform":{"file_path":"level0","path_id":301,"parent":null,"children":[]},
+                "components":[{
+                    "file_path":"level0","path_id":302,
+                    "references":[{
+                        "property_path":"m_TargetComponent",
+                        "target_file_path":"level0","target_path_id":200,
+                        "target_resolved":true
+                    }]
+                }]
+            })
+        ];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export,&composed,&mut scene);
+        assert_eq!(scene.len(),2);
+        assert!(scene[0]["components"].as_array().unwrap().is_empty());
+        assert_eq!(scene[1]["components"][0]["references"][0]["target_resolved"],false);
+        assert_eq!(report["removed_components_materialized"],1);
+        assert_eq!(report["fully_materialized"],false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|entry| {
+            entry["removed_target"]["path_id"] == 200
+                && entry["reason"] == "surviving component still references a removed GameObject, Transform, or component"
+        }));
+    }
+
+    #[test]
+    fn derived_variant_removes_component_added_by_base_variant() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Owner",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let base_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],"removed_components":[],
+                "added_game_objects":[],
+                "added_components":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Base.prefab","path_id":20},
+                    "component":{
+                        "file_path":"Assets/Base.prefab","path_id":20,
+                        "owner":{"file_path":"Assets/Base.prefab","path_id":10},
+                        "kind":"MeshRenderer","enabled":true,"properties":[],"references":[]
+                    }
+                }]
+            }
+        });
+        let base_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":20},"instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let base_report = materialize_unity_nested_prefab_overlays(&base_addition,&base_mapping,&mut scene);
+        assert_eq!(base_report["added_components_materialized"],1);
+        assert_eq!(scene[0]["components"][0]["path_id"],200);
+
+        let derived_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],
+                "removed_components":[{"resolved":true,"target":{"file_path":"Assets/Derived.prefab","path_id":30}}],
+                "added_game_objects":[],"added_components":[]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":30},"instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let derived_report = materialize_unity_nested_prefab_overlays(&derived_removal,&derived_mapping,&mut scene);
+        assert!(scene[0]["components"].as_array().unwrap().is_empty());
+        assert_eq!(derived_report["removed_components_materialized"],1);
+        assert_eq!(derived_report["fully_materialized"],true);
+    }
+
+    #[test]
+    fn resolves_added_game_object_references_independent_of_operation_order() {
+        let mut scene = vec![];
+        let export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [],
+                "removed_components": [],
+                "added_components": [],
+                "added_game_objects": [
+                    {
+                        "resolved": true,
+                        "target": {"file_path":"Assets/Batch.prefab","path_id":10},
+                        "game_object": {
+                            "file_path":"Assets/Batch.prefab","path_id":10,
+                            "name":"First","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":11},
+                            "parent":null,"children":[],
+                            "components":[{
+                                "file_path":"Assets/Batch.prefab","path_id":12,
+                                "kind":"MonoBehaviour","enabled":true,"properties":[],
+                                "references":[{
+                                    "property_path":"m_Other",
+                                    "target_file_path":"Assets/Batch.prefab",
+                                    "target_path_id":20,"target_resolved":true
+                                },{
+                                    "property_path":"m_OtherTransform",
+                                    "target_file_path":"Assets/Batch.prefab",
+                                    "target_path_id":21,"target_resolved":true
+                                },{
+                                    "property_path":"m_OtherComponent",
+                                    "target_file_path":"Assets/Batch.prefab",
+                                    "target_path_id":22,"target_resolved":true
+                                }]
+                            }]
+                        }
+                    },
+                    {
+                        "resolved": true,
+                        "target": {"file_path":"Assets/Batch.prefab","path_id":20},
+                        "game_object": {
+                            "file_path":"Assets/Batch.prefab","path_id":20,
+                            "name":"Second","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":21},
+                            "parent":null,"children":[],"components":[{
+                                "file_path":"Assets/Batch.prefab","path_id":22,
+                                "kind":"BoxCollider","enabled":true,"properties":[],"references":[]
+                            }]
+                        }
+                    }
+                ]
+            }
+        });
+        let mapping = serde_json::json!({
+            "mappings": [
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":10},
+                 "instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":11},
+                 "instance_object":{"file_path":"level0","path_id":101}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":12},
+                 "instance_object":{"file_path":"level0","path_id":102}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":20},
+                 "instance_object":{"file_path":"level0","path_id":200}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":21},
+                 "instance_object":{"file_path":"level0","path_id":201}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":22},
+                 "instance_object":{"file_path":"level0","path_id":202}}
+            ]
+        });
+
+        let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
+
+        assert_eq!(scene.len(), 2);
+        assert_eq!(scene[0]["path_id"], 100);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_file_path"], "level0");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 200);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], true);
+        assert_eq!(scene[0]["components"][0]["references"][1]["target_path_id"], 201);
+        assert_eq!(scene[0]["components"][0]["references"][1]["target_resolved"], true);
+        assert_eq!(scene[0]["components"][0]["references"][2]["target_path_id"], 202);
+        assert_eq!(scene[0]["components"][0]["references"][2]["target_resolved"], true);
+        assert_eq!(scene[1]["path_id"], 200);
+        assert_eq!(scene[1]["components"][0]["path_id"], 202);
+        assert_eq!(report["added_game_objects_materialized"], 2);
+        assert_eq!(report["fully_materialized"], true);
+        assert_eq!(report["unresolved_operation_count"], 0);
+    }
+
+    #[test]
+    fn reports_added_game_object_parent_when_pending_parent_is_rejected() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Removed parent",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "target":{"file_path":"Assets/Batch.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components": [],
+                "added_components": [],
+                "added_game_objects": [
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":40},
+                        "game_object":{
+                            "file_path":"Assets/Batch.prefab","path_id":40,
+                            "name":"Child added before its parent","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":41},
+                            "parent":{"file_path":"Assets/Batch.prefab","path_id":51},
+                            "children":[],"components":[]
+                        }
+                    },
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":50},
+                        "game_object":{
+                            "file_path":"Assets/Batch.prefab","path_id":50,
+                            "name":"Rejected parent","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":51},
+                            "parent":{"file_path":"Assets/Batch.prefab","path_id":11},
+                            "children":[],"components":[]
+                        }
+                    }
+                ]
+            }
+        });
+        let mapping = serde_json::json!({
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":10},
+                 "instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":11},
+                 "instance_object":{"file_path":"level0","path_id":101}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":40},
+                 "instance_object":{"file_path":"level0","path_id":400}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":41},
+                 "instance_object":{"file_path":"level0","path_id":401}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":50},
+                 "instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":51},
+                 "instance_object":{"file_path":"level0","path_id":501}}
+            ]
+        });
+
+        let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
+
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 400);
+        assert_eq!(scene[0]["transform"]["parent"]["path_id"], 501);
+        assert_eq!(scene[0]["transform"]["parent_resolved"], false);
+        assert_eq!(report["added_game_objects_materialized"], 1);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
+            operation["hierarchy_edge"] == "parent"
+                && operation["reason"] == "added GameObject hierarchy parent target did not materialize"
+        }));
+    }
+
+    #[test]
+    fn reports_added_game_object_child_when_pending_child_is_rejected() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Removed parent",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "target":{"file_path":"Assets/Batch.prefab","path_id":10},
+                    "resolved":true
+                }],
+                "removed_components": [],
+                "added_components": [],
+                "added_game_objects": [
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":40},
+                        "game_object":{
+                            "file_path":"Assets/Batch.prefab","path_id":40,
+                            "name":"Parent with deferred child","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":41},
+                            "parent":null,
+                            "children":[{"file_path":"Assets/Batch.prefab","path_id":51}],
+                            "components":[]
+                        }
+                    },
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":50},
+                        "game_object":{
+                            "file_path":"Assets/Batch.prefab","path_id":50,
+                            "name":"Rejected child","active":true,"layer":0,"tag":"Untagged",
+                            "transform":{"file_path":"Assets/Batch.prefab","path_id":51},
+                            "parent":{"file_path":"Assets/Batch.prefab","path_id":11},
+                            "children":[],"components":[]
+                        }
+                    }
+                ]
+            }
+        });
+        let mapping = serde_json::json!({
+            "mappings":[
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":10},
+                 "instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":11},
+                 "instance_object":{"file_path":"level0","path_id":101}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":40},
+                 "instance_object":{"file_path":"level0","path_id":400}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":41},
+                 "instance_object":{"file_path":"level0","path_id":401}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":50},
+                 "instance_object":{"file_path":"level0","path_id":500}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":51},
+                 "instance_object":{"file_path":"level0","path_id":501}}
+            ]
+        });
+
+        let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
+
+        assert_eq!(scene.len(), 1);
+        let added_parent = scene.iter().find(|object| object["path_id"] == 400).unwrap();
+        assert_eq!(added_parent["transform"]["children"][0]["path_id"], 501);
+        assert_eq!(added_parent["transform"]["children"][0]["target_resolved"], false);
+        assert_eq!(report["added_game_objects_materialized"], 1);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|operation| {
+            operation["hierarchy_edge"] == "child"
+                && operation["reason"] == "added GameObject hierarchy child target did not materialize"
+        }));
+    }
+
+    #[test]
+    fn resolves_added_component_references_independent_of_operation_order() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Owner",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [],
+                "removed_components": [],
+                "added_game_objects": [],
+                "added_components": [
+                    {
+                        "resolved": true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":30},
+                        "component":{
+                            "file_path":"Assets/Batch.prefab","path_id":30,
+                            "owner":{"file_path":"Assets/Batch.prefab","path_id":10},
+                            "kind":"MonoBehaviour","enabled":true,"properties":[],
+                            "references":[{
+                                "property_path":"m_Other",
+                                "target_file_path":"Assets/Batch.prefab",
+                                "target_path_id":31,"target_resolved":true
+                            }]
+                        }
+                    },
+                    {
+                        "resolved": true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":31},
+                        "component":{
+                            "file_path":"Assets/Batch.prefab","path_id":31,
+                            "owner":{"file_path":"Assets/Batch.prefab","path_id":10},
+                            "kind":"BoxCollider","enabled":true,"properties":[],"references":[]
+                        }
+                    }
+                ]
+            }
+        });
+        let mapping = serde_json::json!({
+            "mappings": [
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":10},
+                 "instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":30},
+                 "instance_object":{"file_path":"level0","path_id":300}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":31},
+                 "instance_object":{"file_path":"level0","path_id":301}}
+            ]
+        });
+
+        let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
+
+        assert_eq!(scene[0]["components"].as_array().unwrap().len(), 2);
+        assert_eq!(scene[0]["components"][0]["path_id"], 300);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_file_path"], "level0");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"], 301);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"], true);
+        assert_eq!(scene[0]["components"][1]["path_id"], 301);
+        assert_eq!(report["added_components_materialized"], 2);
+        assert_eq!(report["fully_materialized"], true);
+        assert_eq!(report["unresolved_operation_count"], 0);
+    }
+
+    #[test]
+    fn marks_added_component_reference_unresolved_when_pending_component_owner_was_removed() {
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":100,"name":"Surviving owner",
+                "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+                "components":[]
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":200,"name":"Removed owner",
+                "transform":{"file_path":"level0","path_id":201,"parent":null,"children":[]},
+                "components":[]
+            })
+        ];
+        let export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [],
+                "removed_game_objects": [{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Batch.prefab","path_id":20}
+                }],
+                "removed_components": [],
+                "added_game_objects": [],
+                "added_components": [
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":30},
+                        "component":{
+                            "file_path":"Assets/Batch.prefab","path_id":30,
+                            "owner":{"file_path":"Assets/Batch.prefab","path_id":10},
+                            "kind":"MonoBehaviour","enabled":true,"properties":[],
+                            "references":[{
+                                "property_path":"m_Other",
+                                "target_file_path":"Assets/Batch.prefab",
+                                "target_path_id":31,"target_resolved":true
+                            }]
+                        }
+                    },
+                    {
+                        "resolved":true,
+                        "target":{"file_path":"Assets/Batch.prefab","path_id":31},
+                        "component":{
+                            "file_path":"Assets/Batch.prefab","path_id":31,
+                            "owner":{"file_path":"Assets/Batch.prefab","path_id":20},
+                            "kind":"BoxCollider","enabled":true,"properties":[],"references":[]
+                        }
+                    }
+                ]
+            }
+        });
+        let mapping = serde_json::json!({
+            "mappings": [
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":10},
+                 "instance_object":{"file_path":"level0","path_id":100}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":20},
+                 "instance_object":{"file_path":"level0","path_id":200}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":30},
+                 "instance_object":{"file_path":"level0","path_id":300}},
+                {"intermediate_instance_object":{"file_path":"Assets/Batch.prefab","path_id":31},
+                 "instance_object":{"file_path":"level0","path_id":301}}
+            ]
+        });
+
+        let report = materialize_unity_nested_prefab_overlays(&export, &mapping, &mut scene);
+
+        assert_eq!(scene.len(), 1);
+        assert_eq!(scene[0]["path_id"], 100);
+        assert_eq!(scene[0]["components"].as_array().unwrap().len(), 1);
+        assert_eq!(scene[0]["components"][0]["path_id"], 300);
+        let reference = &scene[0]["components"][0]["references"][0];
+        assert_eq!(reference["target_file_path"], "level0");
+        assert_eq!(reference["target_path_id"], 301);
+        assert_eq!(reference["target_resolved"], false);
+        assert_eq!(report["removed_game_objects_materialized"], 1);
+        assert_eq!(report["added_components_materialized"], 1);
+        assert_eq!(report["fully_materialized"], false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|entry| {
+            entry["operation"] == "add_component"
+                && entry["component"]["path_id"] == 300
+                && entry["unresolved_target"]["path_id"] == 301
+                && entry["reason"] == "added component reference targets another added component that did not materialize"
+        }));
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|entry| {
+            entry["operation"] == "add_component"
+                && entry["target"]["path_id"] == 31
+                && entry["reason"] == "added component owner was removed by another operation"
+        }));
+    }
+
+    #[test]
+    fn refuses_added_component_reference_to_target_removed_by_an_earlier_variant() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Owner",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[]
+        })];
+        let removed_target = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[{
+                    "resolved":true,"target":{"file_path":"Assets/Base.prefab","path_id":10}
+                }],
+                "removed_components":[],"added_game_objects":[],"added_components":[]
+            }
+        });
+        let removal_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},
+             "instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        scene.push(serde_json::json!({
+            "file_path":"level0","path_id":200,"name":"Will be removed",
+            "transform":{"file_path":"level0","path_id":201,"parent":null,"children":[]},
+            "components":[]
+        }));
+        let removal = materialize_unity_nested_prefab_overlays(
+            &removed_target,&removal_mapping,&mut scene
+        );
+        assert_eq!(removal["removed_game_objects_materialized"],1);
+        assert_eq!(scene.len(),1);
+
+        let derived_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],"removed_components":[],
+                "added_game_objects":[],
+                "added_components":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":30},
+                    "component":{
+                        "file_path":"Assets/Derived.prefab","path_id":30,
+                        "owner":{"file_path":"Assets/Derived.prefab","path_id":1},
+                        "kind":"MonoBehaviour","enabled":true,"properties":[],
+                        "references":[{
+                            "property_path":"m_Target",
+                            "target_file_path":"Assets/Derived.prefab",
+                            "target_path_id":10,"target_resolved":true
+                        }]
+                    }
+                }]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":1},
+             "instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":30},
+             "instance_object":{"file_path":"level0","path_id":300}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":10},
+             "instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let report = materialize_unity_nested_prefab_overlays(
+            &derived_addition,&derived_mapping,&mut scene
+        );
+        assert!(scene[0]["components"].as_array().unwrap().is_empty());
+        assert_eq!(report["added_components_materialized"],0);
+        assert_eq!(report["fully_materialized"],false);
+        assert!(report["unresolved_operations"].as_array().unwrap().iter().any(|entry| {
+            entry["operation"] == "add_component"
+                && entry["reason"] == "added component contains a reference without a unique scene mapping"
+        }));
+    }
+
+    #[test]
+    fn derived_variant_readds_component_removed_by_base_variant() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Owner",
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]},
+            "components":[{
+                "file_path":"level0","path_id":200,"owner":{"file_path":"level0","path_id":100},
+                "kind":"MeshRenderer","enabled":true,"properties":[],"references":[]
+            }]
+        })];
+        let base_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],
+                "removed_components":[{"resolved":true,"target":{"file_path":"Assets/Base.prefab","path_id":20}}],
+                "added_game_objects":[],"added_components":[]
+            }
+        });
+        let base_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":20},"instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let base_report = materialize_unity_nested_prefab_overlays(&base_removal,&base_mapping,&mut scene);
+        assert!(scene[0]["components"].as_array().unwrap().is_empty());
+        assert_eq!(base_report["removed_components_materialized"],1);
+
+        let derived_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],"removed_game_objects":[],"removed_components":[],
+                "added_game_objects":[],
+                "added_components":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":30},
+                    "component":{
+                        "file_path":"Assets/Derived.prefab","path_id":30,
+                        "owner":{"file_path":"Assets/Derived.prefab","path_id":10},
+                        "kind":"BoxCollider","enabled":true,"properties":[],"references":[]
+                    }
+                }]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":30},"instance_object":{"file_path":"level0","path_id":200}}
+        ]});
+        let derived_report = materialize_unity_nested_prefab_overlays(&derived_addition,&derived_mapping,&mut scene);
+        assert_eq!(scene[0]["components"].as_array().unwrap().len(),1);
+        assert_eq!(scene[0]["components"][0]["path_id"],200);
+        assert_eq!(scene[0]["components"][0]["kind"],"BoxCollider");
+        assert_eq!(scene[0]["components"][0]["owner"]["path_id"],100);
+        assert_eq!(derived_report["added_components_materialized"],1);
+        assert_eq!(derived_report["fully_materialized"],true);
+    }
+
+    #[test]
+    fn derived_variant_restores_surviving_pptr_only_with_an_explicit_composed_mapping() {
+        let mut scene = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":100,"name":"Original","components":[],
+                "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":200,"name":"Reference owner",
+                "transform":{"file_path":"level0","path_id":201,"parent":null,"children":[]},
+                "components":[{
+                    "file_path":"level0","path_id":202,
+                    "references":[{
+                        "property_path":"m_Target",
+                        "target_file_path":"level0","target_path_id":100,
+                        "target_resolved":true
+                    }]
+                }]
+            })
+        ];
+        let base_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Base.prefab","path_id":10}
+                }],
+                "removed_components":[],"added_game_objects":[],"added_components":[]
+            }
+        });
+        let base_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},
+             "instance_object":{"file_path":"level0","path_id":100}}
+        ]});
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &base_removal,&base_mapping,&mut scene
+        );
+        assert_eq!(base_report["fully_materialized"],false);
+        assert_eq!(scene[0]["path_id"],200);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"],false);
+
+        let derived_readd_and_override = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[{
+                    "source_object":{"file_path":"Assets/Derived.prefab","path_id":30},
+                    "instance_object":{"file_path":"Assets/Derived.prefab","path_id":30},
+                    "class_id":23,
+                    "component_overlay":{"applied_properties":[{
+                        "property_path":"m_Target",
+                        "object_reference":{"file_path":"Assets/Derived.prefab","path_id":20}
+                    }]}
+                }],
+                "removed_game_objects":[],"removed_components":[],
+                "added_game_objects":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":20},
+                    "game_object":{
+                        "file_path":"Assets/Derived.prefab","path_id":20,
+                        "name":"Reintroduced by derived","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"Assets/Derived.prefab","path_id":21},
+                        "local_position":[0.0,0.0,0.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":null,"children":[],"components":[]
+                    }
+                }],
+                "added_components":[]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":20},
+             "instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":21},
+             "instance_object":{"file_path":"level0","path_id":101}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":30},
+             "instance_object":{"file_path":"level0","path_id":202}}
+        ]});
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &derived_readd_and_override,&derived_mapping,&mut scene
+        );
+        assert_eq!(scene.len(),2);
+        assert_eq!(scene[1]["name"],"Reintroduced by derived");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_file_path"],"level0");
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_path_id"],100);
+        assert_eq!(scene[0]["components"][0]["references"][0]["target_resolved"],true);
+        assert_eq!(derived_report["reference_overrides_applied"],1);
+        assert_eq!(derived_report["added_game_objects_materialized"],1);
+        assert_eq!(derived_report["fully_materialized"],true);
+    }
+
+    #[test]
+    fn derived_variant_readds_game_object_removed_by_base_variant() {
+        let mut scene = vec![serde_json::json!({
+            "file_path":"level0","path_id":100,"name":"Original","components":[],
+            "transform":{"file_path":"level0","path_id":101,"parent":null,"children":[]}
+        })];
+        let base_removal = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Base.prefab","path_id":10}
+                }],
+                "removed_components":[],
+                "added_game_objects":[],
+                "added_components":[]
+            }
+        });
+        let base_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Base.prefab","path_id":10},"instance_object":{"file_path":"level0","path_id":100}}
+        ]});
+        let base_report = materialize_unity_nested_prefab_overlays(
+            &base_removal,&base_mapping,&mut scene
+        );
+        assert!(scene.is_empty());
+        assert_eq!(base_report["removed_game_objects_materialized"],1);
+
+        let derived_addition = serde_json::json!({
+            "instance_snapshot":{
+                "objects":[],
+                "removed_game_objects":[],
+                "removed_components":[],
+                "added_game_objects":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Derived.prefab","path_id":20},
+                    "game_object":{
+                        "file_path":"Assets/Derived.prefab","path_id":20,
+                        "name":"Reintroduced by derived","active":true,"layer":0,"tag":"Untagged",
+                        "transform":{"file_path":"Assets/Derived.prefab","path_id":21},
+                        "local_position":[0.0,0.0,0.0],
+                        "local_rotation":[0.0,0.0,0.0,1.0],
+                        "local_scale":[1.0,1.0,1.0],
+                        "parent":null,"children":[],"components":[]
+                    }
+                }],
+                "added_components":[]
+            }
+        });
+        let derived_mapping = serde_json::json!({"mappings":[
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":20},"instance_object":{"file_path":"level0","path_id":100}},
+            {"intermediate_instance_object":{"file_path":"Assets/Derived.prefab","path_id":21},"instance_object":{"file_path":"level0","path_id":101}}
+        ]});
+        let derived_report = materialize_unity_nested_prefab_overlays(
+            &derived_addition,&derived_mapping,&mut scene
+        );
+        assert_eq!(scene.len(),1);
+        assert_eq!(scene[0]["name"],"Reintroduced by derived");
+        assert_eq!(scene[0]["transform"]["path_id"],101);
+        assert_eq!(derived_report["added_game_objects_materialized"],1);
+        assert_eq!(derived_report["fully_materialized"],true);
+    }
+
+    #[test]
+    fn refuses_nested_prefab_scalar_overlay_when_scene_mapping_is_missing() {
+        let nested_export = serde_json::json!({
+            "instance_snapshot": {"objects":[{
+                "instance_object":{"file_path":"assets/character.prefab","path_id":20},
+                "class_id":1,
+                "object_overlay":{"applied_properties":[
+                    {"property_path":"m_Name","value":{"String":"Must not apply"}}
+                ]}
+            }]}
+        });
+        let composed = serde_json::json!({"fully_composed":true,"mappings":[]});
+        let mut scene = vec![serde_json::json!({"file_path":"level0","path_id":200,"name":"Keep"})];
+        let report = materialize_unity_nested_prefab_overlays(&nested_export, &composed, &mut scene);
+        assert_eq!(report["scalar_overlays_applied"], 0);
+        assert_eq!(report["unresolved_target_count"], 1);
+        assert_eq!(report["scalar_overlays_materialized"], false);
+        assert_eq!(report["fully_materialized"], false);
+        assert_eq!(report["remaining_work"].as_array().unwrap().len(), 1);
+        assert_eq!(scene[0]["name"], "Keep");
+    }
+
+    #[test]
+    fn composes_nested_prefab_mappings_through_the_parent_instance_without_guessing() {
+        use reconstruction_analysis::{
+            UnityAssetObjectReference as Ref,
+            UnityPrefabInstanceNode as Prefab,
+            UnityPrefabObjectMapping as Mapping,
+        };
+
+        let parent = Prefab {
+            file_path: "level0".into(), path_id: 100,
+            source_prefab: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 1 }),
+            transform_parent: None, modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: Vec::new(), removed_components: Vec::new(),
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+        };
+        let nested = Prefab {
+            file_path: "assets/character.prefab".into(), path_id: 200,
+            source_prefab: Some(Ref { file_path: "assets/weapon.prefab".into(), path_id: 7 }),
+            transform_parent: Some(Ref { file_path: "assets/character.prefab".into(), path_id: 30 }),
+            modifications: Vec::new(),
+            added_components: vec![Ref { file_path: "assets/character.prefab".into(), path_id: 41 }],
+            added_game_objects: vec![Ref { file_path: "assets/character.prefab".into(), path_id: 40 }],
+            removed_components: Vec::new(), removed_game_objects: Vec::new(),
+            unresolved_references: Vec::new(),
+        };
+        let mappings = vec![
+            Mapping {
+                instance_object: Ref { file_path: "level0".into(), path_id: 300 },
+                source_object: Ref { file_path: "assets/character.prefab".into(), path_id: 30 },
+                prefab_instance: Ref { file_path: "level0".into(), path_id: 100 },
+                class_id: Some(1),
+            },
+            Mapping {
+                instance_object: Ref { file_path: "assets/character.prefab".into(), path_id: 30 },
+                source_object: Ref { file_path: "assets/weapon.prefab".into(), path_id: 7 },
+                prefab_instance: Ref { file_path: "assets/character.prefab".into(), path_id: 200 },
+                class_id: Some(1),
+            },
+            Mapping {
+                instance_object: Ref { file_path: "level0".into(), path_id: 400 },
+                source_object: Ref { file_path: "assets/character.prefab".into(), path_id: 40 },
+                prefab_instance: Ref { file_path: "level0".into(), path_id: 100 },
+                class_id: Some(1),
+            },
+            Mapping {
+                instance_object: Ref { file_path: "level0".into(), path_id: 401 },
+                source_object: Ref { file_path: "assets/character.prefab".into(), path_id: 41 },
+                prefab_instance: Ref { file_path: "level0".into(), path_id: 100 },
+                class_id: Some(23),
+            },
+        ];
+
+        let composed = compose_unity_nested_prefab_mappings(&parent, &nested, &mappings);
+        assert_eq!(composed["mapping_count"], 1);
+        assert_eq!(composed["composed_count"], 3);
+        assert_eq!(composed["unresolved_count"], 0);
+        assert_eq!(composed["operation_mapping_count"], 2);
+        assert_eq!(composed["unresolved_operation_mapping_count"], 0);
+        assert_eq!(composed["mappings"][1]["mapping_kind"], "nested_added_operation");
+        assert_eq!(composed["mappings"][1]["instance_object"]["path_id"], 400);
+        assert_eq!(composed["mappings"][2]["instance_object"]["path_id"], 401);
+        assert_eq!(composed["fully_composed"], true);
+        assert_eq!(composed["mappings"][0]["source_object"]["path_id"], 7);
+        assert_eq!(composed["mappings"][0]["intermediate_instance_object"]["path_id"], 30);
+        assert_eq!(composed["mappings"][0]["instance_object"]["path_id"], 300);
+        assert_eq!(composed["materialized"], false);
+
+        let ambiguous = vec![
+            mappings[0].clone(),
+            mappings[0].clone(),
+            mappings[1].clone(),
+        ];
+        let ambiguous_result = compose_unity_nested_prefab_mappings(&parent, &nested, &ambiguous);
+        assert_eq!(ambiguous_result["fully_composed"], false);
+        assert_eq!(ambiguous_result["composed_count"], 0);
+        assert_eq!(ambiguous_result["unresolved_count"], 1);
+        assert!(ambiguous_result["unresolved_mappings"][0]["reason"]
+            .as_str().unwrap().contains("multiple"));
     }
 
     #[test]
@@ -3244,12 +9031,317 @@ mod tests {
         let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
         assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 0);
         assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
-        assert_eq!(report["warnings"].as_array().unwrap().len(), 0);
+        assert_eq!(report["stale_child_edges_removed"], 1);
+        assert!(report["warnings"].as_array().unwrap().iter()
+            .any(|warning| warning["kind"] == "child_parent_conflict"));
 
         objects[0]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":30});
         objects[2]["transform"]["parent"] = serde_json::json!({"file_path":"level0","path_id":10});
         let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
         assert!(report["warnings"].as_array().unwrap().iter().any(|warning| warning["kind"] == "transform_parent_cycle"));
+        assert_eq!(report["cyclic_transform_count"], 2);
+        // The two cyclic edges are not materialized; the non-cyclic child remains attached.
+        assert_eq!(report["parent_child_links_rebuilt"], 1);
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
+        assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
+    }
+
+    #[test]
+    fn removes_hierarchy_edges_by_removed_transform_identity_not_game_object_path_id() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":1,
+                "transform":{"file_path":"level0","path_id":10,"parent":null,
+                    "children":[
+                        {"file_path":"level0","path_id":20},
+                        {"file_path":"sharedassets0.assets","path_id":900}
+                    ]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":2,
+                "transform":{"file_path":"level0","path_id":30,
+                    "parent":{"file_path":"level0","path_id":20},"children":[]}
+            })
+        ];
+        let removed = [("level0".to_owned(), 20_i64)].into_iter().collect();
+        let report = prune_unity_removed_transform_links(&mut objects, &removed);
+
+        assert_eq!(report["removed_transform_count"], 1);
+        assert_eq!(report["removed_child_edges"], 1);
+        assert_eq!(report["cleared_parent_edges"], 1);
+        assert_eq!(objects[0]["transform"]["children"], serde_json::json!([
+            {"file_path":"sharedassets0.assets","path_id":900}
+        ]));
+        assert_eq!(objects[1]["transform"]["parent"], serde_json::Value::Null);
+
+        let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(hierarchy["parent_child_links_rebuilt"], 0);
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty()
+            || objects[0]["transform"]["children"][0]["path_id"] == 900);
+    }
+
+    #[test]
+    fn restores_deferred_parent_when_removed_prefab_transform_is_reintroduced() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":2,
+                "transform":{"file_path":"level0","path_id":30,
+                    "parent":{"file_path":"Assets/Base.prefab","path_id":21},"children":[]}
+            })
+        ];
+        let removed = [("assets/base.prefab".to_owned(), 21_i64)].into_iter().collect();
+        let pruned = prune_unity_removed_transform_links(&mut objects, &removed);
+        assert_eq!(pruned["cleared_parent_edges"], 1);
+        assert_eq!(objects[0]["transform"]["parent"], serde_json::Value::Null);
+        assert_eq!(objects[0]["transform"]["removed_parent_reference"]["path_id"], 21);
+
+        // Simulate a derived variant reintroducing the parent GameObject/Transform.
+        objects.push(serde_json::json!({
+            "file_path":"level0","path_id":1,
+            "transform":{"file_path":"Assets/Base.prefab","path_id":21,"parent":null,"children":[]}
+        }));
+        let restored = restore_unity_removed_parent_links(&mut objects);
+        assert_eq!(restored["restored_parent_links"], 1);
+        assert_eq!(restored["unresolved_parent_link_count"], 0);
+        assert_eq!(objects[0]["transform"]["parent"]["path_id"], 21);
+        assert!(objects[0]["transform"].get("removed_parent_reference").is_none());
+
+        let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(hierarchy["parent_child_links_rebuilt"], 1);
+        assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 30);
+    }
+
+    #[test]
+    fn refuses_deferred_parent_restoration_when_transform_owner_is_ambiguous() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":3,
+                "transform":{"file_path":"level0","path_id":31,
+                    "parent":{"file_path":"Assets/Base.prefab","path_id":21},"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":1,
+                "transform":{"file_path":"Assets/Base.prefab","path_id":21,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"other.assets","path_id":2,
+                "transform":{"file_path":"Assets/Base.prefab","path_id":21,"parent":null,"children":[]}
+            })
+        ];
+        let removed = [("assets/base.prefab".to_owned(), 21_i64)].into_iter().collect();
+        prune_unity_removed_transform_links(&mut objects[..1], &removed);
+        let restored = restore_unity_removed_parent_links(&mut objects);
+        assert_eq!(restored["restored_parent_links"], 0);
+        assert_eq!(restored["ambiguous_parent_transform_count"], 1);
+        assert_eq!(restored["unresolved_parent_link_count"], 1);
+        assert_eq!(objects[0]["transform"]["parent"], serde_json::Value::Null);
+        assert_eq!(objects[0]["transform"]["removed_parent_reference"]["path_id"], 21);
+    }
+
+    #[test]
+    fn preserves_derived_reparenting_away_from_a_removed_base_parent() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":2,
+                "transform":{"file_path":"level0","path_id":30,
+                    "parent":{"file_path":"Assets/Derived.prefab","path_id":41},"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":3,
+                "transform":{"file_path":"Assets/Derived.prefab","path_id":41,"parent":null,"children":[]}
+            })
+        ];
+        let removed = [("assets/base.prefab".to_owned(), 21_i64)].into_iter().collect();
+        let pruned = prune_unity_removed_transform_links(&mut objects, &removed);
+        assert_eq!(pruned["cleared_parent_edges"], 0);
+        assert!(objects[0]["transform"].get("removed_parent_reference").is_none());
+
+        let restored = restore_unity_removed_parent_links(&mut objects);
+        assert_eq!(restored["restored_parent_links"], 0);
+        assert_eq!(restored["unresolved_parent_link_count"], 0);
+        let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(hierarchy["parent_child_links_rebuilt"], 1);
+        assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 30);
+    }
+
+    #[test]
+    fn keeps_deferred_parent_unresolved_when_removed_transform_is_not_reintroduced() {
+        let mut objects = vec![serde_json::json!({
+            "file_path":"level0","path_id":2,
+            "transform":{"file_path":"level0","path_id":30,
+                "parent":{"file_path":"Assets/Base.prefab","path_id":21},"children":[]}
+        })];
+        let removed = [("assets/base.prefab".to_owned(), 21_i64)].into_iter().collect();
+        prune_unity_removed_transform_links(&mut objects, &removed);
+        let restored = restore_unity_removed_parent_links(&mut objects);
+        assert_eq!(restored["restored_parent_links"], 0);
+        assert_eq!(restored["unresolved_parent_link_count"], 1);
+        assert_eq!(objects[0]["transform"]["parent"], serde_json::Value::Null);
+        assert_eq!(objects[0]["transform"]["removed_parent_reference"]["path_id"], 21);
+    }
+
+    #[test]
+    fn reconciles_hierarchy_using_externalized_transform_file_identity() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0",
+                "path_id": 1,
+                "transform": {
+                    "file_path": "sharedassets0.assets",
+                    "path_id": 100,
+                    "parent": null,
+                    "children": []
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0",
+                "path_id": 2,
+                "transform": {
+                    "file_path": "sharedassets0.assets",
+                    "path_id": 200,
+                    "parent": {
+                        "file_path": "sharedassets0.assets",
+                        "path_id": 100
+                    },
+                    "children": []
+                }
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+
+        assert_eq!(report["scene_transform_count"], 2);
+        assert_eq!(report["unique_transform_owner_count"], 2);
+        assert_eq!(report["ambiguous_transform_owner_count"], 0);
+        assert_eq!(report["parent_child_links_rebuilt"], 1);
+        assert_eq!(
+            objects[0]["transform"]["children"],
+            serde_json::json!([{
+                "file_path": "sharedassets0.assets",
+                "path_id": 200
+            }])
+        );
+        assert!(!report["warnings"].as_array().unwrap().iter().any(|warning| {
+            warning["kind"] == "unresolved_parent_transform"
+                || warning["kind"] == "ambiguous_parent_transform_owner"
+        }));
+    }
+
+    #[test]
+    fn reports_and_removes_conflicting_reverse_child_edges() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0", "path_id": 1,
+                "transform": {
+                    "path_id": 10, "parent": null,
+                    "children": [{"file_path": "level0", "path_id": 20}]
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 2,
+                "transform": {
+                    "path_id": 20,
+                    "parent": {"file_path": "level0", "path_id": 30},
+                    "children": []
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 3,
+                "transform": {
+                    "path_id": 30, "parent": null, "children": []
+                }
+            }),
+        ];
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["stale_child_edges_removed"], 1);
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
+        assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
+        assert!(report["warnings"].as_array().unwrap().iter()
+            .any(|warning| warning["kind"] == "child_parent_conflict"));
+    }
+
+    #[test]
+    fn reconstructs_missing_children_array_from_unique_parent_pointers() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0", "path_id": 1,
+                "transform": {"path_id": 10, "parent": null}
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 2,
+                "transform": {
+                    "path_id": 20,
+                    "parent": {"file_path": "level0", "path_id": 10},
+                    "children": []
+                }
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["parent_child_links_rebuilt"], 1);
+        assert_eq!(objects[0]["transform"]["children"][0]["file_path"], "level0");
+        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 20);
+        assert!(!report["warnings"].as_array().unwrap().iter()
+            .any(|warning| warning["kind"] == "missing_children_array"));
+    }
+
+    #[test]
+    fn preserves_child_edges_when_the_child_parent_metadata_is_missing() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0", "path_id": 1,
+                "transform": {
+                    "path_id": 10, "parent": null,
+                    "children": [{"file_path": "level0", "path_id": 20}]
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 2,
+                "transform": {"path_id": 20, "children": []}
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["parent_child_links_rebuilt"], 0);
+        assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 1);
+        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 20);
+    }
+
+    #[test]
+    fn refuses_to_guess_when_a_transform_has_multiple_game_object_owners() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0", "path_id": 1,
+                "transform": {
+                    "path_id": 10, "parent": null,
+                    "children": [{"file_path": "level0", "path_id": 11}]
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 2,
+                "transform": {
+                    "path_id": 11,
+                    "parent": {"file_path": "level0", "path_id": 10},
+                    "children": [{"file_path": "level0", "path_id": 10}]                }
+            }),
+            serde_json::json!({
+                "file_path": "level0", "path_id": 3,
+                "transform": {"path_id": 10, "parent": null, "children": []}
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(report["unique_transform_owner_count"], 1);
+        assert_eq!(report["ambiguous_transform_owner_count"], 1);
+        let warnings = report["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|warning| warning["kind"] == "ambiguous_transform_owner"));
+        assert!(warnings.iter().any(|warning| warning["kind"] == "ambiguous_parent_transform_owner"));
+        // No new parent/child edge is invented while the parent owner is ambiguous.
+        assert_eq!(report["parent_child_links_rebuilt"], 0);
+        // Existing references are retained because the data is ambiguous, not proven stale.        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 11);
+        assert!(objects[2]["transform"]["children"].as_array().unwrap().is_empty());
+        assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 10);
+        assert_eq!(objects[1]["transform"]["parent"]["path_id"], 10);
     }
 
     #[test]
@@ -3316,8 +9408,7 @@ mod tests {
             class_id: Some(class_id), type_index: 0, type_name: Some(type_name.into()),
             script_type_index: None, script_id: None, type_tree_format_version: None,
             payload_offset: 0, payload_size: 0, properties: Vec::new(),
-        };
-        let graph = Graph {
+        };        let graph = Graph {
             files: Vec::new(), objects: vec![
                 object_node(&instance_go, 1, "GameObject"),
                 object_node(&instance_transform, 4, "Transform"),
@@ -3488,6 +9579,90 @@ mod tests {
     }
 
     #[test]
+    fn reconnects_added_game_objects_by_transform_identity_and_is_idempotent() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":10,
+                "transform":{"file_path":"level0","path_id":100,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":20,"prefab_instance_path_id":900,
+                "transform":{
+                    "file_path":"level0","path_id":200,
+                    "parent":{"file_path":"level0","path_id":100},"children":[]
+                }
+            }),
+        ];
+
+        let (roots, unresolved) = reconnect_unity_added_game_object_parent_links(&mut objects);
+        assert!(roots.is_empty());
+        assert!(unresolved.is_empty());
+        assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 1);
+        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 200);
+        assert_ne!(objects[0]["transform"]["children"][0]["path_id"], 20);
+
+        let _ = reconnect_unity_added_game_object_parent_links(&mut objects);
+        assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reconnects_added_game_objects_when_parent_transform_is_in_another_asset() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":10,
+                "transform":{
+                    "file_path":"sharedassets0.assets","path_id":100,
+                    "parent":null,"children":[]
+                }
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":20,"prefab_instance_path_id":900,
+                "transform":{
+                    "file_path":"level0","path_id":200,
+                    "parent":{"file_path":"sharedassets0.assets","path_id":100},
+                    "children":[]
+                }
+            }),
+        ];
+
+        let (roots, unresolved) = reconnect_unity_added_game_object_parent_links(&mut objects);
+        assert!(roots.is_empty());
+        assert!(unresolved.is_empty());
+        assert_eq!(
+            objects[0]["transform"]["children"][0],
+            serde_json::json!({"file_path":"level0","path_id":200})
+        );
+    }
+
+    #[test]
+    fn refuses_ambiguous_added_game_object_parent_transform_owners() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":10,
+                "transform":{"file_path":"level0","path_id":100,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":11,
+                "transform":{"file_path":"level0","path_id":100,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":20,"prefab_instance_path_id":900,
+                "transform":{
+                    "file_path":"level0","path_id":200,
+                    "parent":{"file_path":"level0","path_id":100},"children":[]
+                }
+            }),
+        ];
+
+        let (roots, unresolved) = reconnect_unity_added_game_object_parent_links(&mut objects);
+        assert!(roots.is_empty());
+        assert_eq!(unresolved.len(), 1);
+        assert!(unresolved[0]["reason"].as_str().unwrap().contains("multiple"));
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
+        assert!(objects[1]["transform"]["children"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn exports_scene_roots_and_game_object_hierarchy() {
         let reference = reconstruction_analysis::UnityAssetObjectReference {
             file_path: "level0".into(),
@@ -3557,7 +9732,9 @@ mod tests {
             components: Vec::new(), scene_roots: Vec::new(),
             prefab_instances: vec![reconstruction_analysis::UnityPrefabInstanceNode {
                 file_path: "sharedassets0.assets".into(), path_id: 900,
-                source_prefab: None, transform_parent: Some(transform),
+                source_prefab: None, transform_parent: Some(reconstruction_analysis::UnityAssetObjectReference {
+                    file_path: "./SHAREDASSETS0.assets".into(), path_id: 501,
+                }),
                 modifications: Vec::new(), added_components: Vec::new(),
                 added_game_objects: Vec::new(), removed_components: Vec::new(),
                 removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
@@ -3987,6 +10164,509 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"preserve");
         fs::remove_file(path).unwrap();
     }
+    fn package_link(
+        package_id: u64,
+        exports: &[(u32, &'static str, u64, Option<&str>)],
+    ) -> ParsedZenPackageLink {
+        ParsedZenPackageLink {
+            package_id,
+            imported_package_ids: Vec::new(),
+            imports: Vec::new(),
+            cell_imports: Vec::new(),
+            imported_hashes: Vec::new(),
+            exports: exports.iter().map(|(index, kind, hash, name)| ParsedZenExportIdentity {
+                index: *index, kind, public_export_hash: *hash,
+                name: name.map(str::to_owned), segment_index: None,
+            }).collect(),
+        }
+    }
+
+    fn package_import(package_index: u32, hash_index: u32) -> u64 {
+        (2_u64 << 62) | (u64::from(package_index) << 32) | u64::from(hash_index)
+    }
+    fn script_import(index: u64) -> u64 { (1_u64 << 62) | index }
+
+    #[test]
+    fn indexed_zen_import_resolver_distinguishes_unextracted_optional_segments() {
+        let resolver = ZenImportResolver::new_with_optional_segments(
+            &[],
+            &[],
+            &[0xCAFE],
+        );
+        let result = resolver.resolve(
+            &[package_import(0, 0)],
+            "import",
+            &[0xCAFE],
+            &[0xBEEF],
+        );
+        assert_eq!(result[0]["resolved"], false);
+        assert_eq!(
+            result[0]["reason"],
+            "target package is listed in the ContainerHeader optional-segment table, but no unique parsed optional-segment export matches the public hash"
+        );
+    }
+
+    #[test]
+    fn indexed_zen_import_resolver_resolves_target_from_optional_segment() {
+        let optional_segment_packages = vec![ParsedZenPackageLink {
+            package_id: 0xCAFE,
+            imported_package_ids: Vec::new(),
+            imports: Vec::new(),
+            cell_imports: Vec::new(),
+            imported_hashes: Vec::new(),
+            exports: vec![ParsedZenExportIdentity {
+                index: 9,
+                kind: "export",
+                public_export_hash: 0xBEEF,
+                name: Some("OptionalActor".to_owned()),
+                segment_index: Some(3),
+            }],
+        }];
+        let resolver = ZenImportResolver::new_with_optional_segments(
+            &optional_segment_packages,
+            &[],
+            &[0xCAFE],
+        );
+        let resolved = resolver.resolve(
+            &[package_import(0, 0)],
+            "import",
+            &[0xCAFE],
+            &[0xBEEF],
+        );
+        assert_eq!(resolved[0]["resolved"], true);
+        assert_eq!(resolved[0]["target_export_name"], "OptionalActor");
+        assert_eq!(resolved[0]["target_export_index"], 9);
+        assert_eq!(resolved[0]["target_segment_index"], 3);
+    }
+
+    #[test]
+    fn indexed_zen_import_resolver_resolves_imports_from_optional_segment_sources() {
+        let packages = vec![
+            package_link(0xCAFE, &[(2, "export", 0xBEEF, Some("BaseObject"))]),
+            ParsedZenPackageLink {
+                package_id: 0xCAFE,
+                imported_package_ids: vec![0xCAFE],
+                imports: vec![package_import(0, 0)],
+                cell_imports: Vec::new(),
+                imported_hashes: vec![0xBEEF],
+                exports: vec![ParsedZenExportIdentity {
+                    index: 4,
+                    kind: "export",
+                    public_export_hash: 0xF00D,
+                    name: Some("SegmentObject".to_owned()),
+                    segment_index: Some(3),
+                }],
+            },
+        ];
+        let resolver = ZenImportResolver::new_with_optional_segments(
+            &packages, &[], &[0xCAFE],
+        );
+        let resolved = resolver.resolve(
+            &packages[1].imports,
+            "import",
+            &packages[1].imported_package_ids,
+            &packages[1].imported_hashes,
+        );
+        assert_eq!(resolved[0]["resolved"], true);
+        assert_eq!(resolved[0]["target_export_name"], "BaseObject");
+        assert_eq!(resolved[0]["target_segment_index"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn indexed_zen_import_resolver_resolves_target_from_related_container_index() {
+        // The resolver receives the target package independently from the
+        // source package, exactly as the explicit related-container path does.
+        let related_container_packages = vec![
+            package_link(0xBEEF, &[(4, "export", 0xCAFE_BABE, Some("ExternalActor"))]),
+        ];
+        let resolver = ZenImportResolver::new(&related_container_packages, &[]);
+        let resolved = resolver.resolve(
+            &[package_import(0, 0)],
+            "import",
+            &[0xBEEF],
+            &[0xCAFE_BABE],
+        );
+        assert_eq!(resolved[0]["resolved"], true);
+        assert_eq!(resolved[0]["target_package_id"], "000000000000beef");
+        assert_eq!(resolved[0]["target_export_name"], "ExternalActor");
+        assert_eq!(resolved[0]["target_segment_index"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn indexed_zen_import_resolver_preserves_exact_and_ambiguous_matches() {
+        let raw_script = script_import(17);
+        let packages = vec![
+            package_link(0x1234, &[
+                (0, "export", 0xAABB_CCDD, Some("Unique")),
+                (1, "export", 0xDEAD_BEEF, Some("DuplicateA")),
+                (2, "cell_export", 0xDEAD_BEEF, None),
+            ]),
+        ];
+        let script_objects = vec![(raw_script, "UObject".to_owned())];
+        let resolver = ZenImportResolver::new(&packages, &script_objects);
+
+        let resolved = resolver.resolve(
+            &[raw_script, package_import(0, 0)],
+            "import",
+            &[0x1234],
+            &[0xAABB_CCDD],
+        );
+        assert_eq!(resolved[0]["resolved"], true);
+        assert_eq!(resolved[0]["object_name"], "UObject");
+        assert_eq!(resolved[1]["resolved"], true);
+        assert_eq!(resolved[1]["target_export_name"], "Unique");
+
+        let ambiguous = resolver.resolve(
+            &[package_import(0, 0)],
+            "import",
+            &[0x1234],
+            &[0xDEAD_BEEF],
+        );
+        assert_eq!(ambiguous[0]["resolved"], false);
+        assert_eq!(ambiguous[0]["reason"],
+            "public hash resolves to multiple package exports or cell exports");
+    }
+
+    #[test]
+    fn resolves_known_native_verse_script_cells_by_cityhash_identity() {
+        for (verse_path, expected_name) in [
+            ("(/Verse.org/Verse/(/Verse.org/Verse:)Abs:)Native", "Abs"),
+            ("(/Verse.org/Verse/(/Verse.org/Verse:)Ceil:)Native", "Ceil"),
+            ("(/Verse.org/Verse/(/Verse.org/Verse:)Floor:)Native", "Floor"),
+            ("(/Verse.org/Verse/(/Verse.org/Verse:)ConcatenateMaps:)Native", "ConcatenateMaps"),
+        ] {
+            let hash: u64 = cityhasher::hash(verse_path.as_bytes());
+            let raw = (1_u64 << 62) | (hash & ((1_u64 << 62) - 1));
+            let result = resolve_zen_imports(&[raw], "cell_import", &[], &[], &[], &[]);
+            assert_eq!(result[0]["resolved"], true);
+            assert_eq!(result[0]["object_name"], expected_name);
+            assert_eq!(result[0]["associated_package_name"], "/Script/CoreUObject");
+            assert_eq!(result[0]["resolution_source"], "known_native_verse_intrinsic");
+        }
+
+        let unknown = resolve_zen_imports(&[(1_u64 << 62) | 0x12345], "cell_import", &[], &[], &[], &[]);
+        assert_eq!(unknown[0]["resolved"], false);
+        assert!(unknown[0]["reason"].as_str().unwrap().contains("not in the known native intrinsic catalog"));
+    }
+
+    #[test]
+    fn resolves_script_import_only_by_exact_global_identity() {
+        let raw = script_import(17);
+        let result = resolve_zen_imports(&[raw], "import", &[], &[], &[],
+            &[(raw, "UObject".into())]);
+        assert_eq!(result[0]["resolved"], true);
+        assert_eq!(result[0]["object_name"], "UObject");
+        let missing = resolve_zen_imports(&[raw], "import", &[], &[], &[], &[]);
+        assert_eq!(missing[0]["reason"], "global ScriptObjects entry not found");
+        let ambiguous = resolve_zen_imports(&[raw], "import", &[], &[], &[],
+            &[(raw, "UObject".into()), (raw, "Duplicate".into())]);
+        assert_eq!(ambiguous[0]["reason"], "duplicate global ScriptObjects identity");
+        let cell = resolve_zen_imports(&[raw], "cell_import", &[], &[], &[],
+            &[(raw, "ShouldNotBeUsed".into())]);
+        assert_eq!(cell[0]["resolved"], false);
+        assert_eq!(cell[0]["kind"], "script_cell_import");
+    }
+
+    #[test]
+    fn resolves_regular_package_import_to_exact_export_identity() {
+        let raw = package_import(1, 2);
+        let result = resolve_zen_imports(&[raw], "import",
+            &[0xAAAA, 0x1234], &[0x1111, 0x2222, 0xAABB_CCDD],
+            &[package_link(0x1234, &[(7, "export", 0xAABB_CCDD, Some("UActorBase"))])], &[]);
+        assert_eq!(result[0]["resolved"], true);
+        assert_eq!(result[0]["imported_package_index"], 1);
+        assert_eq!(result[0]["imported_public_export_hash_index"], 2);
+        assert_eq!(result[0]["target_package_id"], "0000000000001234");
+        assert_eq!(result[0]["target_export_kind"], "export");
+        assert_eq!(result[0]["target_export_index"], 7);
+        assert_eq!(result[0]["target_export_name"], "UActorBase");
+    }
+
+    #[test]
+    fn resolves_verse_cell_package_import_to_cell_export_identity() {
+        let raw = package_import(0, 0);
+        let result = resolve_zen_imports(&[raw], "cell_import",
+            &[0x1234], &[0xCAFE_BABE],
+            &[package_link(0x1234, &[(3, "cell_export", 0xCAFE_BABE, None)])], &[]);
+        assert_eq!(result[0]["resolved"], true);
+        assert_eq!(result[0]["map_kind"], "cell_import");
+        assert_eq!(result[0]["target_export_kind"], "cell_export");
+        assert_eq!(result[0]["target_export_index"], 3);
+    }
+
+    #[test]
+    fn keeps_out_of_range_package_and_hash_indices_explicit() {
+        let bad_package = resolve_zen_imports(&[package_import(3, 0)], "import",
+            &[0x1234], &[0xAABB_CCDD], &[], &[]);
+        assert_eq!(bad_package[0]["reason"],
+            "package-import package index is outside the ContainerHeader imported-package list");
+        let bad_hash = resolve_zen_imports(&[package_import(0, 3)], "import",
+            &[0x1234], &[0xAABB_CCDD],
+            &[package_link(0x1234, &[(0, "export", 0xAABB_CCDD, Some("Export"))])], &[]);
+        assert_eq!(bad_hash[0]["reason"],
+            "public-export-hash index is outside the package hash table");
+    }
+
+    #[test]
+    fn distinguishes_missing_package_from_missing_export_hash() {
+        let missing_package = resolve_zen_imports(&[package_import(0, 0)], "import",
+            &[0x9999], &[0xAABB_CCDD],
+            &[package_link(0x1234, &[(0, "export", 0xAABB_CCDD, Some("Export"))])], &[]);
+        assert_eq!(missing_package[0]["reason"],
+            "target package is not present or could not be parsed in the analyzed container");
+        let missing_export = resolve_zen_imports(&[package_import(0, 0)], "import",
+            &[0x1234], &[0xDEAD_BEEF],
+            &[package_link(0x1234, &[(0, "export", 0xAABB_CCDD, Some("Export"))])], &[]);
+        assert_eq!(missing_export[0]["reason"],
+            "no target export or cell export matches the public hash");
+    }
+
+    #[test]
+    fn refuses_ambiguous_package_export_hash_matches() {
+        let result = resolve_zen_imports(&[package_import(0, 0)], "import",
+            &[0x1234], &[0xAABB_CCDD],
+            &[package_link(0x1234, &[
+                (0, "export", 0xAABB_CCDD, Some("First")),
+                (1, "export", 0xAABB_CCDD, Some("Second"))
+            ])], &[]);
+        assert_eq!(result[0]["resolved"], false);
+        assert_eq!(result[0]["reason"],
+            "public hash resolves to multiple package exports or cell exports");
+    }
+
+    #[test]
+    fn rejects_hash_collision_between_regular_and_cell_exports() {
+        let raw = package_import(0, 0);
+        let target = package_link(0x1234, &[
+            (2, "export", 0xAABB_CCDD, Some("Regular")),
+            (4, "cell_export", 0xAABB_CCDD, None),
+        ]);
+        let result = resolve_zen_imports(&[raw], "import",
+            &[0x1234], &[0xAABB_CCDD], &[target], &[]);
+        assert_eq!(result[0]["resolved"], false);
+        assert_eq!(result[0]["reason"],
+            "public hash resolves to multiple package exports or cell exports");
+    }
+
+    #[test]
+    fn resolves_dependency_edge_import_slot_to_typed_identity() {
+        let edges = vec![serde_json::json!({
+            "target_kind": "cell_import", "target_index": 0,
+            "source_export_index": 2, "dependency_command_type": "serialize"
+        })];
+        let cells = vec![serde_json::json!({
+            "resolved": true, "kind": "package_import",
+            "target_package_id": "0000000000001234",
+            "target_export_kind": "cell_export", "target_export_index": 3
+        })];
+        let result = resolve_zen_dependency_edges(&edges, &[], &cells);
+        assert_eq!(result[0]["target_resolution"]["resolved"], true);
+        assert_eq!(result[0]["target_resolution"]["target_export_index"], 3);
+    }
+
+    #[test]
+    fn classifies_local_exports_and_null_references_without_false_resolution() {
+        let result = resolve_zen_imports(&[7, 3_u64 << 62], "import", &[], &[], &[], &[]);
+        assert_eq!(result[0]["kind"], "export");
+        assert_eq!(result[0]["resolved"], false);
+        assert_eq!(result[1]["kind"], "null");
+        assert_eq!(result[1]["resolved"], false);
+    }
+    fn graph_package(
+        package_id: &str,
+        exports: u64,
+        cell_exports: u64,
+        edges: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "package_id": package_id,
+            "zen": {
+                "parsed": true,
+                "export_count": exports,
+                "cell_export_count": cell_exports,
+                "resolved_dependency_edges": edges
+            }
+        })
+    }
+
+    fn graph_edge(
+        source_index: u64,
+        source_kind: &str,
+        source_command: &str,
+        dependency_command: &str,
+        target_kind: &str,
+        target_index: Option<u64>,
+        resolution: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "source_export_index": source_index,
+            "source_export_kind": source_kind,
+            "source_command_type": source_command,
+            "dependency_command_type": dependency_command,
+            "target_kind": target_kind,
+            "target_index": target_index,
+            "target_resolution": resolution
+        })
+    }
+
+    #[test]
+    fn builds_container_wide_order_with_cross_package_prerequisites() {
+        let edge = graph_edge(0, "export", "serialize", "create", "import", Some(0),
+            serde_json::json!({
+                "resolved": true, "kind": "package_import",
+                "target_package_id": "0000000000000002",
+                "target_export_kind": "export", "target_export_index": 0
+            }));
+        let packages = vec![
+            graph_package("0000000000000001", 1, 0, vec![edge]),
+            graph_package("0000000000000002", 1, 0, vec![])
+        ];
+        let result = build_container_dependency_load_order(&packages, 0, 100);
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["total_node_count"], 4);
+        let order = result["ordered_node_ids"].as_array().unwrap()
+            .iter().map(|value| value.as_str().unwrap()).collect::<Vec<_>>();
+        let target = order.iter().position(|id| *id == "0000000000000002:export:0:create").unwrap();
+        let source = order.iter().position(|id| *id == "0000000000000001:export:0:serialize").unwrap();
+        assert!(target < source);
+        assert_eq!(result["resolved_external_dependency_count"], 1);
+    }
+
+    #[test]
+    fn global_order_keeps_base_and_optional_segment_exports_distinct() {
+        let optional_to_base = graph_edge(
+            0, "export", "serialize", "create", "import", Some(0),
+            serde_json::json!({
+                "resolved": true,
+                "kind": "package_import",
+                "target_package_id": "0000000000000001",
+                "target_export_kind": "export",
+                "target_export_index": 0,
+                "target_segment_index": null
+            }),
+        );
+        let packages = vec![
+            graph_package("0000000000000001", 1, 0, vec![]),
+            {
+                let mut package = graph_package("0000000000000001", 1, 0, vec![optional_to_base]);
+                package["segment_index"] = serde_json::json!(3);
+                package
+            },
+        ];
+        let result = build_container_dependency_load_order(&packages, 0, 100);
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["total_node_count"], 4);
+        let order = result["ordered_node_ids"].as_array().unwrap()
+            .iter().map(|value| value.as_str().unwrap()).collect::<Vec<_>>();
+        let base_create = order.iter()
+            .position(|id| *id == "0000000000000001:export:0:create").unwrap();
+        let segment_serialize = order.iter()
+            .position(|id| *id == "0000000000000001:segment-3:export:0:serialize").unwrap();
+        assert!(base_create < segment_serialize);
+        assert_ne!(
+            zen_load_node_id("0000000000000001", None, "export", 0, "create"),
+            zen_load_node_id("0000000000000001", Some(3), "export", 0, "create"),
+        );
+    }
+
+    #[test]
+    fn global_order_includes_cell_exports_and_local_dependencies() {
+        let edge = graph_edge(1, "cell_export", "serialize", "create", "cell_export", Some(0),
+            serde_json::json!({"resolved": false}));
+        let packages = vec![graph_package("0000000000000001", 1, 1, vec![edge])];
+        let result = build_container_dependency_load_order(&packages, 0, 100);
+        assert_eq!(result["status"], "complete");
+        let order = result["ordered_node_ids"].as_array().unwrap()
+            .iter().map(|value| value.as_str().unwrap()).collect::<Vec<_>>();
+        let cell_create = order.iter().position(|id| *id == "0000000000000001:cell_export:0:create").unwrap();
+        let cell_serialize = order.iter().position(|id| *id == "0000000000000001:cell_export:0:serialize").unwrap();
+        assert!(cell_create < cell_serialize);
+        assert_eq!(result["total_node_count"], 4);
+    }
+
+    #[test]
+    fn reports_global_cycles_and_unresolved_external_targets() {
+        let a_to_b = graph_edge(0, "export", "create", "create", "import", Some(0),
+            serde_json::json!({
+                "resolved": true, "kind": "package_import",
+                "target_package_id": "0000000000000002",
+                "target_export_kind": "export", "target_export_index": 0
+            }));
+        let b_to_a = graph_edge(0, "export", "create", "create", "import", Some(0),
+            serde_json::json!({
+                "resolved": true, "kind": "package_import",
+                "target_package_id": "0000000000000001",
+                "target_export_kind": "export", "target_export_index": 0
+            }));
+        let packages = vec![
+            graph_package("0000000000000001", 1, 0, vec![a_to_b]),
+            graph_package("0000000000000002", 1, 0, vec![b_to_a])
+        ];
+        let cycle = build_container_dependency_load_order(&packages, 0, 100);
+        assert_eq!(cycle["status"], "cycle_detected");
+        assert!(!cycle["blocked_node_ids"].as_array().unwrap().is_empty());
+
+        let missing = graph_edge(0, "export", "serialize", "create", "import", Some(0),
+            serde_json::json!({"resolved": false, "kind": "package_import", "reason": "target package absent"}));
+        let incomplete = build_container_dependency_load_order(
+            &[graph_package("0000000000000003", 1, 0, vec![missing])], 0, 100);
+        assert_eq!(incomplete["status"], "incomplete_external_dependencies");
+        assert_eq!(incomplete["unresolved_dependency_count"], 1);
+    }
+
+    #[test]
+    fn accepts_resolved_native_script_cells_as_known_external_nodes() {
+        let cell_import = graph_edge(0, "export", "serialize", "create", "cell_import", Some(0),
+            serde_json::json!({
+                "resolved": true, "kind": "script_cell_import",
+                "object_name": "Abs", "resolution_source": "known_native_verse_intrinsic"
+            }));
+        let result = build_container_dependency_load_order(
+            &[graph_package("0000000000000001", 1, 0, vec![cell_import])], 0, 100);
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["script_import_dependency_count"], 1);
+        assert_eq!(result["unresolved_dependency_count"], 0);
+    }
+
+    #[test]
+    fn treats_unresolved_script_cell_imports_as_incomplete_graph_data() {
+        let cell_import = graph_edge(0, "export", "serialize", "create", "cell_import", Some(0),
+            serde_json::json!({
+                "resolved": false, "kind": "script_cell_import",
+                "reason": "global ScriptCells metadata unavailable"
+            }));
+        let result = build_container_dependency_load_order(
+            &[graph_package("0000000000000001", 1, 0, vec![cell_import])], 0, 100);
+        assert_eq!(result["status"], "incomplete_external_dependencies");
+        assert_eq!(result["unresolved_dependency_count"], 1);
+    }
+
+    #[test]
+    fn reports_incomplete_package_coverage_in_global_order() {
+        let packages = vec![
+            graph_package("0000000000000001", 1, 0, vec![]),
+            serde_json::json!({"package_id":"0000000000000002","zen":{"parsed":false,"error":"malformed"}})
+        ];
+        let unparsed = build_container_dependency_load_order(&packages, 0, 100);
+        assert_eq!(unparsed["status"], "incomplete_package_coverage");
+        assert_eq!(unparsed["unparsed_package_count"], 1);
+        assert_eq!(unparsed["parsed_package_count"], 1);
+
+        let missing_chunk = build_container_dependency_load_order(
+            &[graph_package("0000000000000001", 1, 0, vec![])], 2, 100);
+        assert_eq!(missing_chunk["status"], "incomplete_package_coverage");
+        assert_eq!(missing_chunk["missing_package_chunk_count"], 2);
+    }
+
+    #[test]
+    fn skips_global_order_when_node_budget_is_exceeded() {
+        let result = build_container_dependency_load_order(
+            &[graph_package("0000000000000001", 1, 1, vec![])], 0, 3);
+        assert_eq!(result["status"], "skipped_node_limit");
+        assert_eq!(result["total_node_count"], 4);
+        assert!(result["ordered_node_ids"].as_array().unwrap().is_empty());
+    }
+
 }
 
 fn main() -> ExitCode {
