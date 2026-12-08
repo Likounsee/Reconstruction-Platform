@@ -2,7 +2,7 @@
 //! This crate never executes game files or assumes a format from an extension alone.
 
 use reconstruction_domain::{ModelEdge, ModelEdgeKind, ModelNode, ModelNodeId, ModelNodeKind, ModelProvenance, NormalizedGameModel, RelativePath};
-use reconstruction_formats::{inspect_container, FormatInspection, UnityObjectProperty, UnityScalarValue};
+use reconstruction_formats::{inspect_container, inspect_gltf_external_references, FormatInspection, GltfDependencyKind, GltfInspectionError, UnityObjectProperty, UnityScalarValue};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
@@ -1646,6 +1646,25 @@ pub struct DependencyResolutionReport {
     pub unresolved: Vec<DependencyResolution>,
 }
 
+/// Read glTF JSON dependency declarations and translate them into the platform's
+/// engine-neutral evidence format. Resolution against an installation inventory
+/// remains a separate step so absent resources are diagnosed consistently.
+pub fn extract_gltf_file_dependency_evidence(
+    source_path: &str,
+    json: &[u8],
+) -> Result<Vec<FileDependencyEvidence>, GltfInspectionError> {
+    let references = inspect_gltf_external_references(source_path, json)?;
+    Ok(references.into_iter().map(|reference| FileDependencyEvidence {
+        source_path: reference.source_path,
+        target_path: reference.target_path,
+        relation: match reference.kind {
+            GltfDependencyKind::DependsOn => ModelEdgeKind::DependsOn,
+            GltfDependencyKind::Uses => ModelEdgeKind::Uses,
+        },
+        evidence: reference.evidence,
+    }).collect())
+}
+
 /// Resolve adapter-provided dependency evidence against the normalized file inventory.
 /// Only exact, unique paths become graph edges. Missing, ambiguous, unsafe, or
 /// semantically unsupported evidence remains explicit in the report, never guessed.
@@ -2257,6 +2276,34 @@ mod tests {
                 && edge.kind == ModelEdgeKind::Contains
         }));
         assert!(model.validate().is_valid());
+    }
+
+    #[test]
+    fn gltf_adapter_evidence_flows_into_the_universal_dependency_graph() {
+        let report = inventory(vec![
+            entry("Scenes/main.gltf", FileKind::Asset),
+            entry("geometry/mesh.bin", FileKind::Asset),
+            entry("textures/albedo.png", FileKind::Asset),
+        ]);
+        let mut model = build_normalized_inventory_model(&report);
+        let evidence = extract_gltf_file_dependency_evidence(
+            "Scenes/main.gltf",
+            br#"{"buffers":[{"uri":"../geometry/mesh.bin"}],"images":[{"uri":"../textures/albedo.png"}]}"#,
+        ).unwrap();
+        let resolution = resolve_file_dependencies(&mut model, &evidence);
+
+        assert_eq!(resolution.resolved, 2);
+        assert!(resolution.unresolved.is_empty());
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "file:Scenes/main.gltf"
+                && edge.to.as_str() == "file:geometry/mesh.bin"
+                && edge.kind == ModelEdgeKind::DependsOn
+        }));
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "file:Scenes/main.gltf"
+                && edge.to.as_str() == "file:textures/albedo.png"
+                && edge.kind == ModelEdgeKind::Uses
+        }));
     }
 
     #[test]
