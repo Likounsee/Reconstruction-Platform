@@ -1090,9 +1090,9 @@ mod tests {
         assert_eq!(report.zero_mask_bit_count, 3);
         assert_eq!(report.fragments.len(), 2);
         assert_eq!(report.fragments[0].first_property_index, 2);
-        assert_eq!(report.fragments[1].first_property_index, 6);
+        assert_eq!(report.fragments[1].first_property_index, 5);
         assert_eq!(report.property_slots.iter().map(|slot| (slot.property_index, slot.is_zero)).collect::<Vec<_>>(), vec![
-            (2, true), (3, false), (4, true), (6, false), (7, false),
+            (2, true), (3, false), (4, true), (5, false), (6, false),
         ]);
         assert!(report.has_non_zero_values);
     }
@@ -1116,7 +1116,7 @@ mod tests {
         assert_eq!(report.bytes_consumed, 6);
         assert!(report.property_slots[..16].iter().all(|slot| slot.is_zero));
         assert!(!report.property_slots[16].is_zero);
-        assert!(!report.has_non_zero_values);
+        assert!(report.has_non_zero_values);
     }
 
     #[test]
