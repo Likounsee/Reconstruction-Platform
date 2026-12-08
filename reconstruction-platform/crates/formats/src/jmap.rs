@@ -108,7 +108,10 @@ pub fn inspect_unreal_jmap_object(object_name: &str, bytes: &[u8]) -> Result<Unr
             for p in raw {
                 let prop_name=string_field(p,"name")?;
                 if prop_name.is_empty() || prop_name.len()>MAX_STRING { return Err(invalid("invalid property name")); }
-                let array_dim=p.get("array_dim").and_then(Value::as_u64).unwrap_or(1);
+                let array_dim=match p.get("array_dim") {
+                    None => 1,
+                    Some(v) => v.as_u64().ok_or_else(||invalid("array_dim is not an unsigned integer"))?,
+                };
                 if array_dim==0 || array_dim>u8::MAX as u64 { return Err(invalid("array_dim is outside the supported range 1..=255")); }
                 let offset=match p.get("offset") {
                     None|Some(Value::Null)=>None,
