@@ -1610,6 +1610,117 @@ pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> Normaliz
     model
 }
 
+/// A format adapter's explicit file-to-file dependency evidence.
+/// Paths are relative to the analyzed installation root; this type deliberately
+/// contains no engine-specific identifiers or path conventions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDependencyEvidence {
+    pub source_path: String,
+    pub target_path: String,
+    pub relation: ModelEdgeKind,
+    /// Adapter-defined evidence label, e.g. "gltf_buffer_uri" or "godot_ext_resource".
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyResolutionStatus {
+    Resolved,
+    MissingSource,
+    MissingTarget,
+    AmbiguousSource,
+    AmbiguousTarget,
+    UnsupportedRelation,
+    InvalidPath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyResolution {
+    pub evidence: FileDependencyEvidence,
+    pub status: DependencyResolutionStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyResolutionReport {
+    pub resolved: usize,
+    pub unresolved: Vec<DependencyResolution>,
+}
+
+/// Resolve adapter-provided dependency evidence against the normalized file inventory.
+/// Only exact, unique paths become graph edges. Missing, ambiguous, unsafe, or
+/// semantically unsupported evidence remains explicit in the report, never guessed.
+pub fn resolve_file_dependencies(
+    model: &mut NormalizedGameModel,
+    evidence: &[FileDependencyEvidence],
+) -> DependencyResolutionReport {
+    let mut paths = BTreeMap::<String, Vec<ModelNodeId>>::new();
+    for node in &model.nodes {
+        for provenance in &node.provenance {
+            if let Some(path) = provenance.source_path.as_ref() {
+                paths.entry(path.as_str().replace('\\', "/"))
+                    .or_default().push(node.id.clone());
+            }
+        }
+    }
+
+    let mut report = DependencyResolutionReport::default();
+    let mut existing = model.edges.iter()
+        .map(|edge| (edge.from.clone(), edge.kind, edge.to.clone()))
+        .collect::<BTreeSet<_>>();
+
+    for item in evidence {
+        let source = item.source_path.replace('\\', "/");
+        let target = item.target_path.replace('\\', "/");
+        if RelativePath::new(source.clone()).is_err() || RelativePath::new(target.clone()).is_err() {
+            report.unresolved.push(DependencyResolution {
+                evidence: item.clone(),
+                status: DependencyResolutionStatus::InvalidPath,
+            });
+            continue;
+        }
+        if !matches!(item.relation, ModelEdgeKind::DependsOn | ModelEdgeKind::References | ModelEdgeKind::Uses) {
+            report.unresolved.push(DependencyResolution {
+                evidence: item.clone(),
+                status: DependencyResolutionStatus::UnsupportedRelation,
+            });
+            continue;
+        }
+        let source_ids = paths.get(&source);
+        let target_ids = paths.get(&target);
+        let status = match (source_ids, target_ids) {
+            (None, _) => Some(DependencyResolutionStatus::MissingSource),
+            (Some(s), _) if s.len() != 1 => Some(DependencyResolutionStatus::AmbiguousSource),
+            (_, None) => Some(DependencyResolutionStatus::MissingTarget),
+            (_, Some(t)) if t.len() != 1 => Some(DependencyResolutionStatus::AmbiguousTarget),
+            _ => None,
+        };
+        if let Some(status) = status {
+            report.unresolved.push(DependencyResolution { evidence: item.clone(), status });
+            continue;
+        }
+        let from = source_ids.unwrap()[0].clone();
+        let to = target_ids.unwrap()[0].clone();
+        if existing.insert((from.clone(), item.relation, to.clone())) {
+            model.edges.push(ModelEdge {
+                from,
+                to,
+                kind: item.relation,
+                properties: BTreeMap::from([
+                    ("evidence".into(), serde_json::json!(item.evidence)),
+                ]),
+            });
+        }
+        report.resolved += 1;
+    }
+
+    model.edges.sort_by(|left, right| {
+        left.from.cmp(&right.from)
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.to.cmp(&right.to))
+    });
+    report
+}
+
 /// Analyze an inventory. Results are ranked heuristics and must be corroborated
 /// with engine-specific metadata before claiming exact compatibility.
 fn detect_components(entries: &[InventoryEntry]) -> Vec<EngineComponentMatch> {
@@ -2146,6 +2257,75 @@ mod tests {
                 && edge.kind == ModelEdgeKind::Contains
         }));
         assert!(model.validate().is_valid());
+    }
+
+    #[test]
+    fn resolves_only_exact_unique_file_dependency_evidence() {
+        let report = inventory(vec![
+            entry("scenes/main.gltf", FileKind.Asset),
+            entry("meshes/hero.bin", FileKind.Asset),
+            entry("textures/albedo.png", FileKind.Asset),
+        ]);
+        let mut model = build_normalized_inventory_model(&report);
+        let resolution = resolve_file_dependencies(&mut model, &[
+            FileDependencyEvidence {
+                source_path: "scenes/main.gltf".into(),
+                target_path: "meshes/hero.bin".into(),
+                relation: ModelEdgeKind::DependsOn,
+                evidence: "gltf_buffer_uri".into(),
+            },
+            FileDependencyEvidence {
+                source_path: "scenes/main.gltf".into(),
+                target_path: "missing.bin".into(),
+                relation: ModelEdgeKind::References,
+                evidence: "missing_reference".into(),
+            },
+            FileDependencyEvidence {
+                source_path: "../outside.gltf".into(),
+                target_path: "textures/albedo.png".into(),
+                relation: ModelEdgeKind::Uses,
+                evidence: "unsafe_path".into(),
+            },
+        ]);
+
+        assert_eq!(resolution.resolved, 1);
+        assert_eq!(resolution.unresolved.len(), 2);
+        assert_eq!(resolution.unresolved[0].status, DependencyResolutionStatus::MissingTarget);
+        assert_eq!(resolution.unresolved[1].status, DependencyResolutionStatus::InvalidPath);
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "file:scenes/main.gltf"
+                && edge.to.as_str() == "file:meshes/hero.bin"
+                && edge.kind == ModelEdgeKind::DependsOn
+                && edge.properties["evidence"] == "gltf_buffer_uri"
+        }));
+        assert!(model.validate().is_valid());
+    }
+
+    #[test]
+    fn dependency_resolution_reports_ambiguous_source_and_rejects_hierarchy_edges() {
+        let mut model = build_normalized_inventory_model(&inventory(vec![
+            entry("a.asset", FileKind::Asset),
+            entry("b.asset", FileKind::Asset),
+        ]));
+        let duplicate = model.nodes.iter().find(|node| node.id.as_str() == "file:a.asset").unwrap().clone();
+        model.nodes.push(duplicate);
+        let report = resolve_file_dependencies(&mut model, &[
+            FileDependencyEvidence {
+                source_path: "a.asset".into(),
+                target_path: "b.asset".into(),
+                relation: ModelEdgeKind::References,
+                evidence: "duplicate_identity".into(),
+            },
+            FileDependencyEvidence {
+                source_path: "a.asset".into(),
+                target_path: "b.asset".into(),
+                relation: ModelEdgeKind::ParentOf,
+                evidence: "not_a_dependency".into(),
+            },
+        ]);
+        assert_eq!(report.resolved, 0);
+        assert_eq!(report.unresolved[0].status, DependencyResolutionStatus::AmbiguousSource);
+        assert_eq!(report.unresolved[1].status, DependencyResolutionStatus::UnsupportedRelation);
     }
 
     #[test]
