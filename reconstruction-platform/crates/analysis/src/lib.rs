@@ -1488,6 +1488,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
 pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> NormalizedGameModel {
     let mut model = NormalizedGameModel::default();
     let mut directories = BTreeSet::<String>::new();
+    let mut indexed_paths = BTreeSet::<String>::new();
     let mut entries = inventory.entries.iter().collect::<Vec<_>>();
     entries.sort_by(|left, right| {
         left.relative_path.replace('\\', "/").cmp(&right.relative_path.replace('\\', "/"))
@@ -1497,6 +1498,10 @@ pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> Normaliz
         let path = entry.relative_path.replace('\\', "/");
         let components = path.split('/').collect::<Vec<_>>();
         if components.is_empty() || components.iter().any(|part| part.is_empty() || *part == "." || *part == "..") {
+            continue;
+        }
+        let Ok(source_path) = RelativePath::new(path.clone()) else { continue };
+        if !indexed_paths.insert(path.clone()) {
             continue;
         }
 
@@ -1509,7 +1514,6 @@ pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> Normaliz
             FileKind::Asset | FileKind::Archive | FileKind::Save => ModelNodeKind::Resource,
             FileKind::Executable | FileKind::Configuration | FileKind::Unknown => ModelNodeKind::Other,
         };
-        let Ok(source_path) = RelativePath::new(path.clone()) else { continue };
         let id = ModelNodeId::new(format!("file:{path}"))
             .expect("non-empty inventory path produces a valid model node id");
         let mut properties = BTreeMap::new();
@@ -1556,8 +1560,7 @@ pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> Normaliz
         }
     }
 
-    for entry in &inventory.entries {
-        let path = entry.relative_path.replace('\\', "/");
+    for path in &indexed_paths {
         let Some((parent, _)) = path.rsplit_once('/') else { continue };
         if !directories.contains(parent) {
             continue;
