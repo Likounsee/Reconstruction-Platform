@@ -3716,8 +3716,9 @@ fn restore_unity_removed_parent_links(
         match owners.get(&parent_key).map(Vec::as_slice) {
             Some([_]) => {
                 game_objects[index]["transform"]["parent"] = deferred;
-                game_objects[index]["transform"].as_object_mut()
-                    .unwrap().remove("removed_parent_reference");
+                if let Some(transform) = game_objects[index]["transform"].as_object_mut() {
+                    transform.remove("removed_parent_reference");
+                }
                 restored += 1;
             }
             Some(_) => {
@@ -5972,7 +5973,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         }
 
         let reference_key = |file_path: &str, path_id: i64| {
-            (file_path.replace('\\', "/").to_ascii_lowercase(), path_id)
+            (file_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
         };
         let mut removed_instances = BTreeSet::new();
         for (prefab, exported) in scene_prefab_nodes.iter().zip(prefabs.iter()) {
@@ -9108,6 +9109,33 @@ mod tests {
         let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut objects);
         assert_eq!(hierarchy["parent_child_links_rebuilt"], 1);
         assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 30);
+    }
+
+    #[test]
+    fn refuses_deferred_parent_restoration_when_transform_owner_is_ambiguous() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":3,
+                "transform":{"file_path":"level0","path_id":31,
+                    "parent":{"file_path":"Assets/Base.prefab","path_id":21},"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":1,
+                "transform":{"file_path":"Assets/Base.prefab","path_id":21,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"other.assets","path_id":2,
+                "transform":{"file_path":"Assets/Base.prefab","path_id":21,"parent":null,"children":[]}
+            })
+        ];
+        let removed = [("assets/base.prefab".to_owned(), 21_i64)].into_iter().collect();
+        prune_unity_removed_transform_links(&mut objects[..1], &removed);
+        let restored = restore_unity_removed_parent_links(&mut objects);
+        assert_eq!(restored["restored_parent_links"], 0);
+        assert_eq!(restored["ambiguous_parent_transform_count"], 1);
+        assert_eq!(restored["unresolved_parent_link_count"], 1);
+        assert_eq!(objects[0]["transform"]["parent"], serde_json::Value::Null);
+        assert_eq!(objects[0]["transform"]["removed_parent_reference"]["path_id"], 21);
     }
 
     #[test]
