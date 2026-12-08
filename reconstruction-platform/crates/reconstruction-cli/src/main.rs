@@ -2856,6 +2856,8 @@ fn compose_unity_prefab_variant_scene_mapping(
         (normalize(&left.file_path), left.path_id).cmp(&(normalize(&right.file_path), right.path_id))
     });
     source_objects.dedup_by(|left, right| same_ref(left, right));
+    let source_object_count = source_objects.len();
+    let mut suppressed = Vec::new();
 
     for intermediate in source_objects {
         let intermediate_key = (normalize(&intermediate.file_path), intermediate.path_id);
@@ -2875,13 +2877,47 @@ fn compose_unity_prefab_variant_scene_mapping(
         }
         let mut current = intermediate.clone();
         let mut failed = None;
+        let mut suppressed_by = None;
 
         // Walk from this variant level toward the most-derived variant asset.
+        // A missing mapping is not automatically an error: a derived variant may
+        // intentionally remove the object, in which case earlier-level changes
+        // to that object are superseded and must not be materialized.
         for next_level in inheritance_chain.iter().skip(level_index + 1) {
             let Some(next_root) = root_ref(next_level) else {
                 failed = Some("derived variant root reference is incomplete");
                 break;
             };
+            let Some(next_node) = all_prefabs.iter().find(|candidate| {
+                same_ref(
+                    &reconstruction_analysis::UnityAssetObjectReference {
+                        file_path: candidate.file_path.clone(),
+                        path_id: candidate.path_id
+                    },
+                    &next_root
+                )
+            }) else {
+                failed = Some("derived variant root PrefabInstance is absent from the asset graph");
+                break;
+            };
+            let removed_game_objects = next_node.removed_game_objects.iter()
+                .filter(|target| same_ref(target, &current)).count();
+            let removed_components = next_node.removed_components.iter()
+                .filter(|target| same_ref(target, &current)).count();
+            let removal_count = removed_game_objects + removed_components;
+            if removal_count > 1 {
+                failed = Some("object is ambiguously removed by a derived variant level");
+                break;
+            }
+            if removal_count == 1 {
+                suppressed_by = Some(serde_json::json!({
+                    "variant_root_prefab_instance": next_root,
+                    "operation": if removed_game_objects == 1 { "remove_game_object" } else { "remove_component" },
+                    "target": current
+                }));
+                break;
+            }
+
             let candidates = prefab_mappings.iter().filter(|mapping| {
                 same_ref(&mapping.prefab_instance, &next_root)
                     && same_ref(&mapping.source_object, &current)
@@ -2889,7 +2925,7 @@ fn compose_unity_prefab_variant_scene_mapping(
             match candidates.as_slice() {
                 [mapping] => current = mapping.instance_object.clone(),
                 [] => {
-                    failed = Some("object has no mapping through a derived variant level");
+                    failed = Some("object has no mapping through a derived variant level and no matching removal operation");
                     break;
                 }
                 _ => {
@@ -2897,6 +2933,15 @@ fn compose_unity_prefab_variant_scene_mapping(
                     break;
                 }
             }
+        }
+
+        if let Some(suppressed_by) = suppressed_by {
+            suppressed.push(serde_json::json!({
+                "intermediate_instance_object": intermediate,
+                "suppressed_by": suppressed_by,
+                "reason": "object is intentionally removed by a more-derived variant; earlier-level state is superseded"
+            }));
+            continue;
         }
 
         if let Some(reason) = failed {
@@ -2942,15 +2987,19 @@ fn compose_unity_prefab_variant_scene_mapping(
 
     let mapping_count = level_mappings.len();
     let composed_count = mappings.len();
+    let suppressed_count = suppressed.len();
     serde_json::json!({
         "format":"unity-prefab-variant-composed-mapping-v1",
         "variant_root_prefab_instance":level_root,
         "mapping_count":mapping_count,
+        "source_object_count":source_object_count,
         "composed_count":composed_count,
+        "suppressed_count":suppressed_count,
         "unresolved_count":unresolved.len(),
-        "fully_composed":!mappings.is_empty() && unresolved.is_empty()
-            && composed_count >= mapping_count,
+        "fully_composed":unresolved.is_empty()
+            && composed_count + suppressed_count == source_object_count,
         "mappings":mappings,
+        "suppressed_mappings":suppressed,
         "unresolved_mappings":unresolved,
         "materialized":false
     })
