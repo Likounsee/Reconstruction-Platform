@@ -93,12 +93,12 @@ fn parse_property_type(v: &Value, depth: usize) -> Result<UnrealJmapPropertyType
 
 /// Inspect one JMAP JSON object (Class, ScriptStruct, Function or Enum).
 /// This does not resolve cross-object inheritance or decode serialized values.
-pub fn inspect_unreal_jmap_object(bytes: &[u8]) -> Result<UnrealJmapReport, FormatError> {
+pub fn inspect_unreal_jmap_object(object_name: &str, bytes: &[u8]) -> Result<UnrealJmapReport, FormatError> {
     if bytes.len()>MAX_BYTES { return Err(invalid("JSON object exceeds input-size limit")); }
     let root:Value=serde_json::from_slice(bytes).map_err(|_|invalid("invalid JMAP JSON"))?;
     let object_type=string_field(&root,"type")?;
-    let name=string_field(&root,"name")?;
-    if name.is_empty() || name.len()>MAX_STRING { return Err(invalid("invalid JMAP object name")); }
+    if object_name.is_empty() || object_name.len()>MAX_STRING { return Err(invalid("invalid external JMAP object name")); }
+    let name=object_name;
     let mut report=UnrealJmapReport{schemas:Vec::new(),enums:Vec::new(),ignored_object_types:Vec::new(),bytes_consumed:u32::try_from(bytes.len()).map_err(|_|invalid("input size exceeds u32"))?};
     match object_type {
         "Class"|"ScriptStruct"|"Function" => {
@@ -148,7 +148,7 @@ mod tests {
     use super::*;
     #[test] fn parses_jmap_schema_and_expands_array_dimensions(){
         let json=br#"{"type":"Class","name":"Actor","super_struct":"CoreUObject.Object","properties":[{"type":"IntProperty","name":"Health","offset":16,"array_dim":1},{"type":"ArrayProperty","name":"Inventory","offset":24,"array_dim":2,"inner":{"type":"StructProperty","struct":"Game.Item"}}]}"#;
-        let r=inspect_unreal_jmap_object(json).unwrap();
+        let r=inspect_unreal_jmap_object("Actor",json).unwrap();
         assert_eq!(r.schemas[0].super_type.as_deref(),Some("CoreUObject.Object"));
         assert_eq!(r.schemas[0].properties.len(),3);
         assert_eq!(r.schemas[0].properties[1].schema_index,1);
@@ -167,6 +167,6 @@ mod tests {
         nested.push_str(r#"{"type":"IntProperty"}"#);
         for _ in 0..41 { nested.push('}'); }
         nested.push_str("]}");
-        assert!(inspect_unreal_jmap_object(nested.as_bytes()).is_err());
+        assert!(inspect_unreal_jmap_object("X",nested.as_bytes()).is_err());
     }
 }
