@@ -34,6 +34,9 @@ pub use usmap::{inspect_unreal_usmap, UnrealUsmapEnum, UnrealUsmapProperty, Unre
 mod jmap;
 pub use jmap::{inspect_unreal_jmap_object, UnrealJmapEnum, UnrealJmapProperty, UnrealJmapPropertyType, UnrealJmapReport, UnrealJmapSchema};
 
+mod unreal_schema;
+pub use unreal_schema::{reconcile_unreal_schemas, UnrealNormalizedProperty, UnrealNormalizedPropertyType, UnrealReconciledProperty, UnrealSchemaConflict, UnrealSchemaReconciliation, UnrealUnifiedSchema};
+
 mod unity_texture;
 pub use unity_texture::{decode_unity_texture_rgba8, UnityTextureError};
 
