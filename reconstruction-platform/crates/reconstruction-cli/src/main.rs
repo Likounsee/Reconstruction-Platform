@@ -5601,6 +5601,7 @@ fn reconnect_unity_added_game_object_parent_links(
             continue;
         };
         let child_transform = serde_json::json!({"file_path":child_file,"path_id":child_id});
+        let child_key = (normalize(&child_file), child_id);
         let parent = &added["transform"]["parent"];
         if parent.is_null() {
             roots.push(serde_json::json!({
@@ -5646,7 +5647,7 @@ fn reconnect_unity_added_game_object_parent_links(
             continue;
         };
         let already_linked = children.iter().any(|child| {
-            reference_key(child).as_ref() == Some(&(normalize(&child_file), child_id))
+            reference_key(child).as_ref() == Some(&child_key)
         });
         if !already_linked {
             children.push(child_transform);
