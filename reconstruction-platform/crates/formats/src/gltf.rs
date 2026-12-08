@@ -75,10 +75,11 @@ pub fn inspect_gltf_external_references(
             if uri.len() > MAX_URI_BYTES {
                 continue;
             }
-            let Some(decoded) = percent_decode(uri) else { continue };
-            if is_non_local_uri(&decoded) {
+            if is_non_local_uri(uri) {
                 continue;
             }
+            let uri_path = uri.split(['?', '#']).next().unwrap_or("");
+            let Some(decoded) = percent_decode(uri_path) else { continue };
             let Some(target_path) = resolve_relative_uri(parent, &decoded) else { continue };
             if unique.insert((target_path.clone(), kind)) {
                 references.push(GltfExternalReference {
