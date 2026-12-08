@@ -2,10 +2,10 @@
 //! This crate never executes game files or assumes a format from an extension alone.
 
 use reconstruction_domain::{ModelEdge, ModelEdgeKind, ModelNode, ModelNodeId, ModelNodeKind, ModelProvenance, NormalizedGameModel, RelativePath};
-use reconstruction_formats::{inspect_container, inspect_gltf_external_references, FormatInspection, GltfDependencyKind, GltfInspectionError, inspect_godot_text_resource_references, GodotTextInspectionError, UnityObjectProperty, UnityScalarValue};
+use reconstruction_formats::{inspect_container, inspect_gltf_external_references, parse_unity_meta_guid, FormatInspection, GltfDependencyKind, GltfInspectionError, inspect_godot_text_resource_references, GodotTextInspectionError, UnityObjectProperty, UnityScalarValue};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -544,6 +544,73 @@ fn is_unity_serialized_candidate(path: &str) -> bool {
 /// Build a deterministic index of Unity SerializedFiles from a previously
 /// scanned installation. Unrecognized or unsupported files are reported as
 /// warnings and never treated as successfully parsed assets.
+fn resolve_unity_external_target(
+    guid: &str,
+    external_path: &str,
+    path_lookup: &BTreeMap<String, Vec<String>>,
+    guid_lookup: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    match guid_lookup.get(&guid.to_ascii_lowercase()) {
+        Some(targets) if targets.len() == 1 => targets.iter().next().cloned(),
+        Some(_) => None,
+        None => resolve_unity_external_path(external_path, path_lookup),
+    }
+}
+
+fn build_unity_guid_lookup(
+    inventory: &InventoryReport,
+    path_lookup: &BTreeMap<String, Vec<String>>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    const MAX_META_BYTES: u64 = 1024 * 1024;
+    let mut lookup = BTreeMap::<String, BTreeSet<String>>::new();
+
+    for entry in &inventory.entries {
+        let normalized_path = normalize_asset_path(&entry.relative_path);
+        if !normalized_path.ends_with(".meta") {
+            continue;
+        }
+        let asset_path = &entry.relative_path[..entry.relative_path.len() - ".meta".len()];
+        let normalized_asset_path = normalize_asset_path(asset_path);
+        let Some(asset_candidates) = path_lookup.get(&normalized_asset_path) else {
+            continue;
+        };
+        if asset_candidates.len() != 1 {
+            warnings.push(format!(
+                "{}: .meta GUID was not indexed because its asset path is ambiguous",
+                entry.relative_path
+            ));
+            continue;
+        }
+
+        let absolute_path = inventory.root.join(&entry.relative_path);
+        let mut bytes = Vec::new();
+        let read_result = fs::File::open(&absolute_path).and_then(|file| {
+            let mut limited = file.take(MAX_META_BYTES + 1);
+            limited.read_to_end(&mut bytes)
+        });
+        if let Err(error) = read_result {
+            warnings.push(format!("{}: cannot read Unity .meta file: {error}", entry.relative_path));
+            continue;
+        }
+        match parse_unity_meta_guid(&bytes) {
+            Ok(meta) => {
+                lookup.entry(meta.guid).or_default().insert(asset_candidates[0].clone());
+            }
+            Err(error) => warnings.push(format!("{}: invalid Unity .meta GUID: {error}", entry.relative_path)),
+        }
+    }
+
+    for (guid, targets) in &lookup {
+        if targets.len() > 1 {
+            warnings.push(format!(
+                "Unity .meta GUID {guid} is assigned to multiple assets; GUID-based resolution is ambiguous"
+            ));
+        }
+    }
+    lookup
+}
+
 fn resolve_unity_external_path(
     external_path: &str,
     path_lookup: &BTreeMap<String, Vec<String>>,
@@ -1307,6 +1374,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         matches.sort();
         matches.dedup();
     }
+    let guid_lookup = build_unity_guid_lookup(inventory, &path_lookup, &mut warnings);
 
     for entry in candidates {
         let absolute_path = inventory.root.join(&entry.relative_path);
@@ -1365,7 +1433,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
                         } else if reference.file_id > 0 {
                             parsed.external_references
                                 .get((reference.file_id - 1) as usize)
-                                .and_then(|external| resolve_unity_external_path(&external.path, &path_lookup))
+                                .and_then(|external| resolve_unity_external_target(&external.guid, &external.path, &path_lookup, &guid_lookup))
                         } else {
                             None
                         };
@@ -1413,7 +1481,7 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
         }
 
         for external in parsed.external_references {
-            let resolved_target = resolve_unity_external_path(&external.path, &path_lookup);
+            let resolved_target = resolve_unity_external_target(&external.guid, &external.path, &path_lookup, &guid_lookup);
             dependencies.push(UnityAssetFileDependency {
                 source_file: entry.relative_path.clone(),
                 target_path: external.path,
