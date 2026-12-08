@@ -1110,10 +1110,10 @@ mod tests {
 
         let mut masked = Vec::new();
         masked.extend_from_slice(&(0x0100_u16 | 0x0080 | (17_u16 << 9)).to_le_bytes());
-        masked.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+        masked.extend_from_slice(&[0xff, 0xff, 0, 0]);
         let report = inspect_unreal_unversioned_property_header(&masked).unwrap();
         assert_eq!(report.zero_mask_bit_count, 17);
-        assert_eq!(report.bytes_consumed, 10);
+        assert_eq!(report.bytes_consumed, 6);
         assert!(report.property_slots[..16].iter().all(|slot| slot.is_zero));
         assert!(!report.property_slots[16].is_zero);
         assert!(!report.has_non_zero_values);
