@@ -9139,6 +9139,32 @@ mod tests {
     }
 
     #[test]
+    fn preserves_derived_reparenting_away_from_a_removed_base_parent() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":2,
+                "transform":{"file_path":"level0","path_id":30,
+                    "parent":{"file_path":"Assets/Derived.prefab","path_id":41},"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":3,
+                "transform":{"file_path":"Assets/Derived.prefab","path_id":41,"parent":null,"children":[]}
+            })
+        ];
+        let removed = [("assets/base.prefab".to_owned(), 21_i64)].into_iter().collect();
+        let pruned = prune_unity_removed_transform_links(&mut objects, &removed);
+        assert_eq!(pruned["cleared_parent_edges"], 0);
+        assert!(objects[0]["transform"].get("removed_parent_reference").is_none());
+
+        let restored = restore_unity_removed_parent_links(&mut objects);
+        assert_eq!(restored["restored_parent_links"], 0);
+        assert_eq!(restored["unresolved_parent_link_count"], 0);
+        let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(hierarchy["parent_child_links_rebuilt"], 1);
+        assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 30);
+    }
+
+    #[test]
     fn keeps_deferred_parent_unresolved_when_removed_transform_is_not_reintroduced() {
         let mut objects = vec![serde_json::json!({
             "file_path":"level0","path_id":2,
