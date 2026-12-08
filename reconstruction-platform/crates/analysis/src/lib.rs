@@ -1,6 +1,7 @@
 //! Evidence-based, best-effort engine identification from a local file inventory.
 //! This crate never executes game files or assumes a format from an extension alone.
 
+use reconstruction_domain::{ModelEdge, ModelEdgeKind, ModelNode, ModelNodeId, ModelNodeKind, ModelProvenance, NormalizedGameModel, RelativePath};
 use reconstruction_formats::{inspect_container, FormatInspection, UnityObjectProperty, UnityScalarValue};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,9 @@ pub struct AnalysisReport {
     #[serde(default)]
     pub unreal_descriptors: Vec<UnrealDescriptorReport>,
     pub limitations: Vec<String>,
+    /// Engine-neutral file and directory graph derived from the scanned inventory.
+    #[serde(default)]
+    pub normalized_model: NormalizedGameModel,
 }
 
 #[derive(Default)]
@@ -1475,6 +1479,107 @@ pub fn build_unity_asset_graph(inventory: &InventoryReport) -> UnityAssetGraph {
     }
 }
 
+
+/// Build the engine-neutral graph for an installation inventory.
+///
+/// Directory nodes preserve containment, while file nodes retain scanner evidence
+/// (kind, signature, size and digest). IDs are deterministic within an installation
+/// and deliberately do not encode any engine-specific object identity.
+pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> NormalizedGameModel {
+    let mut model = NormalizedGameModel::default();
+    let mut directories = BTreeSet::<String>::new();
+    let mut entries = inventory.entries.iter().collect::<Vec<_>>();
+    entries.sort_by(|left, right| {
+        left.relative_path.replace('\\', "/").cmp(&right.relative_path.replace('\\', "/"))
+    });
+
+    for entry in entries {
+        let path = entry.relative_path.replace('\\', "/");
+        let components = path.split('/').collect::<Vec<_>>();
+        if components.is_empty() || components.iter().any(|part| part.is_empty() || *part == "." || *part == "..") {
+            continue;
+        }
+
+        for index in 1..components.len() {
+            directories.insert(components[..index].join("/"));
+        }
+
+        let kind = match entry.kind {
+            FileKind::Script => ModelNodeKind::Script,
+            FileKind::Asset | FileKind::Archive | FileKind::Save => ModelNodeKind::Resource,
+            FileKind::Executable | FileKind::Configuration | FileKind::Unknown => ModelNodeKind::Other,
+        };
+        let Ok(source_path) = RelativePath::new(path.clone()) else { continue };
+        let id = ModelNodeId::new(format!("file:{path}"))
+            .expect("non-empty inventory path produces a valid model node id");
+        let mut properties = BTreeMap::new();
+        properties.insert("file_kind".into(), serde_json::json!(entry.kind));
+        properties.insert("signature".into(), serde_json::json!(entry.signature));
+        properties.insert("size_bytes".into(), serde_json::json!(entry.size_bytes));
+        properties.insert("sha256".into(), serde_json::json!(entry.sha256));
+
+        model.nodes.push(ModelNode {
+            id,
+            kind,
+            name: components.last().map(|name| (*name).to_string()),
+            properties,
+            provenance: vec![ModelProvenance {
+                source_format: format!("{:?}", entry.signature),
+                source_path: Some(source_path),
+                source_object_id: None,
+                decoder: "reconstruction-scanner".into(),
+                decoder_version: env!("CARGO_PKG_VERSION").into(),
+            }],
+        });
+    }
+
+    for directory in &directories {
+        model.nodes.push(ModelNode {
+            id: ModelNodeId::new(format!("directory:{directory}"))
+                .expect("non-empty directory path produces a valid model node id"),
+            kind: ModelNodeKind::Other,
+            name: directory.rsplit('/').next().map(str::to_string),
+            properties: BTreeMap::from([("node_role".into(), serde_json::json!("directory"))]),
+            provenance: Vec::new(),
+        });
+    }
+
+    for directory in &directories {
+        let parent = directory.rsplit_once('/').map(|(parent, _)| parent);
+        if let Some(parent) = parent {
+            model.edges.push(ModelEdge {
+                from: ModelNodeId::new(format!("directory:{parent}")).unwrap(),
+                to: ModelNodeId::new(format!("directory:{directory}")).unwrap(),
+                kind: ModelEdgeKind::Contains,
+                properties: BTreeMap::new(),
+            });
+        }
+    }
+
+    for entry in &inventory.entries {
+        let path = entry.relative_path.replace('\\', "/");
+        let Some((parent, _)) = path.rsplit_once('/') else { continue };
+        if !directories.contains(parent) {
+            continue;
+        }
+        let file_id = ModelNodeId::new(format!("file:{path}")).unwrap();
+        model.edges.push(ModelEdge {
+            from: ModelNodeId::new(format!("directory:{parent}")).unwrap(),
+            to: file_id,
+            kind: ModelEdgeKind::Contains,
+            properties: BTreeMap::new(),
+        });
+    }
+
+    model.nodes.sort_by(|left, right| left.id.cmp(&right.id));
+    model.edges.sort_by(|left, right| {
+        left.from.cmp(&right.from)
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.to.cmp(&right.to))
+    });
+    model
+}
+
 /// Analyze an inventory. Results are ranked heuristics and must be corroborated
 /// with engine-specific metadata before claiming exact compatibility.
 fn detect_components(entries: &[InventoryEntry]) -> Vec<EngineComponentMatch> {
@@ -1561,6 +1666,7 @@ fn detect_components(entries: &[InventoryEntry]) -> Vec<EngineComponentMatch> {
 pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
     let engines = detect(&inventory.entries);
     let components = detect_components(&inventory.entries);
+    let normalized_model = build_normalized_inventory_model(inventory);
     let mut limitations = if engines.is_empty() {
         vec![
             "No known engine marker was found; the game may use a proprietary or unsupported engine."
@@ -1586,6 +1692,7 @@ pub fn analyze_inventory(inventory: &InventoryReport) -> AnalysisReport {
         components,
         unreal_descriptors: Vec::new(),
         limitations,
+        normalized_model,
     }
 }
 
@@ -1959,6 +2066,59 @@ mod tests {
             entries,
             warnings: Vec::new(),
         }
+    }
+
+
+    #[test]
+    fn normalized_inventory_model_is_engine_neutral_and_preserves_directory_containment() {
+        let report = inventory(vec![
+            entry("Content/Scenes/level.scene", FileKind::Asset),
+            entry("Content/Scripts/player.lua", FileKind::Script),
+            entry("bin/game.exe", FileKind::Executable),
+        ]);
+        let model = build_normalized_inventory_model(&report);
+
+        assert_eq!(model.nodes.len(), 7);
+        assert!(model.validate().is_valid());
+        assert!(model.nodes.iter().any(|node| {
+            node.id.as_str() == "file:Content/Scripts/player.lua"
+                && node.kind == ModelNodeKind::Script
+                && node.provenance[0].decoder == "reconstruction-scanner"
+        }));
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "directory:Content"
+                && edge.to.as_str() == "directory:Content/Scenes"
+                && edge.kind == ModelEdgeKind::Contains
+        }));
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "directory:bin"
+                && edge.to.as_str() == "file:bin/game.exe"
+        }));
+    }
+
+    #[test]
+    fn analysis_report_exposes_normalized_model_for_unknown_engine_inventory() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("assets/custom.bundle", FileKind::Archive),
+            entry("scripts/start.lua", FileKind::Script),
+        ]));
+
+        assert!(report.engines.is_empty());
+        assert_eq!(report.normalized_model.nodes.len(), 4);
+        assert!(report.normalized_model.validate().is_valid());
+    }
+
+    #[test]
+    fn normalized_inventory_model_skips_unsafe_relative_paths() {
+        let report = inventory(vec![
+            entry("../outside.bin", FileKind::Asset),
+            entry("safe/file.bin", FileKind::Asset),
+        ]);
+        let model = build_normalized_inventory_model(&report);
+
+        assert_eq!(model.nodes.len(), 2);
+        assert!(model.nodes.iter().all(|node| !node.id.as_str().contains("outside")));
+        assert!(model.validate().is_valid());
     }
 
     #[test]
