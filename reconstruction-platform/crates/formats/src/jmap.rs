@@ -86,8 +86,8 @@ fn parse_property_type(v: &Value, depth: usize, unsupported: &mut Vec<String>) -
             if ty=="ClassProperty" || ty=="SoftClassProperty" { meta_class=optional_string(v,"meta_class")?; }
         }
         "BoolProperty"|"IntProperty"|"FloatProperty"|"NameProperty"|"DelegateProperty"|"MulticastDelegateProperty"|"MulticastInlineDelegateProperty"|"MulticastSparseDelegateProperty"|
-        "DoubleProperty"|"StrProperty"|"TextProperty"|"MulticastDelegateProperty"|
-        "AssetObjectProperty"|"UInt64Property"|"UInt32Property"|"UInt16Property"|"Int64Property"|
+        "DoubleProperty"|"StrProperty"|"TextProperty"|
+        "UInt64Property"|"UInt32Property"|"UInt16Property"|"Int64Property"|
         "Int16Property"|"Int8Property"|"FieldPathProperty"|"Utf8StrProperty"|"FUtf8StrProperty"|"AnsiStrProperty" => {}
         _=>unsupported.push(ty.to_owned()),
     }
