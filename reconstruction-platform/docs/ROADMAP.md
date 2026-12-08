@@ -234,6 +234,7 @@ Une étape n'est terminée qu'avec tests, fixtures légales, documentation, limi
 - [x] Decode `FZenPackageVersioningInfo` (Zen/UE4/UE5/licensee versions and bounded custom-version GUID records) and imported public-export hash arrays.
 - [x] Decode the package-local Zen Name Map (bounded UTF-8/UTF-16 batch), resolve package/export `FMappedName` values and parse UE 5.6 cell import/export maps.
 - [x] Decode imported package names and the UE5 self-contained global ScriptObjects chunk, including its global NameBatch, mapped names and raw global/outer/CDO object indices.
+- [x] Resolve raw UE5 Zen import-map and Verse Cell import-map PackageImport entries into typed references carrying the imported package name, public-export hash and original map/index evidence; reject out-of-range package/hash indices and leave legacy UE4.27 path-hash imports opaque.
 - [x] Join UE5 ScriptImport indices to global ScriptObjects and resolve PackageImport references through the two packed FPackageImportReference indices, ContainerHeader imported package IDs and indexed public-export hashes; keep missing/ambiguous targets explicit.
 - [x] Materialize Zen dependency-bundle tables into typed per-export Create/Serialize edges, including regular and UE 5.6 Verse Cell imports/exports; validate contiguous entry ownership and combined FPackageIndex bounds.
 - [x] Build deterministic package-local topological load orders across Create/Serialize nodes, report cycle-blocked nodes, and count external PackageImport/ScriptImport dependencies under a one-million-node graph budget.
