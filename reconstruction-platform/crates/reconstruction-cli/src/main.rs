@@ -5674,8 +5674,11 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         scene_files.insert(roots.scene_file.clone());
     }
 
+    let normalize_asset_path = |path: &str| {
+        path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase()
+    };
     let component_index = graph.components.iter()
-        .map(|component| ((component.file_path.replace('\\', "/").to_ascii_lowercase(), component.path_id), component))
+        .map(|component| ((normalize_asset_path(&component.file_path), component.path_id), component))
         .collect::<BTreeMap<_, _>>();
     // PrefabInstance records can live in sharedassets files. Attribute them to a
     // scene through m_TransformParent when the owning Transform is unambiguous.
@@ -5683,7 +5686,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
     for game_object in &graph.game_objects {
         if let (Some(scene), Some(transform)) = (&game_object.scene_file, &game_object.transform) {
             transform_scenes.entry((
-                transform.file_path.replace('\\', "/").to_ascii_lowercase(),
+                normalize_asset_path(&transform.file_path),
                 transform.path_id,
             )).or_default().insert(scene.clone());
         }
@@ -5691,12 +5694,12 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
     let scenes = scene_files.iter().map(|scene_file| {
         let scene_prefab_nodes = graph.prefab_instances.iter()
             .filter(|prefab| {
-                if prefab.file_path == *scene_file {
+                if normalize_asset_path(&prefab.file_path) == normalize_asset_path(scene_file) {
                     return true;
                 }
                 let Some(parent) = &prefab.transform_parent else { return false };
                 let key = (
-                    parent.file_path.replace('\\', "/").to_ascii_lowercase(),
+                    normalize_asset_path(&parent.file_path),
                     parent.path_id,
                 );
                 transform_scenes.get(&key).is_some_and(|owners| {
@@ -9217,7 +9220,9 @@ mod tests {
             components: Vec::new(), scene_roots: Vec::new(),
             prefab_instances: vec![reconstruction_analysis::UnityPrefabInstanceNode {
                 file_path: "sharedassets0.assets".into(), path_id: 900,
-                source_prefab: None, transform_parent: Some(transform),
+                source_prefab: None, transform_parent: Some(reconstruction_analysis::UnityAssetObjectReference {
+                    file_path: "./SHAREDASSETS0.assets".into(), path_id: 501,
+                }),
                 modifications: Vec::new(), added_components: Vec::new(),
                 added_game_objects: Vec::new(), removed_components: Vec::new(),
                 removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
