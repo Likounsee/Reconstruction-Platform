@@ -190,9 +190,9 @@ mod tests {
     }
 
     #[test]
-    fn resolves_parent_relative_res_uris_without_leaving_project_root() {
+    fn resolves_res_uris_from_project_root_and_rejects_root_escape() {
         let text = br#"[ext_resource type="Script" path="res://../outside.gd" id="bad"]
-[ext_resource type="Script" path="res://Scripts/player.gd" id="good"]
+[ext_resource type="Script" path="res://Scenes/../Scripts/player.gd" id="good"]
 [ext_resource type="Script" path="user://runtime.gd" id="user"]
 "#;
         let refs = inspect_godot_text_resource_references("Scenes/level.tscn", text).unwrap();
