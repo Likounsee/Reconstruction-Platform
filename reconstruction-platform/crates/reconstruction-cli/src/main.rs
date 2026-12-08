@@ -3629,6 +3629,49 @@ fn apply_unity_transform_override(
     true
 }
 
+/// Remove hierarchy references to Transforms that were explicitly removed by
+/// Prefab operations. The set is keyed by the Transform's serialized file and
+/// PathID, never by its owning GameObject identity.
+fn prune_unity_removed_transform_links(
+    game_objects: &mut [serde_json::Value],
+    removed_transforms: &std::collections::BTreeSet<(String, i64)>,
+) -> serde_json::Value {
+    let key = |file_path: &str, path_id: i64| {
+        (file_path.replace('\\\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
+    };
+    let mut removed_child_edges = 0usize;
+    let mut cleared_parent_edges = 0usize;
+
+    for game_object in game_objects {
+        if let Some(children) = game_object["transform"]["children"].as_array_mut() {
+            let before = children.len();
+            children.retain(|child| {
+                let (Some(file_path), Some(path_id)) = (
+                    child["file_path"].as_str(), child["path_id"].as_i64()
+                ) else { return true };
+                !removed_transforms.contains(&key(file_path, path_id))
+            });
+            removed_child_edges += before - children.len();
+        }
+
+        if let (Some(file_path), Some(path_id)) = (
+            game_object["transform"]["parent"]["file_path"].as_str(),
+            game_object["transform"]["parent"]["path_id"].as_i64()
+        ) {
+            if removed_transforms.contains(&key(file_path, path_id)) {
+                game_object["transform"]["parent"] = serde_json::Value::Null;
+                cleared_parent_edges += 1;
+            }
+        }
+    }
+
+    serde_json::json!({
+        "removed_transform_count": removed_transforms.len(),
+        "removed_child_edges": removed_child_edges,
+        "cleared_parent_edges": cleared_parent_edges
+    })
+}
+
 /// Reconcile the exported Transform graph after Prefab overrides. A child's
 /// parent pointer is authoritative; child arrays are rebuilt for transforms
 /// represented in this scene while references to external files are preserved.
@@ -6211,26 +6254,20 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }
         }
 
-        // Remove dangling hierarchy edges left by stripped objects removed from this
-        // Prefab instance. References outside this scene remain untouched.
-        for game_object in &mut game_objects {
-            if let Some(children) = game_object["transform"]["children"].as_array_mut() {
-                children.retain(|child| {
-                    let (Some(file_path), Some(path_id)) = (
-                        child["file_path"].as_str(), child["path_id"].as_i64()
-                    ) else { return true };
-                    !removed_instances.contains(&reference_key(file_path, path_id))
-                });
-            }
-            if let (Some(file_path), Some(path_id)) = (
-                game_object["transform"]["parent"]["file_path"].as_str(),
-                game_object["transform"]["parent"]["path_id"].as_i64()
-            ) {
-                if removed_instances.contains(&reference_key(file_path, path_id)) {
-                    game_object["transform"]["parent"] = serde_json::Value::Null;
-                }
-            }
-        }
+        // GameObject and Transform PPtrs have independent PathID identities.
+        // Derive the removed Transform set from the indexed owners before pruning
+        // hierarchy edges; comparing Transform references with GameObject IDs can
+        // leave dangling m_Children/m_Father links whenever those IDs differ.
+        let removed_transform_instances = graph.game_objects.iter()
+            .filter(|game_object| {
+                removed_instances.contains(&reference_key(&game_object.file_path, game_object.path_id))
+            })
+            .filter_map(|game_object| game_object.transform.as_ref())
+            .map(|transform| reference_key(&transform.file_path, transform.path_id))
+            .collect::<BTreeSet<_>>();
+        let removed_transform_links = prune_unity_removed_transform_links(
+            &mut game_objects, &removed_transform_instances
+        );
 
         // Reconnect added GameObjects by their actual Transform PPtrs. GameObject
         // PathIDs are not interchangeable with Transform PathIDs.
@@ -6287,13 +6324,16 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             .map(|roots| serde_json::to_value(roots).unwrap_or(serde_json::Value::Null))
             .collect::<Vec<_>>();
         for root in &mut roots {
-            for field in ["root_game_objects", "root_transforms"] {
+            for (field, removed) in [
+                ("root_game_objects", &removed_instances),
+                ("root_transforms", &removed_transform_instances),
+            ] {
                 if let Some(values) = root[field].as_array_mut() {
                     values.retain(|reference| {
                         let (Some(file_path), Some(path_id)) = (
                             reference["file_path"].as_str(), reference["path_id"].as_i64()
                         ) else { return true };
-                        !removed_instances.contains(&reference_key(file_path, path_id))
+                        !removed.contains(&reference_key(file_path, path_id))
                     });
                 }
             }
@@ -6326,6 +6366,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "added_root_game_objects": added_root_game_objects,
                 "unresolved_added_parent_links": unresolved_added_parent_links,
                 "transform_hierarchy": transform_hierarchy,
+            "removed_transform_links": removed_transform_links,
                 "dangling_removed_hierarchy_edges_pruned": true,
                 "fully_materialized": false,
                 "nested_prefab_candidate_count": nested_prefab_candidate_count,
@@ -8925,6 +8966,40 @@ mod tests {
         assert_eq!(report["parent_child_links_rebuilt"], 1);
         assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
         assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
+    }
+
+    #[test]
+    fn removes_hierarchy_edges_by_removed_transform_identity_not_game_object_path_id() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":1,
+                "transform":{"file_path":"level0","path_id":10,"parent":null,
+                    "children":[
+                        {"file_path":"level0","path_id":20},
+                        {"file_path":"sharedassets0.assets","path_id":900}
+                    ]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":2,
+                "transform":{"file_path":"level0","path_id":30,
+                    "parent":{"file_path":"level0","path_id":20},"children":[]}
+            })
+        ];
+        let removed = [("level0".to_owned(), 20_i64)].into_iter().collect();
+        let report = prune_unity_removed_transform_links(&mut objects, &removed);
+
+        assert_eq!(report["removed_transform_count"], 1);
+        assert_eq!(report["removed_child_edges"], 1);
+        assert_eq!(report["cleared_parent_edges"], 1);
+        assert_eq!(objects[0]["transform"]["children"], serde_json::json!([
+            {"file_path":"sharedassets0.assets","path_id":900}
+        ]));
+        assert_eq!(objects[1]["transform"]["parent"], serde_json::Value::Null);
+
+        let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(hierarchy["parent_child_links_rebuilt"], 0);
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty()
+            || objects[0]["transform"]["children"][0]["path_id"] == 900);
     }
 
     #[test]
