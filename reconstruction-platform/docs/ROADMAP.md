@@ -14,7 +14,8 @@
 - [x] Ajouter un résolveur générique de dépendances fichier-à-fichier : résolution exacte et unique, relations DependsOn/References/Uses, preuves conservées, diagnostics explicites pour cibles absentes, chemins invalides et identités ambiguës.
 - [x] Extraire les URI de buffers et d'images déclarées dans les documents glTF JSON, résoudre les chemins relatifs sans sortir de la racine, ignorer les URI intégrées/distantes, puis alimenter le graphe commun avec les relations DependsOn/Uses.
 - [x] Extraire les déclarations `[ext_resource]` des scènes/ressources texte Godot (.tscn/.tres), résoudre les URI `res://` depuis la racine du projet, conserver type/ID/preuve et relier les dépendances au graphe commun.
-- [ ] Ajouter des lecteurs de références Unity (PPtr/GUID .meta) et Unreal (références de packages), avec des preuves spécifiques à chaque format et résolution par le même pipeline.
+- [x] Références Unity : extraction PPtr depuis les TypeTrees, index GUID des fichiers texte `.meta`, résolution prioritaire par GUID unique, fallback par chemin seulement en l'absence de GUID indexé ; GUID dupliqués/ambigus et fichiers `.meta` invalides restent diagnostiqués.
+- [ ] Références de packages Unreal : extraire des dépendances explicites depuis les métadonnées de packages et les relier au même pipeline sans inférer de cibles absentes.
 - [ ] Définir les règles de fidélité, les valeurs inconnues et les extensions versionnées sans perte des données sources.
 
 
