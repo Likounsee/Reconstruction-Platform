@@ -7284,6 +7284,87 @@ mod tests {
     }
 
     #[test]
+    fn composes_three_level_variant_chain_with_intermediate_added_component_removal() {
+        use reconstruction_analysis::{
+            UnityAssetObjectReference as Ref,
+            UnityPrefabInstanceNode as Prefab,
+            UnityPrefabObjectMapping as Mapping,
+        };
+
+        let prefab = |file: &str, id: i64, source: &str, source_id: i64| Prefab {
+            file_path: file.into(), path_id: id,
+            source_prefab: Some(Ref { file_path: source.into(), path_id: source_id }),
+            transform_parent: None, modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: Vec::new(), removed_components: Vec::new(),
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+        };
+        let scene = prefab("level0", 1, "Assets/Derived.prefab", 100);
+        let mut base = prefab("Assets/BaseVariant.prefab", 200, "Assets/Base.prefab", 300);
+        base.added_components.push(Ref {
+            file_path: "Assets/BaseVariant.prefab".into(), path_id: 70,
+        });
+        let mut middle = prefab("Assets/MiddleVariant.prefab", 400, "Assets/BaseVariant.prefab", 200);
+        middle.removed_components.push(Ref {
+            file_path: "Assets/BaseVariant.prefab".into(), path_id: 70,
+        });
+        let derived = prefab("Assets/Derived.prefab", 600, "Assets/MiddleVariant.prefab", 400);
+        let chain = vec![
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/BaseVariant.prefab","path_id":300},
+                "root_prefab_instance":{"file_path":"Assets/BaseVariant.prefab","path_id":200}
+            }),
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/MiddleVariant.prefab","path_id":500},
+                "root_prefab_instance":{"file_path":"Assets/MiddleVariant.prefab","path_id":400}
+            }),
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/Derived.prefab","path_id":100},
+                "root_prefab_instance":{"file_path":"Assets/Derived.prefab","path_id":600}
+            })
+        ];
+        let mappings = vec![
+            Mapping {
+                prefab_instance: Ref { file_path:"Assets/BaseVariant.prefab".into(), path_id:200 },
+                source_object: Ref { file_path:"Assets/Base.prefab".into(), path_id:10 },
+                instance_object: Ref { file_path:"Assets/BaseVariant.prefab".into(), path_id:80 },
+                class_id: Some(23),
+            },
+            Mapping {
+                prefab_instance: Ref { file_path:"Assets/MiddleVariant.prefab".into(), path_id:400 },
+                source_object: Ref { file_path:"Assets/BaseVariant.prefab".into(), path_id:80 },
+                instance_object: Ref { file_path:"Assets/MiddleVariant.prefab".into(), path_id:180 },
+                class_id: Some(23),
+            },
+            Mapping {
+                prefab_instance: Ref { file_path:"Assets/Derived.prefab".into(), path_id:600 },
+                source_object: Ref { file_path:"Assets/MiddleVariant.prefab".into(), path_id:180 },
+                instance_object: Ref { file_path:"Assets/Derived.prefab".into(), path_id:280 },
+                class_id: Some(23),
+            },
+            Mapping {
+                prefab_instance: Ref { file_path:"level0".into(), path_id:1 },
+                source_object: Ref { file_path:"Assets/Derived.prefab".into(), path_id:280 },
+                instance_object: Ref { file_path:"level0".into(), path_id:380 },
+                class_id: Some(23),
+            },
+        ];
+
+        let composed = compose_unity_prefab_variant_scene_mapping(
+            &scene, &chain, 0, &[base, middle, derived], &mappings
+        );
+
+        assert_eq!(composed["source_object_count"], 2);
+        assert_eq!(composed["composed_count"], 1);
+        assert_eq!(composed["suppressed_count"], 1);
+        assert_eq!(composed["unresolved_count"], 0);
+        assert_eq!(composed["fully_composed"], true);
+        assert_eq!(composed["mappings"][0]["intermediate_instance_object"]["path_id"], 80);
+        assert_eq!(composed["mappings"][0]["instance_object"]["path_id"], 380);
+        assert_eq!(composed["suppressed_mappings"][0]["intermediate_instance_object"]["path_id"], 70);
+        assert_eq!(composed["suppressed_mappings"][0]["suppressed_by"]["operation"], "remove_component");
+    }
+
+    #[test]
     fn composes_three_level_nested_prefab_chain_to_the_concrete_scene() {
         use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
         use reconstruction_analysis::UnityAssetObjectReference as Ref;
