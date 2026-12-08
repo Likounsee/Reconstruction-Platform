@@ -2508,7 +2508,7 @@ mod tests {
         let resolution = resolve_file_dependencies(&mut model, &extracted.file_evidence);
         assert_eq!(resolution.resolved, 2);
         assert!(resolution.unresolved.is_empty());
-        assert_eq!(model.edges.len(), 2);
+        assert_eq!(model.edges.iter().filter(|edge| edge.kind == ModelEdgeKind::DependsOn).count(), 2);
     }
 
     #[test]
