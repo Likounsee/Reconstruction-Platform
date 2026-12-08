@@ -3589,17 +3589,24 @@ fn reconcile_unity_scene_transform_hierarchy(
     use std::collections::{BTreeMap, BTreeSet};
 
     let key = |file_path: &str, path_id: i64| {
-        (file_path.replace('\\', "/").to_ascii_lowercase(), path_id)
+        (file_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
+    };
+    // Transform PPtrs are scoped to their serialized file, which can differ
+    // from the owning GameObject's file when Unity externalizes components.
+    let transform_identity = |object: &serde_json::Value| {
+        Some(key(
+            object["transform"]["file_path"].as_str()
+                .or_else(|| object["file_path"].as_str())?,
+            object["transform"]["path_id"].as_i64()?,
+        ))
     };
     // A Transform should have exactly one GameObject owner. Keep all owners
     // until uniqueness is established; silently overwriting duplicates makes
     // the resulting hierarchy depend on input iteration order.
     let mut owners = BTreeMap::<(String, i64), Vec<usize>>::new();
     for (index, object) in game_objects.iter().enumerate() {
-        if let (Some(file), Some(path_id)) = (
-            object["file_path"].as_str(), object["transform"]["path_id"].as_i64()
-        ) {
-            owners.entry(key(file, path_id)).or_default().push(index);
+        if let Some(identity) = transform_identity(object) {
+            owners.entry(identity).or_default().push(index);
         }
     }
     let unique_owners = owners.iter()
@@ -3716,13 +3723,12 @@ fn reconcile_unity_scene_transform_hierarchy(
     let mut parent_edges = BTreeMap::<(String, i64), (String, i64)>::new();
     let mut links = Vec::new();
     for child in game_objects.iter() {
-        let (Some(child_file), Some(child_id), Some(parent_file), Some(parent_id)) = (
-            child["file_path"].as_str(),
-            child["transform"]["path_id"].as_i64(),
+        let Some(child_key) = transform_identity(child) else { continue };
+        let (Some(parent_file), Some(parent_id)) = (
             child["transform"]["parent"]["file_path"].as_str(),
             child["transform"]["parent"]["path_id"].as_i64(),
         ) else { continue };
-        let child_key = key(child_file, child_id);
+        let (child_file, child_id) = (&child_key.0, child_key.1);
         let parent_key = key(parent_file, parent_id);
         if child_key == parent_key {
             warnings.push(serde_json::json!({
@@ -3805,8 +3811,8 @@ fn reconcile_unity_scene_transform_hierarchy(
     for (child_key, parent_key) in &links {
         let Some(&parent_index) = unique_owners.get(parent_key) else { continue };
         let Some(&child_index) = unique_owners.get(child_key) else { continue };
-        let child_file = game_objects[child_index]["file_path"].as_str().unwrap_or("").to_owned();
-        let child_id = game_objects[child_index]["transform"]["path_id"].as_i64().unwrap_or_default();
+        let Some((child_file, child_id)) = transform_identity(&game_objects[child_index]) else { continue };
+        let child_file = child_file.0;
         // Parent PPtrs are authoritative for this edge. If an export omitted
         // m_Children entirely, derive the reverse edge instead of losing a
         // uniquely resolved relationship.
@@ -8658,6 +8664,53 @@ mod tests {
         assert_eq!(report["parent_child_links_rebuilt"], 1);
         assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
         assert_eq!(objects[2]["transform"]["children"][0]["path_id"], 20);
+    }
+
+    #[test]
+    fn reconciles_hierarchy_using_externalized_transform_file_identity() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path": "level0",
+                "path_id": 1,
+                "transform": {
+                    "file_path": "sharedassets0.assets",
+                    "path_id": 100,
+                    "parent": null,
+                    "children": []
+                }
+            }),
+            serde_json::json!({
+                "file_path": "level0",
+                "path_id": 2,
+                "transform": {
+                    "file_path": "sharedassets0.assets",
+                    "path_id": 200,
+                    "parent": {
+                        "file_path": "sharedassets0.assets",
+                        "path_id": 100
+                    },
+                    "children": []
+                }
+            }),
+        ];
+
+        let report = reconcile_unity_scene_transform_hierarchy(&mut objects);
+
+        assert_eq!(report["scene_transform_count"], 2);
+        assert_eq!(report["unique_transform_owner_count"], 2);
+        assert_eq!(report["ambiguous_transform_owner_count"], 0);
+        assert_eq!(report["parent_child_links_rebuilt"], 1);
+        assert_eq!(
+            objects[0]["transform"]["children"],
+            serde_json::json!([{
+                "file_path": "sharedassets0.assets",
+                "path_id": 200
+            }])
+        );
+        assert!(!report["warnings"].as_array().unwrap().iter().any(|warning| {
+            warning["kind"] == "unresolved_parent_transform"
+                || warning["kind"] == "ambiguous_parent_transform_owner"
+        }));
     }
 
     #[test]
