@@ -82,10 +82,10 @@ fn parse_property_type(v: &Value, depth: usize) -> Result<UnrealJmapPropertyType
             let key=if ty=="InterfaceProperty"{"interface_class"}else{"property_class"};
             referenced_name=optional_string(v,key)?;
         }
-        "BoolProperty"|"IntProperty"|"FloatProperty"|"NameProperty"|"DelegateProperty"|
+        "BoolProperty"|"IntProperty"|"FloatProperty"|"NameProperty"|"DelegateProperty"|"MulticastInlineDelegateProperty"|"MulticastSparseDelegateProperty"|
         "DoubleProperty"|"StrProperty"|"TextProperty"|"MulticastDelegateProperty"|
         "UInt64Property"|"UInt32Property"|"UInt16Property"|"Int64Property"|
-        "Int16Property"|"Int8Property"|"FieldPathProperty"|"Utf8StrProperty"|"AnsiStrProperty" => {}
+        "Int16Property"|"Int8Property"|"FieldPathProperty"|"Utf8StrProperty"|"FUtf8StrProperty"|"AnsiStrProperty" => {}
         _=>return Err(invalid(format!("unsupported JMAP property type '{ty}'"))),
     }
     Ok(UnrealJmapPropertyType{type_name:ty.to_owned(),inner,value,referenced_name})
@@ -130,12 +130,13 @@ pub fn inspect_unreal_jmap_object(object_name: &str, bytes: &[u8]) -> Result<Unr
             report.schemas.push(UnrealJmapSchema{name:name.to_owned(),object_type:object_type.to_owned(),super_type:optional_string(&root,"super_struct")?,properties:props});
         }
         "Enum" => {
-            let names=root.get("names").and_then(Value::as_object).ok_or_else(||invalid("enum object has no names map"))?;
+            let names=root.get("names").and_then(Value::as_array).ok_or_else(||invalid("enum object has no names array"))?;
             if names.len()>MAX_PROPERTIES { return Err(invalid("enum entry count exceeds safety limit")); }
             let mut values=Vec::with_capacity(names.len());
-            for (key,value) in names {
-                let ordinal=key.parse::<i64>().map_err(|_|invalid("enum key is not a signed integer"))?;
-                let label=value.as_str().ok_or_else(||invalid("enum label is not a string"))?;
+            for entry in names {
+                let pair=entry.as_array().filter(|pair|pair.len()==2).ok_or_else(||invalid("enum name entry is not a two-item pair"))?;
+                let label=pair[0].as_str().ok_or_else(||invalid("enum label is not a string"))?;
+                let ordinal=pair[1].as_i64().ok_or_else(||invalid("enum ordinal is not a signed integer"))?;
                 values.push((ordinal,label.to_owned()));
             }
             values.sort_by_key(|(ordinal,_)|*ordinal);
@@ -159,7 +160,7 @@ mod tests {
         assert_eq!(r.schemas[0].properties[1].property_type.inner.as_ref().unwrap().referenced_name.as_deref(),Some("Game.Item"));
     }
     #[test] fn parses_enum_values_in_numeric_order(){
-        let r=inspect_unreal_jmap_object("X",br#"{"type":"Enum","name":"EState","names":{"2":"Ready","-1":"None","0":"Start"}}"#).unwrap();
+        let r=inspect_unreal_jmap_object("X",br#"{"type":"Enum","names":[["Ready",2],["None",-1],["Start",0]]}"#).unwrap();
         assert_eq!(r.enums[0].values,vec![(-1,"None".into()),(0,"Start".into()),(2,"Ready".into())]);
     }
     #[test] fn rejects_missing_types_bad_dimensions_and_deep_nesting(){
