@@ -149,7 +149,8 @@ fn normalize_relative_path(value: &str) -> Option<String> {
         return None;
     }
     let mut parts = Vec::new();
-    for part in value.replace('\\', "/").split('/') {
+    let normalized = value.replace('\\', "/");
+    for part in normalized.split('/') {
         match part {
             "" | "." => return None,
             ".." => return None,
