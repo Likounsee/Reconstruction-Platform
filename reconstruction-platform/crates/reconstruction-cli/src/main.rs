@@ -5558,6 +5558,104 @@ fn materialize_unity_nested_prefab_overlays(
     })
 }
 
+/// Reconnect Prefab-added GameObjects through Transform identities, not GameObject IDs.
+/// Unity PPtrs target the Transform component and may live in a different serialized file
+/// from the owning GameObject. The operation is idempotent and refuses ambiguous owners.
+fn reconnect_unity_added_game_object_parent_links(
+    game_objects: &mut [serde_json::Value],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let normalize = |path: &str| {
+        path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase()
+    };
+    let transform_key = |object: &serde_json::Value| -> Option<(String, i64)> {
+        Some((
+            normalize(
+                object["transform"]["file_path"].as_str()
+                    .or_else(|| object["file_path"].as_str())?
+            ),
+            object["transform"]["path_id"].as_i64()?,
+        ))
+    };
+    let reference_key = |reference: &serde_json::Value| -> Option<(String, i64)> {
+        Some((
+            normalize(reference["file_path"].as_str()?),
+            reference["path_id"].as_i64()?,
+        ))
+    };
+
+    let added_objects = game_objects.iter()
+        .filter(|object| object.get("prefab_instance_path_id").is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut roots = Vec::new();
+    let mut unresolved = Vec::new();
+
+    for added in added_objects {
+        let Some(file_path) = added["file_path"].as_str() else { continue };
+        let Some(path_id) = added["path_id"].as_i64() else { continue };
+        let Some((child_file, child_id)) = transform_key(&added) else {
+            unresolved.push(serde_json::json!({
+                "game_object":{"file_path":file_path,"path_id":path_id},
+                "reason":"added GameObject has no resolvable Transform identity"
+            }));
+            continue;
+        };
+        let child_transform = serde_json::json!({"file_path":child_file,"path_id":child_id});
+        let parent = &added["transform"]["parent"];
+        if parent.is_null() {
+            roots.push(serde_json::json!({
+                "file_path":file_path,
+                "path_id":path_id,
+                "transform_path_id":child_id,
+                "prefab_instance_path_id":added["prefab_instance_path_id"]
+            }));
+            continue;
+        }
+        let Some(parent_key) = reference_key(parent) else {
+            unresolved.push(serde_json::json!({
+                "game_object":{"file_path":file_path,"path_id":path_id},
+                "parent_transform":parent,
+                "reason":"added GameObject parent reference is malformed"
+            }));
+            continue;
+        };
+        let matches = game_objects.iter().enumerate()
+            .filter(|(_, candidate)| transform_key(candidate).as_ref() == Some(&parent_key))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            unresolved.push(serde_json::json!({
+                "game_object":{"file_path":file_path,"path_id":path_id},
+                "parent_transform":parent,
+                "reason":if matches.is_empty() {
+                    "parent Transform is not owned by an exported scene GameObject"
+                } else {
+                    "parent Transform has multiple exported GameObject owners"
+                }
+            }));
+            continue;
+        }
+
+        let parent_object = &mut game_objects[matches[0]];
+        let Some(children) = parent_object["transform"]["children"].as_array_mut() else {
+            unresolved.push(serde_json::json!({
+                "game_object":{"file_path":file_path,"path_id":path_id},
+                "parent_transform":parent,
+                "reason":"resolved parent GameObject has no exported child list"
+            }));
+            continue;
+        };
+        let already_linked = children.iter().any(|child| {
+            reference_key(child).as_ref() == Some(&(normalize(&child_file), child_id))
+        });
+        if !already_linked {
+            children.push(child_transform);
+        }
+    }
+
+    (roots, unresolved)
+}
+
 fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) -> serde_json::Value {
     use std::collections::{BTreeMap, BTreeSet};
     let mut scene_files = BTreeSet::new();
@@ -6043,62 +6141,10 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
             }
         }
 
-        // Reconnect added GameObjects to their resolved parent Transform. Unparented
-        // additions are exposed as explicit additional scene roots, not silently lost.
-        let mut added_root_game_objects = Vec::new();
-        let mut unresolved_added_parent_links = Vec::new();
-        let added_objects = game_objects.iter()
-            .filter(|value| value.get("prefab_instance_path_id").is_some())
-            .cloned()
-            .collect::<Vec<_>>();
-        for added in added_objects {
-            let (Some(file_path), Some(path_id)) = (
-                added["file_path"].as_str(), added["path_id"].as_i64()
-            ) else { continue };
-            let child_transform = added["transform"]["path_id"].as_i64().map(|transform_id| {
-                serde_json::json!({"file_path": file_path, "path_id": transform_id})
-            });
-            let parent = &added["transform"]["parent"];
-            if let (Some(parent_file), Some(parent_id), Some(child_transform)) = (
-                parent["file_path"].as_str(), parent["path_id"].as_i64(), child_transform
-            ) {
-                if let Some(parent_game_object) = game_objects.iter_mut().find(|value| {
-                    value["transform"]["path_id"].as_i64() == Some(parent_id)
-                        && value["file_path"].as_str().is_some_and(|candidate| {
-                            candidate.replace('\\', "/").eq_ignore_ascii_case(&parent_file.replace('\\', "/"))
-                        })
-                }) {
-                    let children = parent_game_object["transform"]["children"].as_array_mut();
-                    if let Some(children) = children {
-                        if !children.iter().any(|value| {
-                            value["path_id"].as_i64() == Some(path_id)
-                                && value["file_path"].as_str().is_some_and(|candidate| candidate.eq_ignore_ascii_case(file_path))
-                        }) {
-                            children.push(child_transform);
-                        }
-                    } else {
-                        unresolved_added_parent_links.push(serde_json::json!({
-                            "game_object": {"file_path": file_path, "path_id": path_id},
-                            "parent_transform": parent,
-                            "reason": "resolved parent GameObject has no exported child list"
-                        }));
-                    }
-                } else {
-                    unresolved_added_parent_links.push(serde_json::json!({
-                        "game_object": {"file_path": file_path, "path_id": path_id},
-                        "parent_transform": parent,
-                        "reason": "parent Transform is not owned by an exported scene GameObject"
-                    }));
-                }
-            } else {
-                added_root_game_objects.push(serde_json::json!({
-                    "file_path": file_path,
-                    "path_id": path_id,
-                    "transform_path_id": added["transform"]["path_id"],
-                    "prefab_instance_path_id": added["prefab_instance_path_id"]
-                }));
-            }
-        }
+        // Reconnect added GameObjects by their actual Transform PPtrs. GameObject
+        // PathIDs are not interchangeable with Transform PathIDs.
+        let (added_root_game_objects, unresolved_added_parent_links) =
+            reconnect_unity_added_game_object_parent_links(&mut game_objects);
 
         let nested_prefab_ownership_verified_count = prefabs.iter()
             .flat_map(|prefab| prefab["nested_prefab_candidates"].as_array().into_iter().flatten())
@@ -8962,6 +9008,90 @@ mod tests {
         assert_eq!(&idat[..2], &[0x78, 0x01]);
         assert_eq!(&idat[2..12], &[1, 5, 0, 250, 255, 0, 1, 2, 3, 4]);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reconnects_added_game_objects_by_transform_identity_and_is_idempotent() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":10,
+                "transform":{"file_path":"level0","path_id":100,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":20,"prefab_instance_path_id":900,
+                "transform":{
+                    "file_path":"level0","path_id":200,
+                    "parent":{"file_path":"level0","path_id":100},"children":[]
+                }
+            }),
+        ];
+
+        let (roots, unresolved) = reconnect_unity_added_game_object_parent_links(&mut objects);
+        assert!(roots.is_empty());
+        assert!(unresolved.is_empty());
+        assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 1);
+        assert_eq!(objects[0]["transform"]["children"][0]["path_id"], 200);
+        assert_ne!(objects[0]["transform"]["children"][0]["path_id"], 20);
+
+        let _ = reconnect_unity_added_game_object_parent_links(&mut objects);
+        assert_eq!(objects[0]["transform"]["children"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reconnects_added_game_objects_when_parent_transform_is_in_another_asset() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":10,
+                "transform":{
+                    "file_path":"sharedassets0.assets","path_id":100,
+                    "parent":null,"children":[]
+                }
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":20,"prefab_instance_path_id":900,
+                "transform":{
+                    "file_path":"level0","path_id":200,
+                    "parent":{"file_path":"sharedassets0.assets","path_id":100},
+                    "children":[]
+                }
+            }),
+        ];
+
+        let (roots, unresolved) = reconnect_unity_added_game_object_parent_links(&mut objects);
+        assert!(roots.is_empty());
+        assert!(unresolved.is_empty());
+        assert_eq!(
+            objects[0]["transform"]["children"][0],
+            serde_json::json!({"file_path":"level0","path_id":200})
+        );
+    }
+
+    #[test]
+    fn refuses_ambiguous_added_game_object_parent_transform_owners() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":10,
+                "transform":{"file_path":"level0","path_id":100,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":11,
+                "transform":{"file_path":"level0","path_id":100,"parent":null,"children":[]}
+            }),
+            serde_json::json!({
+                "file_path":"level0","path_id":20,"prefab_instance_path_id":900,
+                "transform":{
+                    "file_path":"level0","path_id":200,
+                    "parent":{"file_path":"level0","path_id":100},"children":[]
+                }
+            }),
+        ];
+
+        let (roots, unresolved) = reconnect_unity_added_game_object_parent_links(&mut objects);
+        assert!(roots.is_empty());
+        assert_eq!(unresolved.len(), 1);
+        assert!(unresolved[0]["reason"].as_str().unwrap().contains("multiple"));
+        assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty());
+        assert!(objects[1]["transform"]["children"].as_array().unwrap().is_empty());
     }
 
     #[test]
