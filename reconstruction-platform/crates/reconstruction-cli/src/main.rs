@@ -3659,6 +3659,11 @@ fn prune_unity_removed_transform_links(
             game_object["transform"]["parent"]["path_id"].as_i64()
         ) {
             if removed_transforms.contains(&key(file_path, path_id)) {
+                // Keep the original PPtr as deferred metadata. A later derived
+                // Prefab operation may reintroduce this exact Transform; dropping
+                // the reference here would make that hierarchy impossible to restore.
+                game_object["transform"]["removed_parent_reference"] =
+                    game_object["transform"]["parent"].clone();
                 game_object["transform"]["parent"] = serde_json::Value::Null;
                 cleared_parent_edges += 1;
             }
@@ -3669,6 +3674,73 @@ fn prune_unity_removed_transform_links(
         "removed_transform_count": removed_transforms.len(),
         "removed_child_edges": removed_child_edges,
         "cleared_parent_edges": cleared_parent_edges
+    })
+}
+
+/// Restore deferred parent PPtrs after all Prefab additions have been
+/// materialized. Only a unique Transform owner is accepted; unresolved and
+/// ambiguous references remain detached and are reported, never guessed.
+fn restore_unity_removed_parent_links(
+    game_objects: &mut [serde_json::Value],
+) -> serde_json::Value {
+    use std::collections::{BTreeMap, BTreeSet};
+    let key = |file_path: &str, path_id: i64| {
+        (file_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
+    };
+    let mut owners = BTreeMap::<(String, i64), Vec<usize>>::new();
+    for (index, object) in game_objects.iter().enumerate() {
+        let file = object["transform"]["file_path"].as_str()
+            .or_else(|| object["file_path"].as_str());
+        if let (Some(file), Some(path_id)) = (file, object["transform"]["path_id"].as_i64()) {
+            owners.entry(key(file, path_id)).or_default().push(index);
+        }
+    }
+
+    let mut restored = 0usize;
+    let mut unresolved = Vec::new();
+    let mut ambiguous = BTreeSet::new();
+    for index in 0..game_objects.len() {
+        let deferred = game_objects[index]["transform"]["removed_parent_reference"].clone();
+        if deferred.is_null() { continue; }
+        let (Some(file), Some(path_id)) = (
+            deferred["file_path"].as_str(), deferred["path_id"].as_i64()
+        ) else {
+            unresolved.push(serde_json::json!({
+                "game_object_path_id": game_objects[index]["path_id"],
+                "reason": "deferred parent reference is malformed",
+                "reference": deferred
+            }));
+            continue;
+        };
+        let parent_key = key(file, path_id);
+        match owners.get(&parent_key).map(Vec::as_slice) {
+            Some([_]) => {
+                game_objects[index]["transform"]["parent"] = deferred;
+                game_objects[index]["transform"].as_object_mut()
+                    .unwrap().remove("removed_parent_reference");
+                restored += 1;
+            }
+            Some(_) => {
+                ambiguous.insert(parent_key.clone());
+                unresolved.push(serde_json::json!({
+                    "game_object_path_id": game_objects[index]["path_id"],
+                    "reason": "deferred parent Transform has multiple scene owners",
+                    "reference": deferred
+                }));
+            }
+            None => unresolved.push(serde_json::json!({
+                "game_object_path_id": game_objects[index]["path_id"],
+                "reason": "deferred parent Transform was not reintroduced",
+                "reference": deferred
+            })),
+        }
+    }
+
+    serde_json::json!({
+        "restored_parent_links": restored,
+        "unresolved_parent_link_count": unresolved.len(),
+        "ambiguous_parent_transform_count": ambiguous.len(),
+        "unresolved_parent_links": unresolved
     })
 }
 
@@ -6268,6 +6340,10 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
         let removed_transform_links = prune_unity_removed_transform_links(
             &mut game_objects, &removed_transform_instances
         );
+        // Added GameObjects have already been merged above. Restore a removed
+        // parent only when its Transform identity now has exactly one owner.
+        let restored_removed_parent_links =
+            restore_unity_removed_parent_links(&mut game_objects);
 
         // Reconnect added GameObjects by their actual Transform PPtrs. GameObject
         // PathIDs are not interchangeable with Transform PathIDs.
@@ -6367,6 +6443,7 @@ fn build_unity_scene_export(graph: &reconstruction_analysis::UnityAssetGraph) ->
                 "unresolved_added_parent_links": unresolved_added_parent_links,
                 "transform_hierarchy": transform_hierarchy,
             "removed_transform_links": removed_transform_links,
+            "restored_removed_parent_links": restored_removed_parent_links,
                 "dangling_removed_hierarchy_edges_pruned": true,
                 "fully_materialized": false,
                 "nested_prefab_candidate_count": nested_prefab_candidate_count,
@@ -9000,6 +9077,53 @@ mod tests {
         assert_eq!(hierarchy["parent_child_links_rebuilt"], 0);
         assert!(objects[0]["transform"]["children"].as_array().unwrap().is_empty()
             || objects[0]["transform"]["children"][0]["path_id"] == 900);
+    }
+
+    #[test]
+    fn restores_deferred_parent_when_removed_prefab_transform_is_reintroduced() {
+        let mut objects = vec![
+            serde_json::json!({
+                "file_path":"level0","path_id":2,
+                "transform":{"file_path":"level0","path_id":30,
+                    "parent":{"file_path":"Assets/Base.prefab","path_id":21},"children":[]}
+            })
+        ];
+        let removed = [("assets/base.prefab".to_owned(), 21_i64)].into_iter().collect();
+        let pruned = prune_unity_removed_transform_links(&mut objects, &removed);
+        assert_eq!(pruned["cleared_parent_edges"], 1);
+        assert_eq!(objects[0]["transform"]["parent"], serde_json::Value::Null);
+        assert_eq!(objects[0]["transform"]["removed_parent_reference"]["path_id"], 21);
+
+        // Simulate a derived variant reintroducing the parent GameObject/Transform.
+        objects.push(serde_json::json!({
+            "file_path":"level0","path_id":1,
+            "transform":{"file_path":"Assets/Base.prefab","path_id":21,"parent":null,"children":[]}
+        }));
+        let restored = restore_unity_removed_parent_links(&mut objects);
+        assert_eq!(restored["restored_parent_links"], 1);
+        assert_eq!(restored["unresolved_parent_link_count"], 0);
+        assert_eq!(objects[0]["transform"]["parent"]["path_id"], 21);
+        assert!(objects[0]["transform"].get("removed_parent_reference").is_none());
+
+        let hierarchy = reconcile_unity_scene_transform_hierarchy(&mut objects);
+        assert_eq!(hierarchy["parent_child_links_rebuilt"], 1);
+        assert_eq!(objects[1]["transform"]["children"][0]["path_id"], 30);
+    }
+
+    #[test]
+    fn keeps_deferred_parent_unresolved_when_removed_transform_is_not_reintroduced() {
+        let mut objects = vec![serde_json::json!({
+            "file_path":"level0","path_id":2,
+            "transform":{"file_path":"level0","path_id":30,
+                "parent":{"file_path":"Assets/Base.prefab","path_id":21},"children":[]}
+        })];
+        let removed = [("assets/base.prefab".to_owned(), 21_i64)].into_iter().collect();
+        prune_unity_removed_transform_links(&mut objects, &removed);
+        let restored = restore_unity_removed_parent_links(&mut objects);
+        assert_eq!(restored["restored_parent_links"], 0);
+        assert_eq!(restored["unresolved_parent_link_count"], 1);
+        assert_eq!(objects[0]["transform"]["parent"], serde_json::Value::Null);
+        assert_eq!(objects[0]["transform"]["removed_parent_reference"]["path_id"], 21);
     }
 
     #[test]
