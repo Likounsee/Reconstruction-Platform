@@ -95,7 +95,9 @@ Chaque étape est idempotente lorsque possible et enregistre ses entrées, versi
 
 Le Game Analyzer identifie les formats à partir de signatures, structures, métadonnées et relations, pas uniquement des extensions. Toute découverte porte une provenance et un niveau de confiance. Les inconnues sont représentées explicitement.
 
-Le Normalized Game Model couvre progressivement :
+Le Normalized Game Model est le contrat intermédiaire partagé par les adaptateurs de moteurs et de formats. Il utilise des identifiants opaques, des catégories neutres, des propriétés JSON extensibles et une provenance explicite (format, chemin, identifiant source, décodeur et version). Les détails propres à Unity, Unreal, Godot ou à un format de sauvegarde restent dans les propriétés/provenances de l'adaptateur ; ils ne deviennent pas des dépendances du domaine. Le validateur commun vérifie la version de schéma, l'unicité des identifiants et des arêtes, l'existence des extrémités, l'unicité du parent hiérarchique et l'absence de cycles `ParentOf`. Les cycles de références et de dépendances restent autorisés : ils ne sont pas assimilés à des cycles de hiérarchie. Les données inconnues ne sont pas supprimées ni interprétées arbitrairement.
+
+Le modèle expose actuellement les catégories et relations de base suivantes ; leur sémantique métier détaillée continuera à être enrichie par des lots testés :
 
 - World, Scene, Entity, Component.
 - Transform, Mesh, Material, Texture, Shader.
