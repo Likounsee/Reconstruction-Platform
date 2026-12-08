@@ -7155,6 +7155,65 @@ mod tests {
     }
 
     #[test]
+    fn variant_mapping_composition_treats_derived_removal_as_intentional_suppression() {
+        use reconstruction_analysis::{
+            UnityAssetObjectReference as Ref,
+            UnityPrefabInstanceNode as Prefab,
+            UnityPrefabObjectMapping as Mapping,
+        };
+
+        let prefab = |file: &str, id: i64, source: &str, source_id: i64| Prefab {
+            file_path: file.into(), path_id: id,
+            source_prefab: Some(Ref { file_path: source.into(), path_id: source_id }),
+            transform_parent: None, modifications: Vec::new(), added_components: Vec::new(),
+            added_game_objects: Vec::new(), removed_components: Vec::new(),
+            removed_game_objects: Vec::new(), unresolved_references: Vec::new(),
+        };
+        let scene = prefab("level0", 1, "Assets/Derived.prefab", 100);
+        let middle = prefab("Assets/Middle.prefab", 300, "Assets/Base.prefab", 400);
+        let mut derived = prefab("Assets/Derived.prefab", 200, "Assets/Middle.prefab", 300);
+        derived.removed_game_objects.push(Ref {
+            file_path: "Assets/Middle.prefab".into(), path_id: 70,
+        });
+        let chain = vec![
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/Middle.prefab","path_id":400},
+                "root_prefab_instance":{"file_path":"Assets/Middle.prefab","path_id":300}
+            }),
+            serde_json::json!({
+                "variant_asset":{"file_path":"Assets/Derived.prefab","path_id":100},
+                "root_prefab_instance":{"file_path":"Assets/Derived.prefab","path_id":200}
+            })
+        ];
+        let mappings = vec![
+            Mapping {
+                prefab_instance: Ref { file_path:"Assets/Middle.prefab".into(), path_id:300 },
+                source_object: Ref { file_path:"Assets/Base.prefab".into(), path_id:7 },
+                instance_object: Ref { file_path:"Assets/Middle.prefab".into(), path_id:70 },
+                class_id: Some(1),
+            }
+        ];
+
+        let composed = compose_unity_prefab_variant_scene_mapping(
+            &scene, &chain, 0, &[middle, derived], &mappings
+        );
+        assert_eq!(composed["fully_composed"], true);
+        assert_eq!(composed["source_object_count"], 1);
+        assert_eq!(composed["composed_count"], 0);
+        assert_eq!(composed["suppressed_count"], 1);
+        assert_eq!(composed["unresolved_count"], 0);
+        assert_eq!(composed["mappings"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            composed["suppressed_mappings"][0]["suppressed_by"]["operation"],
+            "remove_game_object"
+        );
+        assert_eq!(
+            composed["suppressed_mappings"][0]["suppressed_by"]["target"]["path_id"],
+            70
+        );
+    }
+
+    #[test]
     fn composes_three_level_nested_prefab_chain_to_the_concrete_scene() {
         use reconstruction_analysis::UnityPrefabInstanceNode as Prefab;
         use reconstruction_analysis::UnityAssetObjectReference as Ref;
