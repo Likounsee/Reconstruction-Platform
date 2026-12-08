@@ -2599,6 +2599,20 @@ mod tests {
         assert_eq!(resolution.resolved, 2);
         assert!(resolution.unresolved.is_empty());
         assert_eq!(model.edges.iter().filter(|edge| edge.kind == ModelEdgeKind::DependsOn).count(), 2);
+
+        let mut ambiguous_directory = directory.clone();
+        ambiguous_directory.resolved_files.push(reconstruction_formats::IoStoreIndexedFile {
+            path: "Content/A_duplicate.uasset".into(),
+            chunk_index: 2,
+            chunk_id: IoStoreChunkId { id: 10, index: 0, chunk_type: 1 },
+        });
+        let ambiguous =
+            extract_unreal_iostore_dependencies_from_directory_index(&ambiguous_directory, &header);
+        assert!(ambiguous.dependencies.file_evidence.is_empty());
+        assert!(ambiguous.dependencies.unresolved.iter().any(|item| {
+            item.source_package_id == 10
+                && item.status == UnrealPackagePathStatus::AmbiguousSourcePath
+        }));
     }
 
     #[test]
