@@ -2,6 +2,16 @@
 
 ## V1 — Fondations et reconstruction locale
 
+## Modèle intermédiaire indépendant des moteurs
+
+- [x] Définir un graphe normalisé commun avec identifiants opaques, catégories génériques, propriétés extensibles et provenance source explicite.
+- [x] Ajouter un validateur structurel générique : schéma, identifiants/arêtes dupliqués, extrémités manquantes, parent hiérarchique multiple et cycles de hiérarchie.
+- [x] Préserver la distinction entre hiérarchie et dépendances/références : les cycles de références ne sont pas rejetés comme des cycles de parenté.
+- [ ] Exécuter les tests du nouveau modèle sur CI Linux et Windows et corriger toute régression.
+- [ ] Connecter progressivement les adaptateurs de formats au modèle normalisé sans exposer de types propres à un moteur dans le domaine.
+- [ ] Définir les règles de fidélité, les valeurs inconnues et les extensions versionnées sans perte des données sources.
+
+
 ### Analyse binaire universelle
 - [x] Crate dédiée d'inspection statique PE/ELF/Mach-O via un parseur Rust maintenu, sans chargement ni exécution des binaires.
 - [x] Validation structurelle du format, architecture CPU, 32/64 bits, endianness et inventaire borné des sections/symboles.
