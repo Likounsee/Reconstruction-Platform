@@ -2,7 +2,7 @@
 //! This crate never executes game files or assumes a format from an extension alone.
 
 use reconstruction_domain::{ModelEdge, ModelEdgeKind, ModelNode, ModelNodeId, ModelNodeKind, ModelProvenance, NormalizedGameModel, RelativePath};
-use reconstruction_formats::{inspect_container, inspect_gltf_external_references, parse_unity_meta_guid, FormatInspection, GltfDependencyKind, GltfInspectionError, inspect_godot_text_resource_references, GodotTextInspectionError, IoStoreContainerHeaderReport, UnityObjectProperty, UnityScalarValue};
+use reconstruction_formats::{inspect_container, inspect_gltf_external_references, parse_unity_meta_guid, FormatInspection, GltfDependencyKind, GltfInspectionError, inspect_godot_text_resource_references, GodotTextInspectionError, IoStoreChunkId, IoStoreContainerHeaderReport, IoStoreDirectoryIndex, UnityObjectProperty, UnityScalarValue};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path};
@@ -1723,6 +1723,9 @@ pub enum UnrealPackagePathStatus {
     MissingSourcePath,
     MissingTargetPath,
     MissingSourceAndTargetPaths,
+    AmbiguousSourcePath,
+    AmbiguousTargetPath,
+    AmbiguousSourceAndTargetPaths,
 }
 
 /// Package-ID dependency retained when the package-to-path index lacks an endpoint.
@@ -1739,6 +1742,78 @@ pub struct UnrealUnresolvedPackageDependency {
 pub struct UnrealPackageDependencyExtraction {
     pub file_evidence: Vec<FileDependencyEvidence>,
     pub unresolved: Vec<UnrealUnresolvedPackageDependency>,
+}
+
+/// Exact package-to-file mapping recovered from a decoded IoStore directory index.
+/// Only UE5 ExportBundleData chunks in the base realm (chunk index zero) are
+/// eligible. Optional-segment and non-package chunks are deliberately excluded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealIoStorePackagePathIndex {
+    pub package_paths: BTreeMap<u64, String>,
+    /// A package ID is ambiguous when multiple distinct base package paths claim it.
+    pub ambiguous_package_ids: BTreeSet<u64>,
+}
+
+/// Build package-ID-to-path mappings from the TOC's decoded directory index.
+/// UE5 maps FPackageId to the chunk ID's 64-bit identifier; base package data
+/// uses ExportBundleData (chunk type 1) and chunk index zero.
+pub fn build_unreal_iostore_package_path_index(
+    directory: &IoStoreDirectoryIndex,
+) -> UnrealIoStorePackagePathIndex {
+    const UE5_EXPORT_BUNDLE_DATA_CHUNK_TYPE: u8 = 1;
+    let mut candidates = BTreeMap::<u64, BTreeSet<String>>::new();
+
+    for file in &directory.resolved_files {
+        if file.chunk_id.chunk_type != UE5_EXPORT_BUNDLE_DATA_CHUNK_TYPE
+            || file.chunk_id.index != 0
+        {
+            continue;
+        }
+        candidates.entry(file.chunk_id.id).or_default().insert(file.path.clone());
+    }
+
+    let mut result = UnrealIoStorePackagePathIndex::default();
+    for (package_id, paths) in candidates {
+        if paths.len() == 1 {
+            if let Some(path) = paths.into_iter().next() {
+                result.package_paths.insert(package_id, path);
+            }
+        } else {
+            result.ambiguous_package_ids.insert(package_id);
+        }
+    }
+    result
+}
+
+/// End-to-end IoStore dependency extraction using package paths recovered from
+/// the same TOC directory index. Ambiguous IDs remain explicit diagnostics.
+pub fn extract_unreal_iostore_dependencies_from_directory_index(
+    directory: &IoStoreDirectoryIndex,
+    header: &IoStoreContainerHeaderReport,
+) -> UnrealIoStoreDependencyExtraction {
+    let package_path_index = build_unreal_iostore_package_path_index(directory);
+    let mut dependencies =
+        extract_unreal_iostore_file_dependency_evidence(header, &package_path_index.package_paths);
+
+    for unresolved in &mut dependencies.unresolved {
+        let source_ambiguous = package_path_index.ambiguous_package_ids.contains(&unresolved.source_package_id);
+        let target_ambiguous = package_path_index.ambiguous_package_ids.contains(&unresolved.target_package_id);
+        unresolved.status = match (source_ambiguous, target_ambiguous) {
+            (true, true) => UnrealPackagePathStatus::AmbiguousSourceAndTargetPaths,
+            (true, false) => UnrealPackagePathStatus::AmbiguousSourcePath,
+            (false, true) => UnrealPackagePathStatus::AmbiguousTargetPath,
+            (false, false) => unresolved.status,
+        };
+    }
+
+    UnrealIoStoreDependencyExtraction { package_path_index, dependencies }
+}
+
+/// Combined package path index and dependency evidence for one IoStore container.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealIoStoreDependencyExtraction {
+    pub package_path_index: UnrealIoStorePackagePathIndex,
+    pub dependencies: UnrealPackageDependencyExtraction,
 }
 
 /// Translate UE5 IoStore package-store imports into common dependency evidence.
@@ -2509,6 +2584,58 @@ mod tests {
         assert_eq!(resolution.resolved, 2);
         assert!(resolution.unresolved.is_empty());
         assert_eq!(model.edges.iter().filter(|edge| edge.kind == ModelEdgeKind::DependsOn).count(), 2);
+    }
+
+    #[test]
+    fn unreal_iostore_directory_index_maps_only_unique_base_package_chunks() {
+        let directory = IoStoreDirectoryIndex {
+            mount_point: "Demo/Content".into(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            string_table: Vec::new(),
+            resolved_files: vec![
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/A.uasset".into(),
+                    chunk_index: 0,
+                    chunk_id: IoStoreChunkId { id: 10, index: 0, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/B.uasset".into(),
+                    chunk_index: 1,
+                    chunk_id: IoStoreChunkId { id: 20, index: 0, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/B_optional.uasset".into(),
+                    chunk_index: 2,
+                    chunk_id: IoStoreChunkId { id: 20, index: 1, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/not-a-package.bin".into(),
+                    chunk_index: 3,
+                    chunk_id: IoStoreChunkId { id: 30, index: 0, chunk_type: 7 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/C1.uasset".into(),
+                    chunk_index: 4,
+                    chunk_id: IoStoreChunkId { id: 40, index: 0, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Demo/Content/C2.uasset".into(),
+                    chunk_index: 5,
+                    chunk_id: IoStoreChunkId { id: 40, index: 0, chunk_type: 1 },
+                },
+            ],
+        };
+
+        let index = build_unreal_iostore_package_path_index(&directory);
+        assert_eq!(
+            index.package_paths,
+            BTreeMap::from([
+                (10, "Demo/Content/A.uasset".into()),
+                (20, "Demo/Content/B.uasset".into()),
+            ]),
+        );
+        assert_eq!(index.ambiguous_package_ids, BTreeSet::from([40]));
     }
 
     #[test]
