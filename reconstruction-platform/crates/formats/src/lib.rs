@@ -4,6 +4,9 @@
 mod gltf;
 pub use gltf::{inspect_gltf_external_references, GltfDependencyKind, GltfExternalReference, GltfInspectionError};
 
+mod godot_text;
+pub use godot_text::{inspect_godot_text_resource_references, GodotTextDependency, GodotTextInspectionError};
+
 mod container_header;
 pub use container_header::{inspect_unreal_iostore_container_header, IoStoreContainerHeaderReport, IoStoreLocalizedPackage, IoStorePackageRedirect, IoStorePackageStoreEntry};
 
