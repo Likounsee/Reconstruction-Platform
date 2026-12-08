@@ -156,12 +156,12 @@ mod tests {
         assert_eq!(r.schemas[0].properties[1].property_type.inner.as_ref().unwrap().referenced_name.as_deref(),Some("Game.Item"));
     }
     #[test] fn parses_enum_values_in_numeric_order(){
-        let r=inspect_unreal_jmap_object(br#"{"type":"Enum","name":"EState","names":{"2":"Ready","-1":"None","0":"Start"}}"#).unwrap();
+        let r=inspect_unreal_jmap_object("X",br#"{"type":"Enum","name":"EState","names":{"2":"Ready","-1":"None","0":"Start"}}"#).unwrap();
         assert_eq!(r.enums[0].values,vec![(-1,"None".into()),(0,"Start".into()),(2,"Ready".into())]);
     }
     #[test] fn rejects_missing_types_bad_dimensions_and_deep_nesting(){
-        assert!(inspect_unreal_jmap_object(br#"{"type":"Class","name":"X","properties":[{"name":"P"}]}"#).is_err());
-        assert!(inspect_unreal_jmap_object(br#"{"type":"Class","name":"X","properties":[{"type":"IntProperty","name":"P","array_dim":0}]}"#).is_err());
+        assert!(inspect_unreal_jmap_object("X",br#"{"type":"Class","name":"X","properties":[{"name":"P"}]}"#).is_err());
+        assert!(inspect_unreal_jmap_object("X",br#"{"type":"Class","name":"X","properties":[{"type":"IntProperty","name":"P","array_dim":0}]}"#).is_err());
         let mut nested=String::from(r#"{"type":"Class","name":"X","properties":[{"type":"ArrayProperty","name":"P","inner":"#);
         for _ in 0..40 { nested.push_str(r#"{"type":"ArrayProperty","inner":"#); }
         nested.push_str(r#"{"type":"IntProperty"}"#);
