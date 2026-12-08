@@ -8,6 +8,7 @@
 - [x] Ajouter un validateur structurel générique : schéma, identifiants/arêtes dupliqués, extrémités manquantes, parent hiérarchique multiple et cycles de hiérarchie.
 - [x] Préserver la distinction entre hiérarchie et dépendances/références : les cycles de références ne sont pas rejetés comme des cycles de parenté.
 - [ ] Exécuter les tests du nouveau modèle sur CI Linux et Windows et corriger toute régression.
+- [x] Alimenter le modèle normalisé depuis l'inventaire commun : fichiers, répertoires, containment, type, signature, taille, empreinte et provenance du scanner.
 - [ ] Connecter progressivement les adaptateurs de formats au modèle normalisé sans exposer de types propres à un moteur dans le domaine.
 - [ ] Définir les règles de fidélité, les valeurs inconnues et les extensions versionnées sans perte des données sources.
 
