@@ -7188,6 +7188,43 @@ mod tests {
     }
 
     #[test]
+    fn materializes_derived_removal_without_reporting_superseded_base_overrides() {
+        let base_export = serde_json::json!({
+            "instance_snapshot": {
+                "objects": [{
+                    "instance_object":{"file_path":"Assets/Middle.prefab","path_id":70},
+                    "class_id":1,
+                    "object_overlay":{"applied_properties":[
+                        {"property_path":"m_Name","value":{"String":"Base name"}}
+                    ]}
+                }],
+                "removed_game_objects":[{
+                    "resolved":true,
+                    "target":{"file_path":"Assets/Middle.prefab","path_id":70}
+                }],
+                "removed_components":[],
+                "added_game_objects":[],
+                "added_components":[]
+            }
+        });
+        let composed = serde_json::json!({
+            "fully_composed":true,
+            "mappings":[],
+            "suppressed_mappings":[{
+                "intermediate_instance_object":{"file_path":"Assets/Middle.prefab","path_id":70},
+                "suppressed_by":{"operation":"remove_game_object","target":{"file_path":"Assets/Middle.prefab","path_id":70}}
+            }]
+        });
+        let mut scene = Vec::new();
+        let report = materialize_unity_nested_prefab_overlays(&base_export, &composed, &mut scene);
+        assert_eq!(report["unresolved_target_count"],0);
+        assert_eq!(report["unresolved_operation_count"],0);
+        assert_eq!(report["suppressed_operations"],2);
+        assert_eq!(report["fully_materialized"],true);
+        assert!(scene.is_empty());
+    }
+
+    #[test]
     fn variant_mapping_composition_treats_derived_removal_as_intentional_suppression() {
         use reconstruction_analysis::{
             UnityAssetObjectReference as Ref,
