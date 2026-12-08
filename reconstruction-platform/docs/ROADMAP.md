@@ -16,6 +16,7 @@
 - [x] Extraire les déclarations `[ext_resource]` des scènes/ressources texte Godot (.tscn/.tres), résoudre les URI `res://` depuis la racine du projet, conserver type/ID/preuve et relier les dépendances au graphe commun.
 - [x] Références Unity : extraction PPtr depuis les TypeTrees, index GUID des fichiers texte `.meta`, résolution prioritaire par GUID unique, fallback par chemin seulement en l'absence de GUID indexé ; GUID dupliqués/ambigus et fichiers `.meta` invalides restent diagnostiqués.
 - [ ] Références de packages Unreal : extraire des dépendances explicites depuis les métadonnées de packages et les relier au même pipeline sans inférer de cibles absentes.
+- [x] Normaliser les propriétés Unreal provenant des lecteurs .usmap et JMAP dans un modèle commun ; réconciliation par identité exacte, comparaison des types/indices/dimensions/héritage et diagnostics des collisions. Les noms qualifiés de module ne sont jamais rapprochés par simple suffixe.
 - [ ] Définir les règles de fidélité, les valeurs inconnues et les extensions versionnées sans perte des données sources.
 
 
