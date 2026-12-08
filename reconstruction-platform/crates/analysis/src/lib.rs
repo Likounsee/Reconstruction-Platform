@@ -2,7 +2,7 @@
 //! This crate never executes game files or assumes a format from an extension alone.
 
 use reconstruction_domain::{ModelEdge, ModelEdgeKind, ModelNode, ModelNodeId, ModelNodeKind, ModelProvenance, NormalizedGameModel, RelativePath};
-use reconstruction_formats::{inspect_container, inspect_gltf_external_references, FormatInspection, GltfDependencyKind, GltfInspectionError, UnityObjectProperty, UnityScalarValue};
+use reconstruction_formats::{inspect_container, inspect_gltf_external_references, FormatInspection, GltfDependencyKind, GltfInspectionError, inspect_godot_text_resource_references, GodotTextInspectionError, UnityObjectProperty, UnityScalarValue};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
@@ -1665,6 +1665,21 @@ pub fn extract_gltf_file_dependency_evidence(
     }).collect())
 }
 
+/// Extract explicit Godot .tscn/.tres external resource declarations into the
+/// shared engine-neutral dependency evidence model.
+pub fn extract_godot_file_dependency_evidence(
+    source_path: &str,
+    text: &[u8],
+) -> Result<Vec<FileDependencyEvidence>, GodotTextInspectionError> {
+    let references = inspect_godot_text_resource_references(source_path, text)?;
+    Ok(references.into_iter().map(|reference| FileDependencyEvidence {
+        source_path: reference.source_path,
+        target_path: reference.target_path,
+        relation: ModelEdgeKind::DependsOn,
+        evidence: reference.evidence,
+    }).collect())
+}
+
 /// Resolve adapter-provided dependency evidence against the normalized file inventory.
 /// Only exact, unique paths become graph edges. Missing, ambiguous, unsafe, or
 /// semantically unsupported evidence remains explicit in the report, never guessed.
@@ -2304,6 +2319,29 @@ mod tests {
                 && edge.to.as_str() == "file:textures/albedo.png"
                 && edge.kind == ModelEdgeKind::Uses
         }));
+    }
+
+    #[test]
+    fn godot_adapter_evidence_flows_into_the_universal_dependency_graph() {
+        let report = inventory(vec![
+            entry("Scenes/level.tscn", FileKind::Asset),
+            entry("Actors/player.tscn", FileKind::Asset),
+            entry("Textures/albedo.png", FileKind::Asset),
+        ]);
+        let mut model = build_normalized_inventory_model(&report);
+        let evidence = extract_godot_file_dependency_evidence(
+            "Scenes/level.tscn",
+            br#"[ext_resource type="PackedScene" path="res://Actors/player.tscn" id="1"]
+[ext_resource type="Texture2D" path="res://Textures/albedo.png" id="2"]"#,
+        ).unwrap();
+        let resolution = resolve_file_dependencies(&mut model, &evidence);
+
+        assert_eq!(resolution.resolved, 2);
+        assert!(resolution.unresolved.is_empty());
+        assert_eq!(model.edges.iter().filter(|edge| {
+            edge.from.as_str() == "file:Scenes/level.tscn"
+                && edge.kind == ModelEdgeKind::DependsOn
+        }).count(), 2);
     }
 
     #[test]
