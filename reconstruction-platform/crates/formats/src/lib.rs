@@ -22,6 +22,9 @@ pub use iostore::{extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_fro
 mod unity_serialized;
 pub use unity_serialized::{inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, MetadataEndianness, UnityExternalReference, UnityScriptTypeReference, UnitySerializedFileError, UnitySerializedFileHeader, UnitySerializedFileObjects, UnitySerializedObject, UnitySerializedType, UnitySharedTypeTree, UnityTypeTreeNode};
 
+mod unity_meta;
+pub use unity_meta::{parse_unity_meta_guid, UnityMetaError, UnityMetaGuid};
+
 mod unity_payload;
 pub use unity_payload::{read_unity_object_decoded_data, scan_unity_object_references, UnityObjectBinaryProperty, UnityObjectDecodedData, UnityObjectProperty, UnityObjectReference, UnityObjectReferenceScan, UnityPayloadError, UnityReferenceScan, UnityScalarValue};
 
