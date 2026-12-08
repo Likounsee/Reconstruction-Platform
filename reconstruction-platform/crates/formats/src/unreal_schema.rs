@@ -12,17 +12,18 @@ pub struct UnrealNormalizedPropertyType {
     pub inner: Option<Box<UnrealNormalizedPropertyType>>,
     pub value: Option<Box<UnrealNormalizedPropertyType>>,
     pub referenced_name: Option<String>,
+    pub meta_class: Option<String>,
 }
 impl From<&UnrealUsmapPropertyType> for UnrealNormalizedPropertyType {
     fn from(v: &UnrealUsmapPropertyType) -> Self {
         Self { type_name: v.type_name.clone(), inner: v.inner.as_deref().map(Into::into).map(Box::new),
-            value: v.value.as_deref().map(Into::into).map(Box::new), referenced_name: v.referenced_name.clone() }
+            value: v.value.as_deref().map(Into::into).map(Box::new), referenced_name: v.referenced_name.clone(), meta_class: None }
     }
 }
 impl From<&UnrealJmapPropertyType> for UnrealNormalizedPropertyType {
     fn from(v: &UnrealJmapPropertyType) -> Self {
         Self { type_name: v.type_name.clone(), inner: v.inner.as_deref().map(Into::into).map(Box::new),
-            value: v.value.as_deref().map(Into::into).map(Box::new), referenced_name: v.referenced_name.clone() }
+            value: v.value.as_deref().map(Into::into).map(Box::new), referenced_name: v.referenced_name.clone(), meta_class: v.meta_class.clone() }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +92,7 @@ fn type_signature(v: &UnrealNormalizedPropertyType) -> String {
     fn append(v: &UnrealNormalizedPropertyType, out: &mut String) {
         out.push_str(&v.type_name);
         if let Some(name) = &v.referenced_name { out.push('<'); out.push_str(name); out.push('>'); }
+        if let Some(name) = &v.meta_class { out.push('['); out.push_str(name); out.push(']'); }
         if let Some(inner) = &v.inner {
             out.push('('); append(inner, out);
             if let Some(value) = &v.value { out.push(','); append(value, out); }
