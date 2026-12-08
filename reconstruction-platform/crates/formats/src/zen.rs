@@ -15,6 +15,8 @@ const MAX_CUSTOM_VERSIONS: usize = 65_536;
 const MAX_ZEN_NAME_COUNT: usize = 1_000_000;
 const MAX_ZEN_NAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DEPENDENCY_GRAPH_NODES: usize = 1_000_000;
+const MAX_UNVERSIONED_FRAGMENTS: usize = 65_536;
+const MAX_UNVERSIONED_PROPERTY_INDEX: u32 = 1_000_000;
 
 fn invalid(reason: impl Into<String>) -> FormatError {
     FormatError::InvalidHeader { format: "Unreal Zen package", reason: reason.into() }
@@ -78,6 +80,129 @@ pub struct ZenDependencyEdge {
     pub target_raw_index: i32,
     pub target_package_object_kind: Option<String>,
     pub target_package_object_raw: Option<u64>,
+}
+
+/// One compact skip/value run in an Unreal unversioned property header.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenUnversionedPropertyFragment {
+    pub skip_num: u8,
+    pub value_num: u8,
+    pub has_any_zeroes: bool,
+    pub is_last: bool,
+    pub first_property_index: u32,
+}
+
+/// A schema-indexed property slot described by an unversioned header.
+/// A zero value is omitted from the serialized value stream and must be
+/// reconstructed from the class schema's default/zero representation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenUnversionedPropertySlot {
+    pub property_index: u32,
+    pub is_zero: bool,
+}
+
+/// Bounded structural decode of FUnversionedHeader. This deliberately does not
+/// decode property values: doing so requires the exact class schema and version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenUnversionedPropertyHeader {
+    pub fragments: Vec<ZenUnversionedPropertyFragment>,
+    pub property_slots: Vec<ZenUnversionedPropertySlot>,
+    pub zero_mask_bit_count: u32,
+    pub bytes_consumed: u32,
+    pub has_non_zero_values: bool,
+}
+
+/// Decode the compact UE unversioned-property header from the beginning of an
+/// export serial payload. The returned byte count marks where property values
+/// begin; no schema-dependent value decoding is attempted.
+pub fn inspect_unreal_unversioned_property_header(
+    bytes: &[u8],
+) -> Result<ZenUnversionedPropertyHeader, FormatError> {
+    if bytes.len() < 2 {
+        return Err(invalid("unversioned property header is truncated before its first fragment"));
+    }
+    let mut cursor = Cursor::new(bytes);
+    let mut fragments = Vec::new();
+    let mut next_property_index = 0_u32;
+    let mut zero_mask_bit_count = 0_u32;
+    let mut non_zero_unmasked_count = 0_u32;
+    loop {
+        if fragments.len() >= MAX_UNVERSIONED_FRAGMENTS {
+            return Err(invalid("unversioned property fragment count exceeds the safety limit"));
+        }
+        let raw = u16::from_le_bytes(cursor.take(2)?.try_into().map_err(|_| invalid("invalid unversioned fragment"))?);
+        let skip_num = (raw & 0x007f) as u8;
+        let has_any_zeroes = (raw & 0x0080) != 0;
+        let is_last = (raw & 0x0100) != 0;
+        let value_num = (raw >> 9) as u8;
+        let first_property_index = next_property_index.checked_add(u32::from(skip_num))
+            .ok_or_else(|| invalid("unversioned property index overflows"))?;
+        let end_property_index = first_property_index.checked_add(u32::from(value_num))
+            .ok_or_else(|| invalid("unversioned property range overflows"))?;
+        if end_property_index > MAX_UNVERSIONED_PROPERTY_INDEX {
+            return Err(invalid("unversioned property index exceeds the safety limit"));
+        }
+        if has_any_zeroes {
+            zero_mask_bit_count = zero_mask_bit_count.checked_add(u32::from(value_num))
+                .ok_or_else(|| invalid("unversioned zero-mask bit count overflows"))?;
+        } else {
+            non_zero_unmasked_count = non_zero_unmasked_count.checked_add(u32::from(value_num))
+                .ok_or_else(|| invalid("unversioned non-zero property count overflows"))?;
+        }
+        fragments.push(ZenUnversionedPropertyFragment {
+            skip_num, value_num, has_any_zeroes, is_last, first_property_index,
+        });
+        next_property_index = end_property_index;
+        if is_last { break; }
+    }
+
+    let zero_mask_bytes = if zero_mask_bit_count == 0 {
+        0
+    } else if zero_mask_bit_count <= 8 {
+        1
+    } else if zero_mask_bit_count <= 16 {
+        2
+    } else {
+        let words = zero_mask_bit_count.checked_add(31)
+            .ok_or_else(|| invalid("unversioned zero-mask word count overflows"))? / 32;
+        usize::try_from(words).map_err(|_| invalid("unversioned zero-mask size exceeds address space"))?
+            .checked_mul(4).ok_or_else(|| invalid("unversioned zero-mask size overflows"))?
+    };
+    let zero_mask = cursor.take(zero_mask_bytes)?;
+    let mut zero_mask_index = 0_u32;
+    let mut property_slots = Vec::new();
+    let slot_count = fragments.iter().try_fold(0_usize, |count, fragment| {
+        count.checked_add(usize::from(fragment.value_num))
+            .ok_or_else(|| invalid("unversioned property slot count overflows"))
+    })?;
+    property_slots.reserve(slot_count);
+    for fragment in &fragments {
+        for offset in 0..u32::from(fragment.value_num) {
+            let is_zero = if fragment.has_any_zeroes {
+                let byte_index = (zero_mask_index / 8) as usize;
+                let bit_index = zero_mask_index % 8;
+                let byte = *zero_mask.get(byte_index)
+                    .ok_or_else(|| invalid("unversioned zero mask is shorter than its declared bit count"))?;
+                zero_mask_index += 1;
+                (byte & (1_u8 << bit_index)) != 0
+            } else {
+                false
+            };
+            property_slots.push(ZenUnversionedPropertySlot {
+                property_index: fragment.first_property_index + offset,
+                is_zero,
+            });
+        }
+    }
+    if zero_mask_index != zero_mask_bit_count {
+        return Err(invalid("unversioned zero-mask bit count does not match fragment runs"));
+    }
+    let has_non_zero_values = non_zero_unmasked_count > 0 || property_slots.iter().any(|slot| !slot.is_zero);
+    let bytes_consumed = u32::try_from(cursor.pos)
+        .map_err(|_| invalid("unversioned header byte length exceeds u32"))?;
+    Ok(ZenUnversionedPropertyHeader {
+        fragments, property_slots, zero_mask_bit_count, bytes_consumed, has_non_zero_values,
+    })
 }
 
 /// A resolved entry in a UE5 Zen package import map.
@@ -951,6 +1076,68 @@ mod tests {
     fn put_i32(b: &mut Vec<u8>, v: i32) { b.extend_from_slice(&v.to_le_bytes()); }
     fn put_u64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
 
+
+    #[test]
+    fn decodes_unversioned_property_fragments_and_zero_mask() {
+        let first = 2_u16 | 0x0080 | (3_u16 << 9);
+        let last = 0x0100 | (2_u16 << 9);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&first.to_le_bytes());
+        bytes.extend_from_slice(&last.to_le_bytes());
+        bytes.push(0b0000_0101);
+        let report = inspect_unreal_unversioned_property_header(&bytes).unwrap();
+        assert_eq!(report.bytes_consumed, 5);
+        assert_eq!(report.zero_mask_bit_count, 3);
+        assert_eq!(report.fragments.len(), 2);
+        assert_eq!(report.fragments[0].first_property_index, 2);
+        assert_eq!(report.fragments[1].first_property_index, 6);
+        assert_eq!(report.property_slots.iter().map(|slot| (slot.property_index, slot.is_zero)).collect::<Vec<_>>(), vec![
+            (2, true), (3, false), (4, true), (6, false), (7, false),
+        ]);
+        assert!(report.has_non_zero_values);
+    }
+
+    #[test]
+    fn decodes_unversioned_zero_mask_word_boundaries() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(0x0100_u16 | (17_u16 << 9)).to_le_bytes());
+        bytes.extend_from_slice(&[0; 8]);
+        let report = inspect_unreal_unversioned_property_header(&bytes).unwrap();
+        assert_eq!(report.zero_mask_bit_count, 0);
+        assert_eq!(report.property_slots.len(), 17);
+        assert!(report.property_slots.iter().all(|slot| !slot.is_zero));
+        assert_eq!(report.bytes_consumed, 2);
+
+        let mut masked = Vec::new();
+        masked.extend_from_slice(&(0x0100_u16 | 0x0080 | (17_u16 << 9)).to_le_bytes());
+        masked.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+        let report = inspect_unreal_unversioned_property_header(&masked).unwrap();
+        assert_eq!(report.zero_mask_bit_count, 17);
+        assert_eq!(report.bytes_consumed, 10);
+        assert!(report.property_slots[..16].iter().all(|slot| slot.is_zero));
+        assert!(!report.property_slots[16].is_zero);
+        assert!(!report.has_non_zero_values);
+    }
+
+    #[test]
+    fn rejects_truncated_and_unterminated_unversioned_headers() {
+        assert!(inspect_unreal_unversioned_property_header(&[]).is_err());
+        assert!(inspect_unreal_unversioned_property_header(&[0, 0]).is_err());
+        let mut truncated_mask = Vec::new();
+        truncated_mask.extend_from_slice(&(0x0100_u16 | 0x0080 | (9_u16 << 9)).to_le_bytes());
+        truncated_mask.push(0);
+        assert!(inspect_unreal_unversioned_property_header(&truncated_mask).is_err());
+    }
+
+    #[test]
+    fn rejects_unversioned_property_index_overflow() {
+        let mut bytes = Vec::new();
+        for _ in 0..=4_000 {
+            bytes.extend_from_slice(&(127_u16 | (127_u16 << 9)).to_le_bytes());
+        }
+        bytes.extend_from_slice(&(0x0100_u16 | 127_u16 | (127_u16 << 9)).to_le_bytes());
+        assert!(inspect_unreal_unversioned_property_header(&bytes).is_err());
+    }
 
     #[test]
     fn resolves_ue5_package_import_indices_to_names_and_export_hashes() {
