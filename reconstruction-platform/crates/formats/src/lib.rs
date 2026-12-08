@@ -1,6 +1,9 @@
 //! Bounded, read-only inspectors for game container headers.
 //! This crate never executes game data or attempts to defeat encryption/DRM.
 
+mod gltf;
+pub use gltf::{inspect_gltf_external_references, GltfDependencyKind, GltfExternalReference, GltfInspectionError};
+
 mod container_header;
 pub use container_header::{inspect_unreal_iostore_container_header, IoStoreContainerHeaderReport, IoStoreLocalizedPackage, IoStorePackageRedirect, IoStorePackageStoreEntry};
 
