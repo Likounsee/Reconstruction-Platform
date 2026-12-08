@@ -2547,12 +2547,27 @@ mod tests {
             trailing_bytes: 0,
             warnings: Vec::new(),
         };
-        let paths = BTreeMap::from([
-            (10, "Content/A.uasset".to_string()),
-            (20, "Content/B.uasset".to_string()),
-        ]);
+        let directory = IoStoreDirectoryIndex {
+            mount_point: "Content".into(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            string_table: Vec::new(),
+            resolved_files: vec![
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Content/A.uasset".into(),
+                    chunk_index: 0,
+                    chunk_id: IoStoreChunkId { id: 10, index: 0, chunk_type: 1 },
+                },
+                reconstruction_formats::IoStoreIndexedFile {
+                    path: "Content/B.uasset".into(),
+                    chunk_index: 1,
+                    chunk_id: IoStoreChunkId { id: 20, index: 0, chunk_type: 1 },
+                },
+            ],
+        };
 
-        let extracted = extract_unreal_iostore_file_dependency_evidence(&header, &paths);
+        let extracted =
+            extract_unreal_iostore_dependencies_from_directory_index(&directory, &header).dependencies;
         assert_eq!(extracted.file_evidence.len(), 2);
         assert_eq!(extracted.file_evidence[0].source_path, "Content/A.uasset");
         assert_eq!(extracted.file_evidence[0].target_path, "Content/B.uasset");
