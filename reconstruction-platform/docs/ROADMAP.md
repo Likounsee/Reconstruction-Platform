@@ -17,6 +17,7 @@
 - [x] Références Unity : extraction PPtr depuis les TypeTrees, index GUID des fichiers texte `.meta`, résolution prioritaire par GUID unique, fallback par chemin seulement en l'absence de GUID indexé ; GUID dupliqués/ambigus et fichiers `.meta` invalides restent diagnostiqués.
 - [ ] Références de packages Unreal : extraire des dépendances explicites depuis les métadonnées de packages et les relier au même pipeline sans inférer de cibles absentes.
 - [x] Normaliser les propriétés Unreal provenant des lecteurs .usmap et JMAP dans un modèle commun ; réconciliation par identité exacte, comparaison des types/indices/dimensions/héritage et diagnostics des collisions. Les noms qualifiés de module ne sont jamais rapprochés par simple suffixe.
+- [x] Lire un document JMAP complet via son dictionnaire `objects`, conserver les identités de clés, les méta-classes, les types de propriétés inconnus comme données explicitement non interprétées et les objets non-schémas comme diagnostics.
 - [ ] Définir les règles de fidélité, les valeurs inconnues et les extensions versionnées sans perte des données sources.
 
 
