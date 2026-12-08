@@ -4537,6 +4537,11 @@ fn materialize_unity_nested_prefab_overlays(
     };
     let mut intermediate_to_scene = BTreeMap::<(String, i64), (String, i64)>::new();
     let mut duplicate_intermediates = BTreeSet::new();
+    let suppressed_intermediates = composed_mapping["suppressed_mappings"].as_array()
+        .into_iter().flatten()
+        .filter_map(|mapping| key(&mapping["intermediate_instance_object"]))
+        .collect::<BTreeSet<_>>();
+    let mut suppressed_operations = 0usize;
     for mapping in composed_mapping["mappings"].as_array().into_iter().flatten() {
         let (Some(intermediate), Some(scene)) = (
             key(&mapping["intermediate_instance_object"]),
@@ -4570,6 +4575,10 @@ fn materialize_unity_nested_prefab_overlays(
         };
         if duplicate_intermediates.contains(&intermediate_key) {
             unresolved_targets.push(serde_json::json!({"instance_object": entry["instance_object"], "reason": "intermediate object has multiple composed scene mappings"}));
+            continue;
+        }
+        if suppressed_intermediates.contains(&intermediate_key) {
+            suppressed_operations += 1;
             continue;
         }
         let Some(scene_key) = intermediate_to_scene.get(&intermediate_key) else {
@@ -4841,8 +4850,19 @@ fn materialize_unity_nested_prefab_overlays(
             source_to_intermediate.get(&target_key).cloned()
         }
     };
+    let operation_is_suppressed = |target: &serde_json::Value| {
+        key(target).is_some_and(|target_key| {
+            suppressed_intermediates.contains(&target_key)
+                || source_to_intermediate.get(&target_key)
+                    .is_some_and(|intermediate| suppressed_intermediates.contains(intermediate))
+        })
+    };
     let operations = &nested_export["instance_snapshot"];
     for operation in operations["removed_components"].as_array().into_iter().flatten() {
+        if operation_is_suppressed(&operation["target"]) {
+            suppressed_operations += 1;
+            continue;
+        }
         if operation["resolved"] != true {
             unresolved_operations.push(serde_json::json!({"operation":"remove_component","target":operation["target"],"reason":"source operation target was not resolved"}));
             continue;
@@ -4878,6 +4898,10 @@ fn materialize_unity_nested_prefab_overlays(
     let mut removed_game_object_keys = BTreeSet::<(String, i64)>::new();
     let mut removed_transform_keys = BTreeSet::<(String, i64)>::new();
     for operation in operations["removed_game_objects"].as_array().into_iter().flatten() {
+        if operation_is_suppressed(&operation["target"]) {
+            suppressed_operations += 1;
+            continue;
+        }
         if operation["resolved"] != true {
             unresolved_operations.push(serde_json::json!({"operation":"remove_game_object","target":operation["target"],"reason":"source operation target was not resolved"}));
             continue;
@@ -5059,6 +5083,10 @@ fn materialize_unity_nested_prefab_overlays(
     let mut added_game_objects_materialized = 0usize;
     let mut added_components_materialized = 0usize;
     for operation in operations["added_game_objects"].as_array().into_iter().flatten() {
+        if operation_is_suppressed(&operation["target"]) {
+            suppressed_operations += 1;
+            continue;
+        }
         if operation["resolved"] != true {
             unresolved_operations.push(serde_json::json!({"operation":"add_game_object","target":operation["target"],"reason":"source added GameObject is unresolved"}));
             continue;
@@ -5415,6 +5443,10 @@ fn materialize_unity_nested_prefab_overlays(
         .collect::<BTreeSet<_>>();
 
     for operation in operations["added_components"].as_array().into_iter().flatten() {
+        if operation_is_suppressed(&operation["target"]) {
+            suppressed_operations += 1;
+            continue;
+        }
         if operation["resolved"] != true {
             unresolved_operations.push(serde_json::json!({"operation":"add_component","target":operation["target"],"reason":"source added component is unresolved"}));
             continue;
@@ -5598,6 +5630,7 @@ fn materialize_unity_nested_prefab_overlays(
         "reference_overrides_applied": applied_reference_overrides,
         "unresolved_reference_override_count": unresolved_reference_overrides.len(),
         "unresolved_reference_overrides": unresolved_reference_overrides,
+        "suppressed_operations": suppressed_operations,
         "removed_game_objects_materialized": removed_game_objects_materialized,
         "removed_components_materialized": removed_components_materialized,
         "added_game_objects_materialized": added_game_objects_materialized,
