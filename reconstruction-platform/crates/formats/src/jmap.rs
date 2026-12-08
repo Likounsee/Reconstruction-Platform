@@ -163,6 +163,7 @@ pub fn inspect_unreal_jmap(bytes: &[u8]) -> Result<UnrealJmapReport, FormatError
     for (name, object) in objects {
         let encoded=serde_json::to_vec(object).map_err(|_|invalid("failed to encode JMAP object view"))?;
         let report=inspect_unreal_jmap_object(name,&encoded)?;
+        if combined.schemas.len().saturating_add(report.schemas.len()) > MAX_SCHEMAS { return Err(invalid("total schema count exceeds safety limit")); }
         combined.schemas.extend(report.schemas);
         combined.enums.extend(report.enums);
         combined.ignored_object_types.extend(report.ignored_object_types);
@@ -186,14 +187,14 @@ mod tests {
         assert_eq!(r.schemas[0].properties[1].property_type.inner.as_ref().unwrap().referenced_name.as_deref(),Some("Game.Item"));
     }
     #[test] fn inspects_full_jmap_document_using_object_dictionary_keys(){
-        let bytes=br#"{\"metadata\":{},\"image_base_address\":\"0x1000\",\"objects\":{\"/Script/Game.Actor\":{\"type\":\"Class\",\"super_struct\":\"/Script/CoreUObject.Object\",\"properties\":[{\"type\":\"ClassProperty\",\"name\":\"WidgetClass\",\"property_class\":\"/Script/CoreUObject.Class\",\"meta_class\":\"/Script/UMG.Widget\"}]},\"/Script/Game.SomePackage\":{\"type\":\"Package\"}}}"#;
+        let bytes=br#"{"metadata":{},"image_base_address":"0x1000","objects":{"/Script/Game.Actor":{"type":"Class","super_struct":"/Script/CoreUObject.Object","properties":[{"type":"ClassProperty","name":"WidgetClass","property_class":"/Script/CoreUObject.Class","meta_class":"/Script/UMG.Widget"}]},"/Script/Game.SomePackage":{"type":"Package"}}}"#;
         let report=inspect_unreal_jmap(bytes).unwrap();
         assert_eq!(report.schemas[0].name,"/Script/Game.Actor");
         assert_eq!(report.schemas[0].properties[0].property_type.meta_class.as_deref(),Some("/Script/UMG.Widget"));
         assert_eq!(report.ignored_object_types,vec!["Package"]);
     }
     #[test] fn preserves_unknown_leaf_types_as_explicit_unsupported_types(){
-        let report=inspect_unreal_jmap_object("X",br#"{\"type\":\"Class\",\"properties\":[{\"type\":\"FutureProperty\",\"name\":\"P\"}]}"#).unwrap();
+        let report=inspect_unreal_jmap_object("X",br#"{"type":"Class","properties":[{"type":"FutureProperty","name":"P"}]}"#).unwrap();
         assert_eq!(report.unsupported_property_types,vec!["FutureProperty"]);
         assert_eq!(report.schemas[0].properties[0].property_type.type_name,"FutureProperty");
     }
