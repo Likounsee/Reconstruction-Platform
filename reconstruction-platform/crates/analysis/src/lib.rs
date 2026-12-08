@@ -2391,7 +2391,7 @@ mod tests {
     }
 
     #[test]
-    fn dependency_resolution_reports_ambiguous_source_and_rejects_hierarchy_edges() {
+    fn dependency_resolution_deduplicates_same_identity_and_rejects_hierarchy_edges() {
         let mut model = build_normalized_inventory_model(&inventory(vec![
             entry("a.asset", FileKind::Asset),
             entry("b.asset", FileKind::Asset),
@@ -2412,9 +2412,9 @@ mod tests {
                 evidence: "not_a_dependency".into(),
             },
         ]);
-        assert_eq!(report.resolved, 0);
-        assert_eq!(report.unresolved[0].status, DependencyResolutionStatus::AmbiguousSource);
-        assert_eq!(report.unresolved[1].status, DependencyResolutionStatus::UnsupportedRelation);
+        assert_eq!(report.resolved, 1);
+        assert_eq!(report.unresolved.len(), 1);
+        assert_eq!(report.unresolved[0].status, DependencyResolutionStatus::UnsupportedRelation);
     }
 
     #[test]
