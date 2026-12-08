@@ -2351,9 +2351,9 @@ mod tests {
     #[test]
     fn resolves_only_exact_unique_file_dependency_evidence() {
         let report = inventory(vec![
-            entry("scenes/main.gltf", FileKind.Asset),
-            entry("meshes/hero.bin", FileKind.Asset),
-            entry("textures/albedo.png", FileKind.Asset),
+            entry("scenes/main.gltf", FileKind::Asset),
+            entry("meshes/hero.bin", FileKind::Asset),
+            entry("textures/albedo.png", FileKind::Asset),
         ]);
         let mut model = build_normalized_inventory_model(&report);
         let resolution = resolve_file_dependencies(&mut model, &[
