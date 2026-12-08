@@ -201,10 +201,10 @@ mod tests {
 
     #[test]
     fn ignores_embedded_remote_absolute_and_fragment_only_uris() {
-        let json = br#"{
+        let json = br##"{
             "buffers":[{"uri":"data:application/octet-stream;base64,AAAA"}],
             "images":[{"uri":"https://example.invalid/a.png"},{"uri":"/root.png"},{"uri":"#embedded"}]
-        }"#;
+        }"##;
         assert!(inspect_gltf_external_references("main.gltf", json).unwrap().is_empty());
     }
 
