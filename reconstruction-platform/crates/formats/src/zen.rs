@@ -80,6 +80,48 @@ pub struct ZenDependencyEdge {
     pub target_package_object_raw: Option<u64>,
 }
 
+/// A resolved entry in a UE5 Zen package import map.
+/// Indices are retained with their resolved metadata for traceable evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZenPackageImportReference {
+    pub map_kind: String,
+    pub map_index: u32,
+    pub imported_package_index: u32,
+    pub imported_public_export_hash_index: u32,
+    pub package_name: String,
+    pub public_export_hash: u64,
+}
+
+fn decode_package_import_references(
+    imports: &[u64],
+    cell_imports: &[u64],
+    imported_package_names: &[String],
+    imported_public_export_hashes: &[u64],
+) -> Result<Vec<ZenPackageImportReference>, FormatError> {
+    let mut resolved = Vec::new();
+    for (map_kind, values) in [("import", imports), ("cell_import", cell_imports)] {
+        for (map_index, raw) in values.iter().copied().enumerate() {
+            if raw >> 62 != 2 { continue; }
+            let payload = raw & ((1_u64 << 62) - 1);
+            let imported_package_index = (payload >> 32) as u32;
+            let imported_public_export_hash_index = payload as u32;
+            let package_name = imported_package_names.get(imported_package_index as usize)
+                .ok_or_else(|| invalid(format!("{map_kind} {map_index} references missing imported package-name index {imported_package_index}")))?;
+            let public_export_hash = *imported_public_export_hashes.get(imported_public_export_hash_index as usize)
+                .ok_or_else(|| invalid(format!("{map_kind} {map_index} references missing public export-hash index {imported_public_export_hash_index}")))?;
+            resolved.push(ZenPackageImportReference {
+                map_kind: map_kind.into(),
+                map_index: u32::try_from(map_index).map_err(|_| invalid("package import map index exceeds u32"))?,
+                imported_package_index,
+                imported_public_export_hash_index,
+                package_name: package_name.clone(),
+                public_export_hash,
+            });
+        }
+    }
+    Ok(resolved)
+}
+
 /// Deterministic package-local order for Create/Serialize nodes. Node IDs encode
 /// (extended export index * 2) + command (0 = Create, 1 = Serialize).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -153,6 +195,7 @@ pub struct ZenPackageSummaryReport {
     pub summary_size: u32,
     pub import_count: u32,
     pub imports_raw: Vec<u64>,
+    pub package_import_references: Vec<ZenPackageImportReference>,
     pub export_count: u32,
     pub exports: Vec<ZenPackageExport>,
     pub export_bundle_entry_count: u32,
@@ -856,6 +899,14 @@ pub fn inspect_unreal_zen_package_summary(
         Vec::new()
     };
 
+    // UE4.27 legacy package-import payloads are path hashes, not this UE5 pair.
+    let package_import_references = if container_header_version >= 3 {
+        decode_package_import_references(
+            &imports_raw, &cell_imports_raw, &imported_package_names,
+            &imported_public_export_hashes,
+        )?
+    } else { Vec::new() };
+
     let mut warnings = Vec::new();
     if name_map.is_empty() { warnings.push("Package name map is empty or not available for this legacy format".into()); }
     if package_name.is_none() && !name_map.is_empty() { warnings.push("Package summary name could not be resolved in the package name map".into()); }
@@ -878,6 +929,7 @@ pub fn inspect_unreal_zen_package_summary(
         export_bundle_entries_offset: export_bundle_entries_offset as u32, graph_data_offset,
         graph_data_size, dependency_bundle_headers_offset, dependency_bundle_entries_offset,
         imported_package_names_offset, summary_size: summary_size as u32, import_count, imports_raw,
+        package_import_references,
         export_count, exports, export_bundle_entry_count, export_bundle_entries,
         dependency_bundle_header_count, dependency_bundle_headers, dependency_entry_count,
         dependency_entries_raw, dependency_edges, dependency_load_order, imported_package_names, warnings,
@@ -899,6 +951,36 @@ mod tests {
     fn put_i32(b: &mut Vec<u8>, v: i32) { b.extend_from_slice(&v.to_le_bytes()); }
     fn put_u64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
 
+
+    #[test]
+    fn resolves_ue5_package_import_indices_to_names_and_export_hashes() {
+        let names = vec!["/Game/Materials/Base".to_owned(), "/Game/Textures/Albedo".to_owned()];
+        let hashes = vec![0x1122_u64, 0x3344_u64];
+        let package_import = (2_u64 << 62) | (1_u64 << 32);
+        let script_import = (1_u64 << 62) | 0x55;
+        let refs = decode_package_import_references(&[package_import, script_import], &[], &names, &hashes).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].map_kind, "import");
+        assert_eq!(refs[0].map_index, 0);
+        assert_eq!(refs[0].imported_package_index, 1);
+        assert_eq!(refs[0].imported_public_export_hash_index, 0);
+        assert_eq!(refs[0].package_name, "/Game/Textures/Albedo");
+        assert_eq!(refs[0].public_export_hash, 0x1122);
+    }
+
+    #[test]
+    fn resolves_cell_package_imports_and_rejects_out_of_range_indices() {
+        let names = vec!["/Game/World".to_owned()];
+        let hashes = vec![0xAABB_u64];
+        let package_import = (2_u64 << 62);
+        let refs = decode_package_import_references(&[], &[package_import], &names, &hashes).unwrap();
+        assert_eq!(refs[0].map_kind, "cell_import");
+        assert_eq!(refs[0].package_name, "/Game/World");
+        let bad_package = (2_u64 << 62) | (1_u64 << 32);
+        assert!(decode_package_import_references(&[bad_package], &[], &names, &hashes).is_err());
+        let bad_hash = (2_u64 << 62) | 1_u64;
+        assert!(decode_package_import_references(&[bad_hash], &[], &names, &hashes).is_err());
+    }
 
     #[test]
     fn reads_bounded_zen_export_serial_ranges() {
