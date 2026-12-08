@@ -2500,6 +2500,15 @@ mod tests {
                 status: UnrealPackagePathStatus::MissingSourcePath,
             },
         );
+
+        let mut model = build_normalized_inventory_model(&inventory(vec![
+            entry("Content/A.uasset", FileKind::Asset),
+            entry("Content/B.uasset", FileKind::Asset),
+        ]));
+        let resolution = resolve_file_dependencies(&mut model, &extracted.file_evidence);
+        assert_eq!(resolution.resolved, 2);
+        assert!(resolution.unresolved.is_empty());
+        assert_eq!(model.edges.len(), 2);
     }
 
     #[test]
