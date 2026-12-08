@@ -12,7 +12,8 @@
 - [x] Relier explicitement les fichiers et dossiers de premier niveau à une racine d'installation dans le graphe, avec couverture de test dédiée.
 - [ ] Connecter progressivement les adaptateurs de formats au modèle normalisé sans exposer de types propres à un moteur dans le domaine.
 - [x] Ajouter un résolveur générique de dépendances fichier-à-fichier : résolution exacte et unique, relations DependsOn/References/Uses, preuves conservées, diagnostics explicites pour cibles absentes, chemins invalides et identités ambiguës.
-- [ ] Alimenter le résolveur avec des preuves extraites par les adaptateurs (glTF, Godot, Unity, Unreal et formats additionnels), sans déductions heuristiques non vérifiées.
+- [x] Extraire les URI de buffers et d'images déclarées dans les documents glTF JSON, résoudre les chemins relatifs sans sortir de la racine, ignorer les URI intégrées/distantes, puis alimenter le graphe commun avec les relations DependsOn/Uses.
+- [ ] Ajouter des lecteurs de références pour Godot, Unity et Unreal, avec des preuves spécifiques à chaque format et résolution par le même pipeline.
 - [ ] Définir les règles de fidélité, les valeurs inconnues et les extensions versionnées sans perte des données sources.
 
 
