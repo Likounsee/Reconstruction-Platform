@@ -41,7 +41,6 @@ pub fn inspect_godot_text_resource_references(
     let source_path = normalize_project_path(source_path)
         .ok_or(GodotTextInspectionError::InvalidSourcePath)?;
     let text = std::str::from_utf8(text).map_err(|_| GodotTextInspectionError::InvalidUtf8)?;
-    let parent = source_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
 
@@ -57,7 +56,7 @@ pub fn inspect_godot_text_resource_references(
         if uri_path.len() > MAX_PATH_BYTES {
             continue;
         }
-        let Some(target_path) = resolve_project_uri(parent, uri_path) else { continue };
+        let Some(target_path) = resolve_project_uri(uri_path) else { continue };
         if seen.insert(target_path.clone()) {
             result.push(GodotTextDependency {
                 source_path: source_path.clone(),
@@ -153,13 +152,13 @@ fn normalize_project_path(value: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn resolve_project_uri(parent: &str, uri_path: &str) -> Option<String> {
+fn resolve_project_uri(uri_path: &str) -> Option<String> {
     if uri_path.is_empty() || uri_path.starts_with('/') || uri_path.contains('\\')
         || uri_path.contains('\0') || uri_path.contains(':')
     {
         return None;
     }
-    let mut parts = if parent.is_empty() { Vec::new() } else { parent.split('/').collect::<Vec<_>>() };
+    let mut parts = Vec::new();
     for part in uri_path.split('/') {
         match part {
             "" | "." => continue,
