@@ -2,7 +2,7 @@
 //! This crate never executes game files or assumes a format from an extension alone.
 
 use reconstruction_domain::{ModelEdge, ModelEdgeKind, ModelNode, ModelNodeId, ModelNodeKind, ModelProvenance, NormalizedGameModel, RelativePath};
-use reconstruction_formats::{inspect_container, inspect_gltf_external_references, parse_unity_meta_guid, FormatInspection, GltfDependencyKind, GltfInspectionError, inspect_godot_text_resource_references, GodotTextInspectionError, UnityObjectProperty, UnityScalarValue};
+use reconstruction_formats::{inspect_container, inspect_gltf_external_references, parse_unity_meta_guid, FormatInspection, GltfDependencyKind, GltfInspectionError, inspect_godot_text_resource_references, GodotTextInspectionError, IoStoreContainerHeaderReport, UnityObjectProperty, UnityScalarValue};
 use reconstruction_scanner::{FileKind, FileSignature, InventoryEntry, InventoryReport};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path};
@@ -1716,6 +1716,85 @@ pub struct DependencyResolutionReport {
     pub unresolved: Vec<DependencyResolution>,
 }
 
+/// Why an IoStore package import could not be connected to file paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrealPackagePathStatus {
+    MissingSourcePath,
+    MissingTargetPath,
+    MissingSourceAndTargetPaths,
+}
+
+/// Package-ID dependency retained when the package-to-path index lacks an endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealUnresolvedPackageDependency {
+    pub source_package_id: u64,
+    pub target_package_id: u64,
+    pub status: UnrealPackagePathStatus,
+}
+
+/// Result of translating explicit IoStore package-store imports into file evidence.
+/// Unresolved records preserve package IDs; no synthetic paths are introduced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealPackageDependencyExtraction {
+    pub file_evidence: Vec<FileDependencyEvidence>,
+    pub unresolved: Vec<UnrealUnresolvedPackageDependency>,
+}
+
+/// Translate UE5 IoStore package-store imports into common dependency evidence.
+/// The caller supplies exact package-ID-to-inventory-path mappings, typically
+/// obtained from decoded IoStore directory/package metadata. Base and optional
+/// segment packages are both considered as sources and targets.
+pub fn extract_unreal_iostore_file_dependency_evidence(
+    header: &IoStoreContainerHeaderReport,
+    package_paths: &BTreeMap<u64, String>,
+) -> UnrealPackageDependencyExtraction {
+    let mut result = UnrealPackageDependencyExtraction::default();
+    let mut seen = BTreeSet::new();
+
+    for package in header.packages.iter().chain(header.optional_segment_packages.iter()) {
+        for &target_package_id in &package.imported_package_ids {
+            if !seen.insert((package.package_id, target_package_id)) {
+                continue;
+            }
+            let source_path = package_paths.get(&package.package_id);
+            let target_path = package_paths.get(&target_package_id);
+            match (source_path, target_path) {
+                (Some(source_path), Some(target_path)) => {
+                    result.file_evidence.push(FileDependencyEvidence {
+                        source_path: source_path.clone(),
+                        target_path: target_path.clone(),
+                        relation: ModelEdgeKind::DependsOn,
+                        evidence: "unreal_iostore_package_import".into(),
+                    });
+                }
+                (None, None) => result.unresolved.push(UnrealUnresolvedPackageDependency {
+                    source_package_id: package.package_id,
+                    target_package_id,
+                    status: UnrealPackagePathStatus::MissingSourceAndTargetPaths,
+                }),
+                (None, Some(_)) => result.unresolved.push(UnrealUnresolvedPackageDependency {
+                    source_package_id: package.package_id,
+                    target_package_id,
+                    status: UnrealPackagePathStatus::MissingSourcePath,
+                }),
+                (Some(_), None) => result.unresolved.push(UnrealUnresolvedPackageDependency {
+                    source_package_id: package.package_id,
+                    target_package_id,
+                    status: UnrealPackagePathStatus::MissingTargetPath,
+                }),
+            }
+        }
+    }
+
+    result.file_evidence.sort_by(|left, right| {
+        left.source_path.cmp(&right.source_path)
+            .then_with(|| left.target_path.cmp(&right.target_path))
+    });
+    result.unresolved.sort_by_key(|item| (item.source_package_id, item.target_package_id));
+    result
+}
+
 /// Read glTF JSON dependency declarations and translate them into the platform's
 /// engine-neutral evidence format. Resolution against an installation inventory
 /// remains a separate step so absent resources are diagnosed consistently.
@@ -2355,6 +2434,71 @@ mod tests {
         assert_eq!(
             resolve_unity_external_target("ffffffffffffffffffffffffffffffff", "Assets/Material.mat", &paths, &unique),
             Some("Assets/Material.mat".into()),
+        );
+    }
+
+    #[test]
+    fn unreal_iostore_package_imports_become_shared_file_evidence_without_guessing_paths() {
+        let header = IoStoreContainerHeaderReport {
+            version: 5,
+            container_id: 7,
+            package_count: 2,
+            packages: vec![
+                reconstruction_formats::IoStorePackageStoreEntry {
+                    package_id: 10,
+                    imported_package_ids: vec![20, 20, 30],
+                    shader_map_hashes: Vec::new(),
+                },
+                reconstruction_formats::IoStorePackageStoreEntry {
+                    package_id: 20,
+                    imported_package_ids: vec![10],
+                    shader_map_hashes: Vec::new(),
+                },
+            ],
+            optional_segment_package_count: 1,
+            optional_segment_packages: vec![
+                reconstruction_formats::IoStorePackageStoreEntry {
+                    package_id: 30,
+                    imported_package_ids: vec![20],
+                    shader_map_hashes: Vec::new(),
+                },
+            ],
+            redirect_names: Vec::new(),
+            localized_packages: Vec::new(),
+            package_redirects: Vec::new(),
+            soft_package_references_present: false,
+            soft_package_ids: Vec::new(),
+            soft_package_indices: Vec::new(),
+            trailing_bytes: 0,
+            warnings: Vec::new(),
+        };
+        let paths = BTreeMap::from([
+            (10, "Content/A.uasset".to_string()),
+            (20, "Content/B.uasset".to_string()),
+        ]);
+
+        let extracted = extract_unreal_iostore_file_dependency_evidence(&header, &paths);
+        assert_eq!(extracted.file_evidence.len(), 2);
+        assert_eq!(extracted.file_evidence[0].source_path, "Content/A.uasset");
+        assert_eq!(extracted.file_evidence[0].target_path, "Content/B.uasset");
+        assert_eq!(extracted.file_evidence[0].relation, ModelEdgeKind::DependsOn);
+        assert_eq!(extracted.file_evidence[0].evidence, "unreal_iostore_package_import");
+        assert_eq!(extracted.unresolved.len(), 2);
+        assert_eq!(
+            extracted.unresolved[0],
+            UnrealUnresolvedPackageDependency {
+                source_package_id: 10,
+                target_package_id: 30,
+                status: UnrealPackagePathStatus::MissingTargetPath,
+            },
+        );
+        assert_eq!(
+            extracted.unresolved[1],
+            UnrealUnresolvedPackageDependency {
+                source_package_id: 30,
+                target_package_id: 20,
+                status: UnrealPackagePathStatus::MissingSourcePath,
+            },
         );
     }
 
