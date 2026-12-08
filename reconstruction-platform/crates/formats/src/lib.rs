@@ -28,6 +28,9 @@ pub use unity_meta::{parse_unity_meta_guid, UnityMetaError, UnityMetaGuid};
 mod unity_payload;
 pub use unity_payload::{read_unity_object_decoded_data, scan_unity_object_references, UnityObjectBinaryProperty, UnityObjectDecodedData, UnityObjectProperty, UnityObjectReference, UnityObjectReferenceScan, UnityPayloadError, UnityReferenceScan, UnityScalarValue};
 
+mod usmap;
+pub use usmap::{inspect_unreal_usmap, UnrealUsmapEnum, UnrealUsmapProperty, UnrealUsmapPropertyType, UnrealUsmapReport, UnrealUsmapSchema};
+
 mod unity_texture;
 pub use unity_texture::{decode_unity_texture_rgba8, UnityTextureError};
 
