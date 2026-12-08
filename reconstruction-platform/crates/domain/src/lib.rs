@@ -353,7 +353,7 @@ pub struct ModelProvenance {
     pub decoder_version: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelNode {
     pub id: ModelNodeId,
     pub kind: ModelNodeKind,
@@ -364,7 +364,7 @@ pub struct ModelNode {
     pub provenance: Vec<ModelProvenance>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelEdge {
     pub from: ModelNodeId,
     pub to: ModelNodeId,
@@ -374,7 +374,7 @@ pub struct ModelEdge {
 }
 
 /// Canonical intermediate representation shared by all engine and file-format adapters.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedGameModel {
     pub schema_version: u32,
     pub game_id: Option<GameId>,
