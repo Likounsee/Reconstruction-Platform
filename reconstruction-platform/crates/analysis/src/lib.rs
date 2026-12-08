@@ -2317,7 +2317,6 @@ mod tests {
 
 
     #[test]
-    #[test]
     fn unity_external_resolution_prefers_unique_meta_guid_and_rejects_duplicate_guids() {
         let paths = BTreeMap::from([
             ("assets/material.mat".to_string(), vec!["Assets/Material.mat".to_string()]),
@@ -2359,6 +2358,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn normalized_inventory_model_is_engine_neutral_and_preserves_directory_containment() {
         let report = inventory(vec![
             entry("Content/Scenes/level.scene", FileKind::Asset),
