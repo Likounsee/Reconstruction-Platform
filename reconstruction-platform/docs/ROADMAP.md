@@ -11,6 +11,8 @@
 - [x] Alimenter le modèle normalisé depuis l'inventaire commun : fichiers, répertoires, containment, type, signature, taille, empreinte et provenance du scanner.
 - [x] Relier explicitement les fichiers et dossiers de premier niveau à une racine d'installation dans le graphe, avec couverture de test dédiée.
 - [ ] Connecter progressivement les adaptateurs de formats au modèle normalisé sans exposer de types propres à un moteur dans le domaine.
+- [x] Ajouter un résolveur générique de dépendances fichier-à-fichier : résolution exacte et unique, relations DependsOn/References/Uses, preuves conservées, diagnostics explicites pour cibles absentes, chemins invalides et identités ambiguës.
+- [ ] Alimenter le résolveur avec des preuves extraites par les adaptateurs (glTF, Godot, Unity, Unreal et formats additionnels), sans déductions heuristiques non vérifiées.
 - [ ] Définir les règles de fidélité, les valeurs inconnues et les extensions versionnées sans perte des données sources.
 
 
