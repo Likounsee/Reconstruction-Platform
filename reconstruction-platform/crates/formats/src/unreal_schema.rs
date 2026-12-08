@@ -179,7 +179,7 @@ mod tests {
     use super::*;
     use crate::{inspect_unreal_jmap_object, inspect_unreal_usmap};
     fn usmap_fixture() -> UnrealUsmapReport {
-        let mut p = Vec::new(); p.extend_from_slice(&2_u32.to_le_bytes());
+        let mut p = Vec::new(); p.extend_from_slice(&3_u32.to_le_bytes());
         for n in ["Actor","Health","IntProperty"] { p.push(n.len() as u8); p.extend_from_slice(n.as_bytes()); }
         p.extend_from_slice(&0_u32.to_le_bytes()); p.extend_from_slice(&1_u32.to_le_bytes());
         p.extend_from_slice(&0_i32.to_le_bytes()); p.extend_from_slice(&(-1_i32).to_le_bytes());
