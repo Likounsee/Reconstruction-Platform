@@ -3812,7 +3812,6 @@ fn reconcile_unity_scene_transform_hierarchy(
         let Some(&parent_index) = unique_owners.get(parent_key) else { continue };
         let Some(&child_index) = unique_owners.get(child_key) else { continue };
         let Some((child_file, child_id)) = transform_identity(&game_objects[child_index]) else { continue };
-        let child_file = child_file.0;
         // Parent PPtrs are authoritative for this edge. If an export omitted
         // m_Children entirely, derive the reverse edge instead of losing a
         // uniquely resolved relationship.
