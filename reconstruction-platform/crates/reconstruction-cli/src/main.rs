@@ -3637,7 +3637,7 @@ fn prune_unity_removed_transform_links(
     removed_transforms: &std::collections::BTreeSet<(String, i64)>,
 ) -> serde_json::Value {
     let key = |file_path: &str, path_id: i64| {
-        (file_path.replace('\\\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
+        (file_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase(), path_id)
     };
     let mut removed_child_edges = 0usize;
     let mut cleared_parent_edges = 0usize;
