@@ -31,6 +31,9 @@ pub use unity_payload::{read_unity_object_decoded_data, scan_unity_object_refere
 mod usmap;
 pub use usmap::{inspect_unreal_usmap, UnrealUsmapEnum, UnrealUsmapProperty, UnrealUsmapPropertyType, UnrealUsmapReport, UnrealUsmapSchema};
 
+mod jmap;
+pub use jmap::{inspect_unreal_jmap_object, UnrealJmapEnum, UnrealJmapProperty, UnrealJmapPropertyType, UnrealJmapReport, UnrealJmapSchema};
+
 mod unity_texture;
 pub use unity_texture::{decode_unity_texture_rgba8, UnityTextureError};
 
