@@ -1642,6 +1642,8 @@ pub struct DependencyResolution {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyResolutionReport {
+    /// Number of evidence records whose source and target resolved uniquely.
+    /// This includes records matching an edge that was already present.
     pub resolved: usize,
     pub unresolved: Vec<DependencyResolution>,
 }
@@ -1687,12 +1689,12 @@ pub fn resolve_file_dependencies(
     model: &mut NormalizedGameModel,
     evidence: &[FileDependencyEvidence],
 ) -> DependencyResolutionReport {
-    let mut paths = BTreeMap::<String, Vec<ModelNodeId>>::new();
+    let mut paths = BTreeMap::<String, BTreeSet<ModelNodeId>>::new();
     for node in &model.nodes {
         for provenance in &node.provenance {
             if let Some(path) = provenance.source_path.as_ref() {
                 paths.entry(path.as_str().replace('\\', "/"))
-                    .or_default().push(node.id.clone());
+                    .or_default().insert(node.id.clone());
             }
         }
     }
@@ -1732,8 +1734,10 @@ pub fn resolve_file_dependencies(
             report.unresolved.push(DependencyResolution { evidence: item.clone(), status });
             continue;
         }
-        let from = source_ids.unwrap()[0].clone();
-        let to = target_ids.unwrap()[0].clone();
+        let (Some(source_ids), Some(target_ids)) = (source_ids, target_ids) else { continue };
+        let (Some(from), Some(to)) = (source_ids.iter().next(), target_ids.iter().next()) else { continue };
+        let from = from.clone();
+        let to = to.clone();
         if existing.insert((from.clone(), item.relation, to.clone())) {
             model.edges.push(ModelEdge {
                 from,
