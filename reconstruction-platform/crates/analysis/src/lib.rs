@@ -1537,6 +1537,18 @@ pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> Normaliz
         });
     }
 
+    // Every installation has an explicit root node. This keeps top-level files and
+    // directories connected instead of leaving them as unrelated graph roots.
+    model.nodes.push(ModelNode {
+        id: ModelNodeId::new("directory:.").expect("static root id is valid"),
+        kind: ModelNodeKind::Other,
+        name: None,
+        properties: BTreeMap::from([
+            ("node_role".into(), serde_json::json!("installation_root")),
+        ]),
+        provenance: Vec::new(),
+    });
+
     for directory in &directories {
         model.nodes.push(ModelNode {
             id: ModelNodeId::new(format!("directory:{directory}"))
@@ -1546,6 +1558,17 @@ pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> Normaliz
             properties: BTreeMap::from([("node_role".into(), serde_json::json!("directory"))]),
             provenance: Vec::new(),
         });
+    }
+
+    for directory in &directories {
+        if !directory.contains('/') {
+            model.edges.push(ModelEdge {
+                from: ModelNodeId::new("directory:.").unwrap(),
+                to: ModelNodeId::new(format!("directory:{directory}")).unwrap(),
+                kind: ModelEdgeKind::Contains,
+                properties: BTreeMap::new(),
+            });
+        }
     }
 
     for directory in &directories {
@@ -1561,13 +1584,17 @@ pub fn build_normalized_inventory_model(inventory: &InventoryReport) -> Normaliz
     }
 
     for path in &indexed_paths {
-        let Some((parent, _)) = path.rsplit_once('/') else { continue };
-        if !directories.contains(parent) {
+        let file_id = ModelNodeId::new(format!("file:{path}")).unwrap();
+        let parent_id = path.rsplit_once('/')
+            .map(|(parent, _)| format!("directory:{parent}"))
+            .unwrap_or_else(|| "directory:.".to_string());
+        if parent_id != "directory:." && !directories.contains(
+            path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("")
+        ) {
             continue;
         }
-        let file_id = ModelNodeId::new(format!("file:{path}")).unwrap();
         model.edges.push(ModelEdge {
-            from: ModelNodeId::new(format!("directory:{parent}")).unwrap(),
+            from: ModelNodeId::new(parent_id).unwrap(),
             to: file_id,
             kind: ModelEdgeKind::Contains,
             properties: BTreeMap::new(),
@@ -2081,7 +2108,7 @@ mod tests {
         ]);
         let model = build_normalized_inventory_model(&report);
 
-        assert_eq!(model.nodes.len(), 7);
+        assert_eq!(model.nodes.len(), 8);
         assert!(model.validate().is_valid());
         assert!(model.nodes.iter().any(|node| {
             node.id.as_str() == "file:Content/Scripts/player.lua"
@@ -2097,6 +2124,28 @@ mod tests {
             edge.from.as_str() == "directory:bin"
                 && edge.to.as_str() == "file:bin/game.exe"
         }));
+        assert!(model.edges.iter().any(|edge| {
+            edge.from.as_str() == "directory:."
+                && edge.to.as_str() == "directory:Content"
+                && edge.kind == ModelEdgeKind::Contains
+        }));
+    }
+
+    #[test]
+    fn normalized_inventory_model_connects_top_level_files_to_installation_root() {
+        let report = inventory(vec![
+            entry("game.exe", FileKind::Executable),
+            entry("readme.txt", FileKind::Unknown),
+        ]);
+        let model = build_normalized_inventory_model(&report);
+
+        assert_eq!(model.nodes.len(), 3);
+        assert_eq!(model.edges.len(), 2);
+        assert!(model.edges.iter().all(|edge| {
+            edge.from.as_str() == "directory:."
+                && edge.kind == ModelEdgeKind::Contains
+        }));
+        assert!(model.validate().is_valid());
     }
 
     #[test]
@@ -2107,7 +2156,7 @@ mod tests {
         ]));
 
         assert!(report.engines.is_empty());
-        assert_eq!(report.normalized_model.nodes.len(), 4);
+        assert_eq!(report.normalized_model.nodes.len(), 5);
         assert!(report.normalized_model.validate().is_valid());
     }
 
@@ -2119,7 +2168,7 @@ mod tests {
         ]);
         let model = build_normalized_inventory_model(&report);
 
-        assert_eq!(model.nodes.len(), 2);
+        assert_eq!(model.nodes.len(), 3);
         assert!(model.nodes.iter().all(|node| !node.id.as_str().contains("outside")));
         assert!(model.validate().is_valid());
     }
