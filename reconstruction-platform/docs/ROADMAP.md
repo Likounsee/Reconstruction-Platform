@@ -74,7 +74,7 @@
 - [x] Inventaire initial avec empreintes SHA-256, parcours streaming, limites de profondeur/nombre de fichiers et signalement des erreurs.
 - [x] Inspection et extraction bornées des Godot PCK v2-v4 non chiffrés avec vérification MD5.
 - [x] Inspection et extraction UnityFS non chiffrés (blocs bruts, LZMA, LZ4/LZ4HC) avec validation des chemins et limites de ressources.
-- [ ] Snapshot différentiel et détection fiable des changements entre analyses.
+- [x] Deterministic inventory snapshot comparison: report added, removed, modified, and unchanged files from two SHA-256 inventories; preserve scan warnings and mark partial comparisons incomplete.
 - [ ] Éligibilité DRM/anti-cheat explicite et documentée, sans contournement.
 - [ ] Extracteurs BSA, BA2, Unreal PAK et VPK.
 - [x] Inspection bornée des headers Unity SerializedFile classiques v9-v21 et modernes v22+, avec lecture du préfixe metadata.
