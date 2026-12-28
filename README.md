@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/RemakeRS.logo.png" alt="RemakeRS Logo" width="250">
+  <img src="assets/Remake%20rs.logo.png" alt="RemakeRS Logo" width="250">
 </p>
 
 **A Rust-based toolkit for understanding, analyzing, and preparing PC games for modern reconstruction.**
