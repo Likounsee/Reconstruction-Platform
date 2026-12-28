@@ -54,7 +54,8 @@ enum Command {
         /// Maximum decompilation time for each function.
         #[arg(long, default_value_t = 60)]
         function_timeout_seconds: u32,
-    },\n    /// Disassemble x86/x86-64 functions from a PE, ELF or Mach-O executable.
+    },
+    /// Disassemble x86/x86-64 functions from a PE, ELF or Mach-O executable.
     DisassembleBinary {
         #[arg(long)]
         path: PathBuf,
