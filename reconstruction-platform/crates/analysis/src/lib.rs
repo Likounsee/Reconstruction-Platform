@@ -2881,6 +2881,39 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_gta_iv_and_rockstar_rpf_as_rage_engine_evidence() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("GTAIV.exe", FileKind::Executable),
+            entry("common.rpf", FileKind::Archive),
+            InventoryEntry {
+                relative_path: "pc/models/world.rpf".into(),
+                size_bytes: 4096,
+                sha256: "1".repeat(64),
+                kind: FileKind::Archive,
+                signature: FileSignature::RageRpf,
+            },
+        ]));
+
+        assert_eq!(report.engines.len(), 1);
+        assert_eq!(report.engines[0].family, EngineFamily::Rage);
+        assert!(report.engines[0].confidence >= 85);
+        assert!(report.engines[0].evidence.iter().any(|item| item.reason.contains("GTA") || item.reason.contains("RAGE")));
+        assert!(report.components.iter().any(|item| {
+            item.family == EngineFamily::Rage
+                && item.component == EngineComponentKind::RageRpfArchive
+        }));
+    }
+
+    #[test]
+    fn does_not_claim_rage_from_an_rpf_extension_without_binary_signature_or_game_marker() {
+        let report = analyze_inventory(&inventory(vec![
+            entry("mods/unrelated.rpf", FileKind::Archive),
+        ]));
+        assert!(report.engines.is_empty());
+        assert!(!report.components.iter().any(|item| item.family == EngineFamily::Rage));
+    }
+
+    #[test]
     fn recognizes_unity_from_runtime_markers() {
         let report = analyze_inventory(&inventory(vec![
             entry("Game/UnityPlayer.dll", FileKind::Executable),
