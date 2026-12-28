@@ -40,6 +40,7 @@ The core must remain engine-agnostic. GTA IV is the first research target, not t
 - A Ghidra bridge for headless decompilation and JSON export.
 - Ghidra export analysis: function indexing, approximate direct-call graph inference, lexical subsystem hints, and pseudocode quality indicators.
 - Automated tests and GitHub Actions workflows.
+- Deterministic inventory snapshot comparison with added/removed/modified file reporting and incomplete-scan warnings.
 
 ### Work in progress
 
