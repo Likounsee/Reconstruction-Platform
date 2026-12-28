@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn detects_rockstar_rpf7_signature_independently_of_extension() {
-        assert_eq!(detect_signature(b"RPF7\\0\\0\\0\\0"), FileSignature::RageRpf);
+        assert_eq!(detect_signature(b"RPF7"), FileSignature::RageRpf);
         assert_eq!(detect_signature(b"not an rpf archive"), FileSignature::Unknown);
         assert_eq!(classify(Path::new("data/common.rpf")), FileKind::Archive);
     }
