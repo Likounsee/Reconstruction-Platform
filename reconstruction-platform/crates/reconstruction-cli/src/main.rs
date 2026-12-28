@@ -55,6 +55,30 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         function_timeout_seconds: u32,
     },
+    /// Scan a complete game installation, inspect every discovered executable, and decompile each supported binary with local Ghidra.
+    DecompileInstallation {
+        /// Root directory of the game installation.
+        #[arg(long)]
+        path: PathBuf,
+        /// Path to Ghidra analyzeHeadless / analyzeHeadless.bat.
+        #[arg(long)]
+        ghidra: PathBuf,
+        /// New output directory; must not already exist.
+        #[arg(long)]
+        output: PathBuf,
+        /// Maximum Ghidra runtime for each binary.
+        #[arg(long, default_value_t = 3600)]
+        timeout_seconds: u64,
+        /// Maximum decompilation time for each function.
+        #[arg(long, default_value_t = 60)]
+        function_timeout_seconds: u32,
+        /// Maximum number of files to inventory.
+        #[arg(long, default_value_t = 1_000_000)]
+        max_files: usize,
+        /// Maximum directory depth.
+        #[arg(long, default_value_t = 64)]
+        max_depth: usize,
+    },
     /// Build a local function index, inferred call graph and reconstruction quality report from a Ghidra JSON export.
     AnalyzeGhidraExport {
         /// Local Ghidra JSON export; the file is read but never modified or uploaded.
@@ -360,6 +384,136 @@ fn inspect_installation_binaries(inventory: &InventoryReport) -> Vec<BinaryInspe
     }
 
     results
+}
+
+#[derive(serde::Serialize)]
+struct InstallationDecompilationItem {
+    relative_path: String,
+    pseudocode_file: Option<String>,
+    functions_decompiled: usize,
+    functions_failed: usize,
+    elapsed_ms: Option<u128>,
+    error: Option<String>,
+}
+
+fn decompile_installation(
+    root: &Path,
+    ghidra: &Path,
+    output: &Path,
+    timeout_seconds: u64,
+    function_timeout_seconds: u32,
+    max_files: usize,
+    max_depth: usize,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    if output.exists() {
+        return Err(format!("output directory already exists: {}", output.display()).into());
+    }
+    if !ghidra.is_file() {
+        return Err(format!("Ghidra headless executable does not exist: {}", ghidra.display()).into());
+    }
+
+    let inventory = scan_installation(root, &ScanOptions { max_files, max_depth })?;
+    let analysis = analyze_installation(&inventory);
+    let binary_inspections = inspect_installation_binaries(&inventory);
+    let binaries = inventory.entries.iter()
+        .filter(|entry| matches!(entry.signature, FileSignature::Pe | FileSignature::Elf | FileSignature::MachO))
+        .collect::<Vec<_>>();
+
+    fs::create_dir_all(output)?;
+    let decompiled_dir = output.join("decompiled");
+    let project_dir = output.join("ghidra-projects");
+    fs::create_dir(&decompiled_dir)?;
+    fs::create_dir(&project_dir)?;
+
+    let mut items = Vec::new();
+    let mut total_bytes = 0_u64;
+    let mut skipped_by_count = 0_usize;
+    for (index, entry) in binaries.iter().enumerate() {
+        if index >= MAX_BINARIES_PER_INSTALLATION {
+            skipped_by_count = binaries.len().saturating_sub(index);
+            break;
+        }
+        if entry.size_bytes > MAX_BINARY_SIZE {
+            items.push(InstallationDecompilationItem {
+                relative_path: entry.relative_path.clone(), pseudocode_file: None,
+                functions_decompiled: 0, functions_failed: 0, elapsed_ms: None,
+                error: Some(format!("binary exceeds per-file limit ({MAX_BINARY_SIZE} bytes)")),
+            });
+            continue;
+        }
+        if total_bytes.saturating_add(entry.size_bytes) > MAX_TOTAL_BINARY_BYTES {
+            items.push(InstallationDecompilationItem {
+                relative_path: entry.relative_path.clone(), pseudocode_file: None,
+                functions_decompiled: 0, functions_failed: 0, elapsed_ms: None,
+                error: Some(format!("aggregate binary-analysis budget ({MAX_TOTAL_BINARY_BYTES} bytes) reached")),
+            });
+            skipped_by_count = binaries.len().saturating_sub(index + 1);
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(entry.size_bytes);
+        let binary_path = inventory.root.join(&entry.relative_path);
+        let stem = Path::new(&entry.relative_path).file_name()
+            .and_then(|name| name.to_str()).unwrap_or("binary");
+        let safe_stem = stem.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' { ch } else { '_' })
+            .take(80).collect::<String>();
+        let output_name = format!("{index:03}-{safe_stem}.json");
+        let pseudocode_path = decompiled_dir.join(&output_name);
+        let project_name = format!("remakers_{index:03}");
+        match decompile_with_ghidra(GhidraConfig {
+            binary: binary_path,
+            analyze_headless: ghidra.to_path_buf(),
+            project_dir: project_dir.clone(),
+            project_name,
+            output: pseudocode_path.clone(),
+            timeout_seconds,
+            function_timeout_seconds,
+        }) {
+            Ok(report) => items.push(InstallationDecompilationItem {
+                relative_path: entry.relative_path.clone(),
+                pseudocode_file: Some(format!("decompiled/{output_name}")),
+                functions_decompiled: report.functions_decompiled,
+                functions_failed: report.functions_failed,
+                elapsed_ms: Some(report.elapsed_ms),
+                error: None,
+            }),
+            Err(error) => items.push(InstallationDecompilationItem {
+                relative_path: entry.relative_path.clone(), pseudocode_file: None,
+                functions_decompiled: 0, functions_failed: 0, elapsed_ms: None,
+                error: Some(error.to_string()),
+            }),
+        }
+    }
+
+    let successful = items.iter().filter(|item| item.pseudocode_file.is_some()).count();
+    let report = serde_json::json!({
+        "schema_version": 1,
+        "root": inventory.root,
+        "engine_analysis": analysis,
+        "inventory": inventory,
+        "binary_inspections": binary_inspections,
+        "decompilation": {
+            "backend": "Ghidra headless",
+            "binary_count_discovered": binaries.len(),
+            "binary_count_attempted": items.len(),
+            "binary_count_succeeded": successful,
+            "binary_count_skipped_by_safety_caps": skipped_by_count,
+            "total_binary_bytes_submitted": total_bytes,
+            "items": items,
+            "output_directory": output,
+            "limitations": [
+                "Ghidra emits approximate C-like pseudocode, not the original source code.",
+                "Stripped symbols, optimized code, indirect calls and compiler transformations can prevent exact recovery.",
+                "Encrypted, packed, unsupported or malformed binaries may not decompile successfully.",
+                "Only executable files recognized as PE, ELF or Mach-O are submitted; game data archives are not source code."
+            ]
+        }
+    });
+    let report_path = output.join("report.json");
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&report_path)?;
+    serde_json::to_writer_pretty(&mut file, &report)?;
+    file.write_all(b"\\n")?;
+    file.flush()?;
+    Ok(report)
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::Error>> {
@@ -1575,6 +1729,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 timeout_seconds,
                 function_timeout_seconds,
             })?;
+            print_json(&report)?;
+        }
+        Command::DecompileInstallation { path, ghidra, output, timeout_seconds, function_timeout_seconds, max_files, max_depth } => {
+            let report = decompile_installation(
+                &path, &ghidra, &output, timeout_seconds, function_timeout_seconds, max_files, max_depth
+            )?;
             print_json(&report)?;
         }
         Command::AnalyzeGhidraExport { path } => {
