@@ -23,8 +23,9 @@
 
 ### Analyse binaire universelle
 - [x] Reconnaissance initiale du moteur Rockstar RAGE : signatures binaires RPF2/RPF3 (GTA IV), RPF7 (génération RAGE ultérieure) et IMG V3 GTA IV ; classification `.rpf`/`.img`, marqueurs d'exécutables et tests anti-faux-positifs.
-- [x] Inspection en lecture seule des en-têtes IMG V3 et RPF2/RPF3 : validation des tailles, offsets, nombres d'entrées et limites de fichier ; signalement des marqueurs de chiffrement RPF sans déchiffrement ; tests sur archives synthétiques.
-- [ ] Décoder les entrées TOC et noms IMG V3/RPF2/RPF3, reconstruire l'arborescence et extraire uniquement les ressources prises en charge. RPF7 reste détecté mais hors du parseur GTA IV.
+- [x] Inspection en lecture seule des en-têtes IMG V3 et RPF2/RPF3 : validation des tailles, offsets, nombres d'entrées et limites de fichier ; signalement des marqueurs de chiffrement RPF sans déchiffrement.
+- [x] Décodage des descripteurs et noms de fichiers IMG V3 non chiffrés ; extraction CLI des fichiers ordinaires non-RSC vers un nouveau dossier, avec validation des chemins, plages et budgets de sortie.
+- [ ] Décoder les ressources RSC et les tables TOC RPF2/RPF3, reconstruire leur arborescence et extraire les ressources prises en charge. RPF7 reste détecté mais hors du parseur GTA IV.
 - [x] Crate dédiée d'inspection statique PE/ELF/Mach-O via un parseur Rust maintenu, sans chargement ni exécution des binaires.
 - [x] Validation structurelle du format, architecture CPU, 32/64 bits, endianness et inventaire borné des sections/symboles.
 - [x] Premières signatures probantes pour moteurs, runtimes, APIs graphiques, audio et physique, avec offsets et niveaux de confiance indicatifs.
