@@ -511,7 +511,7 @@ fn decompile_installation(
     let report_path = output.join("report.json");
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&report_path)?;
     serde_json::to_writer_pretty(&mut file, &report)?;
-    file.write_all(b"\\n")?;
+    file.write_all(b"\n")?;
     file.flush()?;
     Ok(report)
 }
