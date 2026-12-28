@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+reconstruction-domain = { path = "../domain" }
 reconstruction-scanner = { path = "../scanner" }
 reconstruction-formats = { path = "../formats" }
 

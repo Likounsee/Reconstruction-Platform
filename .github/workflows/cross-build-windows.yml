@@ -19,7 +19,7 @@ jobs:
         run: git config --global init.defaultObjectFormat sha256
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
+          ref: ${{ github.event_name == 'push' && 'main' || github.ref }}
       - uses: dtolnay/rust-toolchain@1.85.1
         with:
           components: rustfmt, clippy
@@ -39,7 +39,7 @@ jobs:
         run: git config --global init.defaultObjectFormat sha256
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
+          ref: ${{ github.event_name == 'push' && 'main' || github.ref }}
       - uses: dtolnay/rust-toolchain@1.85.1
         with:
           targets: x86_64-pc-windows-msvc
