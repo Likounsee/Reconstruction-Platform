@@ -17,6 +17,7 @@ reconstruction-binary-inspection = { path = "../binary-inspection" }
 reconstruction-disassembly = { path = "../disassembly" }
 reconstruction-gta4-profile = { path = "../gta4-profile" }
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 reconstruction-ghidra-bridge = { path = "../ghidra-bridge" }
 reconstruction-ghidra-analysis = { path = "../ghidra-analysis" }
