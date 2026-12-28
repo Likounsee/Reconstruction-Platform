@@ -30,6 +30,25 @@ The general asset pipeline, behavioral inference, local AI assistance, target ru
 
 Run commands from this directory.
 
+### Inventory snapshots
+
+Capture two inventories at different points in time, then compare them without
+re-reading or modifying the original game files:
+
+```bash
+cargo run -p reconstruction-cli -- scan --path "/path/to/game" > before.json
+# Run this again after the game has been updated or changed.
+cargo run -p reconstruction-cli -- scan --path "/path/to/game" > after.json
+cargo run -p reconstruction-cli --bin remakers-snapshot -- --before before.json --after after.json --output changes.json
+```
+
+The comparison report lists added, removed, modified, and unchanged files using
+their relative paths, SHA-256 digests, sizes, detected signatures, and file kinds.
+It preserves scan warnings and sets `complete` to false if either inventory
+contains warnings. Reports are deterministic and the output path must not already
+exist. A moved file is represented as one removal and one addition; no rename is
+guessed.
+
 ### Discovery and general analysis
 
 - `cargo run -p reconstruction-cli -- discover` — best-effort discovery of local Steam, Epic, and selected GOG installations.
