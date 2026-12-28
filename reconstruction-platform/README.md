@@ -32,7 +32,7 @@ Run commands from this directory.
 
 ### Rockstar RAGE / GTA IV detection
 
-The scanner recognizes the binary `RPF7` signature independently of file extensions and classifies `.rpf` files as archives. Installation analysis uses GTA IV/RAGE executable names and validated RPF7 signatures as evidence for the shared `Rage` engine family. An `.rpf` filename by itself is deliberately insufficient. This is identification only: RPF7 directory parsing and resource extraction are separate implementation steps.
+The scanner recognizes Rockstar RPF2, RPF3 and RPF7 binary signatures independently of file extensions and classifies `.rpf` files as archives. RPF2/RPF3 are the relevant GTA IV archive generations; RPF7 is a later RAGE archive generation and is not treated as GTA IV-specific evidence. Installation analysis uses GTA IV/RAGE executable names and validated RPF signatures as evidence for the shared `Rage` engine family. An `.rpf` filename by itself is deliberately insufficient. This is identification only: archive table-of-contents parsing and resource extraction are separate implementation steps.
 
 ### Inventory snapshots
 
