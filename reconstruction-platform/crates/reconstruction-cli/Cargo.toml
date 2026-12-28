@@ -20,3 +20,4 @@ serde.workspace = true
 serde_json.workspace = true
 [lints]
 workspace = true
+reconstruction-ghidra-bridge = { path = "../ghidra-bridge" }

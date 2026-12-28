@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BINARY_SIZE};
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_gta4_profile::identify_gta4_executable;
+use reconstruction_ghidra_bridge::{decompile_with_ghidra, GhidraConfig};
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, read_unreal_zen_export_payload, read_unreal_zen_cell_export_payload, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
@@ -26,7 +27,34 @@ enum Command {
         #[arg(long)]
         path: PathBuf,
     },
-    /// Identify a known GTA IV executable build and emit a read-only PE inspection report.\n    IdentifyGta4 {\n        #[arg(long)]\n        path: PathBuf,\n    },\n    /// Disassemble x86/x86-64 functions from a PE, ELF or Mach-O executable.
+    /// Identify a known GTA IV executable build and emit a read-only PE inspection report.
+    IdentifyGta4 {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Decompile functions through a locally installed Ghidra headless analyzer.
+    DecompileGhidra {
+        #[arg(long)]
+        path: PathBuf,
+        /// Path to analyzeHeadless, analyzeHeadless.bat, or its platform executable.
+        #[arg(long)]
+        ghidra: PathBuf,
+        /// Ghidra project directory used for the analysis.
+        #[arg(long)]
+        project_dir: PathBuf,
+        /// New JSON output file; existing files are never overwritten.
+        #[arg(long)]
+        output: PathBuf,
+        /// Ghidra project name.
+        #[arg(long, default_value = "reconstruction")]
+        project_name: String,
+        /// Maximum total Ghidra process duration.
+        #[arg(long, default_value_t = 3600)]
+        timeout_seconds: u64,
+        /// Maximum decompilation time for each function.
+        #[arg(long, default_value_t = 60)]
+        function_timeout_seconds: u32,
+    },\n    /// Disassemble x86/x86-64 functions from a PE, ELF or Mach-O executable.
     DisassembleBinary {
         #[arg(long)]
         path: PathBuf,
@@ -1513,7 +1541,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let inspection = inspect_binary(path)?;
             print_json(&inspection)?;
         }
-        Command::IdentifyGta4 { path } => {\n            let report = identify_gta4_executable(path)?;\n            print_json(&report)?;\n        }\n        Command::DisassembleBinary { path, dwarf_companion, dwarf_supplementary, max_instructions } => {
+        Command::IdentifyGta4 { path } => {
+            let report = identify_gta4_executable(path)?;
+            print_json(&report)?;
+        }
+        Command::DecompileGhidra { path, ghidra, project_dir, output, project_name, timeout_seconds, function_timeout_seconds } => {
+            let report = decompile_with_ghidra(GhidraConfig {
+                binary: path,
+                analyze_headless: ghidra,
+                project_dir,
+                project_name,
+                output,
+                timeout_seconds,
+                function_timeout_seconds,
+            })?;
+            print_json(&report)?;
+        }\n        Command::DisassembleBinary { path, dwarf_companion, dwarf_supplementary, max_instructions } => {
             let report = disassemble_binary_with_dwarf_files(
                 path,
                 dwarf_companion.as_deref(),

@@ -80,3 +80,7 @@ references when their targets are present. The graph also records `PrefabInstanc
 external shared TypeTrees, complete SerializeReference registry decoding,
 all component schemas, resource conversion, gameplay reconstruction, and
 playable game output remain future work. This is still a partial parser, not full Unity asset compatibility.
+
+## Décompilation avec Ghidra
+
+- `cargo run -p reconstruction-cli -- decompile-ghidra --path "./GTAIV.exe" --ghidra "C:/ghidra/support/analyzeHeadless.bat" --project-dir "./ghidra-project" --output "./analysis/gtaiv-decompiled.json"` : lance Ghidra en mode headless, décompile les fonctions et exporte les pseudocodes C et leurs métadonnées en JSON. Ghidra doit être installé localement. Le pseudocode n'est pas le code source original.

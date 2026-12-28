@@ -27,7 +27,7 @@ jobs:
         with:
           workspaces: reconstruction-platform
       - working-directory: reconstruction-platform
-        run: cargo fmt --all
+        run: cargo fmt --all -- --check
       - working-directory: reconstruction-platform
         run: cargo test --workspace
 

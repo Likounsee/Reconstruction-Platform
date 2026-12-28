@@ -1,0 +1,242 @@
+use serde::Serialize;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use thiserror::Error;
+
+const GHIDRA_SCRIPT: &str = include_str!("../scripts/ExportDecompiled.java");
+
+#[derive(Debug, Clone)]
+pub struct GhidraConfig {
+    pub binary: PathBuf,
+    pub analyze_headless: PathBuf,
+    pub project_dir: PathBuf,
+    pub project_name: String,
+    pub output: PathBuf,
+    pub timeout_seconds: u64,
+    pub function_timeout_seconds: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DecompilationRunReport {
+    pub binary: String,
+    pub output: String,
+    pub project_name: String,
+    pub functions_decompiled: usize,
+    pub functions_failed: usize,
+    pub output_bytes: u64,
+    pub process_exit_code: i32,
+    pub elapsed_ms: u128,
+    pub engine: &'static str,
+    pub note: &'static str,
+}
+
+#[derive(Debug, Error)]
+pub enum GhidraBridgeError {
+    #[error("input binary does not exist: {0}")]
+    MissingBinary(PathBuf),
+    #[error("Ghidra headless executable does not exist: {0}")]
+    MissingGhidra(PathBuf),
+    #[error("output already exists; choose a new output path: {0}")]
+    OutputExists(PathBuf),
+    #[error("invalid Ghidra project name; use ASCII letters, digits, '-' or '_'")]
+    InvalidProjectName,
+    #[error("timeout values must be between 1 and 86400 seconds")]
+    InvalidTimeout,
+    #[error("failed to prepare Ghidra script: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Ghidra process timed out after {0} seconds")]
+    TimedOut(u64),
+    #[error("Ghidra exited with status {0}; inspect its console output")]
+    ProcessFailed(i32),
+    #[error("Ghidra did not create the requested JSON report: {0}")]
+    MissingReport(PathBuf),
+    #[error("Ghidra report is not valid JSON: {0}")]
+    InvalidReport(#[from] serde_json::Error),
+}
+
+pub fn decompile_with_ghidra(config: GhidraConfig) -> Result<DecompilationRunReport, GhidraBridgeError> {
+    validate_config(&config)?;
+    if !config.binary.is_file() {
+        return Err(GhidraBridgeError::MissingBinary(config.binary));
+    }
+    if !config.analyze_headless.is_file() {
+        return Err(GhidraBridgeError::MissingGhidra(config.analyze_headless));
+    }
+    if config.output.exists() {
+        return Err(GhidraBridgeError::OutputExists(config.output));
+    }
+
+    fs::create_dir_all(&config.project_dir)?;
+    if let Some(parent) = config.output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let script_dir = config.project_dir.join(format!(".reconstruction-ghidra-{}", std::process::id()));
+    fs::create_dir_all(&script_dir)?;
+    let script_path = script_dir.join("ExportDecompiled.java");
+    fs::write(&script_path, GHIDRA_SCRIPT)?;
+
+    let mut args = vec![
+        config.project_dir.to_string_lossy().into_owned(),
+        config.project_name.clone(),
+        "-import".to_owned(),
+        config.binary.to_string_lossy().into_owned(),
+        "-scriptPath".to_owned(),
+        script_dir.to_string_lossy().into_owned(),
+        "-postScript".to_owned(),
+        "ExportDecompiled.java".to_owned(),
+        config.output.to_string_lossy().into_owned(),
+        config.function_timeout_seconds.to_string(),
+    ];
+
+    let started = Instant::now();
+    let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir)?;
+    let status = wait_with_timeout(&mut child, config.timeout_seconds)?;
+    let _ = fs::remove_dir_all(&script_dir);
+    args.clear();
+
+    if !status.success() {
+        return Err(GhidraBridgeError::ProcessFailed(status.code().unwrap_or(-1)));
+    }
+    if !config.output.is_file() {
+        return Err(GhidraBridgeError::MissingReport(config.output));
+    }
+
+    let bytes = fs::read(&config.output)?;
+    let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let functions = report.get("functions").and_then(|v| v.as_array()).map_or(0, Vec::len);
+    let failed = report.get("failed_functions").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+
+    Ok(DecompilationRunReport {
+        binary: config.binary.to_string_lossy().into_owned(),
+        output: config.output.to_string_lossy().into_owned(),
+        project_name: config.project_name,
+        functions_decompiled: functions.saturating_sub(failed),
+        functions_failed: failed,
+        output_bytes: bytes.len() as u64,
+        process_exit_code: status.code().unwrap_or(0),
+        elapsed_ms: started.elapsed().as_millis(),
+        engine: "Ghidra Decompiler",
+        note: "Pseudocode is an approximation, not the original source code. The input binary is imported for analysis and is not patched.",
+    })
+}
+
+fn validate_config(config: &GhidraConfig) -> Result<(), GhidraBridgeError> {
+    if config.project_name.is_empty()
+        || !config.project_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(GhidraBridgeError::InvalidProjectName);
+    }
+    if !(1..=86_400).contains(&config.timeout_seconds)
+        || !(1..=86_400).contains(&config.function_timeout_seconds)
+    {
+        return Err(GhidraBridgeError::InvalidTimeout);
+    }
+    Ok(())
+}
+
+fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result<Child, std::io::Error> {
+    let is_batch = executable.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
+    });
+
+    #[cfg(windows)]
+    if is_batch {
+        // Use a generated PowerShell wrapper rather than concatenating user paths
+        // into a cmd.exe command string. Single-quoted PowerShell literals are escaped.
+        let wrapper = script_dir.join("run-ghidra.ps1");
+        let mut source = format!("& {}\n", ps_quote(&executable.to_string_lossy()));
+        for arg in args {
+            source.push_str(&format!(" {}\n", ps_quote(arg)));
+        }
+        source.push_str("exit $LASTEXITCODE\n");
+        fs::write(&wrapper, source)?;
+        return Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(wrapper)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .stdin(Stdio::null())
+            .spawn();
+    }
+
+    #[cfg(not(windows))]
+    let _ = (is_batch, script_dir);
+
+    Command::new(executable)
+        .args(args)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .stdin(Stdio::null())
+        .spawn()
+}
+
+#[cfg(windows)]
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn wait_with_timeout(child: &mut Child, timeout_seconds: u64) -> Result<ExitStatus, GhidraBridgeError> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GhidraBridgeError::TimedOut(timeout_seconds));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> GhidraConfig {
+        GhidraConfig {
+            binary: "game.exe".into(),
+            analyze_headless: "analyzeHeadless".into(),
+            project_dir: "ghidra-project".into(),
+            project_name: "test_project-01".into(),
+            output: "decompilation.json".into(),
+            timeout_seconds: 3600,
+            function_timeout_seconds: 60,
+        }
+    }
+
+    #[test]
+    fn accepts_safe_project_names_and_bounded_timeouts() {
+        assert!(validate_config(&config()).is_ok());
+    }
+
+    #[test]
+    fn rejects_project_names_that_could_be_interpreted_as_paths() {
+        let mut cfg = config();
+        cfg.project_name = "../outside".into();
+        assert!(matches!(validate_config(&cfg), Err(GhidraBridgeError::InvalidProjectName)));
+    }
+
+    #[test]
+    fn rejects_zero_or_excessive_timeouts() {
+        let mut cfg = config();
+        cfg.timeout_seconds = 0;
+        assert!(matches!(validate_config(&cfg), Err(GhidraBridgeError::InvalidTimeout)));
+        cfg.timeout_seconds = 86_401;
+        assert!(matches!(validate_config(&cfg), Err(GhidraBridgeError::InvalidTimeout)));
+    }
+
+    #[test]
+    fn ghidra_script_emits_structured_function_metadata() {
+        assert!(GHIDRA_SCRIPT.contains("decompileFunction"));
+        assert!(GHIDRA_SCRIPT.contains("entry_point"));
+        assert!(GHIDRA_SCRIPT.contains("pseudocode"));
+    }
+}
