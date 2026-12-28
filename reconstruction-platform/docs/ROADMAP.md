@@ -22,6 +22,7 @@
 
 
 ### Analyse binaire universelle
+- [x] Reconnaissance initiale du moteur Rockstar RAGE : signature binaire RPF7, classification `.rpf`, marqueurs d'exécutables GTA IV/RAGE et tests anti-faux-positifs ; le parsing interne RPF7 reste à faire.
 - [x] Crate dédiée d'inspection statique PE/ELF/Mach-O via un parseur Rust maintenu, sans chargement ni exécution des binaires.
 - [x] Validation structurelle du format, architecture CPU, 32/64 bits, endianness et inventaire borné des sections/symboles.
 - [x] Premières signatures probantes pour moteurs, runtimes, APIs graphiques, audio et physique, avec offsets et niveaux de confiance indicatifs.
