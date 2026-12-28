@@ -423,7 +423,7 @@ mod tests {
         let cases: &[(&[u8], FileSignature)] = &[
             (b"UnityFS\0", FileSignature::UnityFs),
             (b"GDPC\0", FileSignature::GodotPck),
-            (b"RPF7", FileSignature::RageRpf),
+            (b"RPF7", FileSignature::RageRpf7),
             (&[0x34, 0x12, 0xAA, 0x55], FileSignature::ValveVpk),
             (b"BSA\0", FileSignature::BethesdaBsa),
             (b"BTDX", FileSignature::BethesdaBa2),
