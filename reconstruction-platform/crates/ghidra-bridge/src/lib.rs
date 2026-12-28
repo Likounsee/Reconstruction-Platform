@@ -160,22 +160,23 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
 
     #[cfg(windows)]
     if is_batch {
-        // Batch files must be invoked through cmd.exe. PowerShell's call operator
-        // does not provide reliable .bat semantics for nested CALL/launch scripts.
-        // Delayed expansion is disabled so exclamation marks in paths stay literal.
+        // Rust canonicalize() returns Win32 extended-length paths (\\?\...).
+        // cmd.exe cannot execute a batch file through that namespace, so strip
+        // the prefix only for the command-shell boundary.
         let wrapper = script_dir.join("run-ghidra.cmd");
         let mut source = String::from("@echo off\r\nsetlocal DisableDelayedExpansion\r\ncall ");
-        source.push_str(&cmd_batch_quote(&executable.to_string_lossy()));
+        source.push_str(&cmd_batch_quote(&cmd_compatible_path(&executable.to_string_lossy())));
         for arg in args {
             source.push(' ');
-            source.push_str(&cmd_batch_quote(arg));
+            source.push_str(&cmd_batch_quote(&cmd_compatible_path(arg)));
         }
         source.push_str("\r\nexit /b %ERRORLEVEL%\r\n");
         fs::write(&wrapper, source)?;
 
-        let command = format!("\"{}\"", wrapper.to_string_lossy());
+        let wrapper_path = cmd_compatible_path(&wrapper.to_string_lossy());
+        let command = format!("\"\"{}\"\"", wrapper_path);
         return Command::new("cmd.exe")
-            .args(["/d", "/c"])
+            .args(["/d", "/s", "/c"])
             .arg(command)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -192,6 +193,15 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
         .stderr(Stdio::inherit())
         .stdin(Stdio::null())
         .spawn()
+}
+
+#[cfg(windows)]
+fn cmd_compatible_path(value: &str) -> String {
+    if let Some(path) = value.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", path)
+    } else {
+        value.strip_prefix(r"\\?\").unwrap_or(value).to_owned()
+    }
 }
 
 #[cfg(windows)]
