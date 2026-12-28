@@ -81,6 +81,18 @@ external shared TypeTrees, complete SerializeReference registry decoding,
 all component schemas, resource conversion, gameplay reconstruction, and
 playable game output remain future work. This is still a partial parser, not full Unity asset compatibility.
 
+## Analyse locale d'un export Ghidra
+
+Après avoir exporté le JSON de Ghidra sur ton PC, construis un rapport de reconstruction sans copier le fichier dans le dépôt :
+
+```bash
+cargo run -p reconstruction-cli -- analyze-ghidra-export --path "./analysis/gtaiv-decompilation-fixed.json"
+```
+
+Cette étape indexe les fonctions, infère un graphe d'appels à partir des appels directs visibles dans les pseudocodes, regroupe les fonctions par sous-systèmes candidats (rendu, physique, audio, IA/navigation, animation, streaming/ressources, réseau et gameplay), et signale les pseudocodes vides/courts, les marqueurs `halt_baddata` et les avertissements Ghidra. Le rapport classe les fonctions les plus appelées et les fonctions à réexaminer en priorité. Il ne modifie pas l'export source et ne téléverse aucun fichier.
+
+Les relations indirectes, les pointeurs de fonction et les appels que Ghidra n'a pas représentés restent inconnus. Les catégories sont des indices lexicaux, pas des conclusions sémantiques. Cette analyse prépare le travail de reconstruction ; elle ne convertit pas automatiquement le pseudocode en Rust.
+
 ## Décompilation avec Ghidra
 
 - `cargo run -p reconstruction-cli -- decompile-ghidra --path "./GTAIV.exe" --ghidra "C:/ghidra/support/analyzeHeadless.bat" --project-dir "./ghidra-project" --output "./analysis/gtaiv-decompiled.json"` : lance Ghidra en mode headless, décompile les fonctions et exporte les pseudocodes C et leurs métadonnées en JSON. Ghidra doit être installé localement. Le pseudocode n'est pas le code source original.
