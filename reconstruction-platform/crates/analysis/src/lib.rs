@@ -2899,6 +2899,13 @@ mod tests {
                 size_bytes: 4096,
                 sha256: "1".repeat(64),
                 kind: FileKind::Archive,
+                signature: FileSignature::RageRpf3,
+            },
+            InventoryEntry {
+                relative_path: "pc/models/cdimages/vehicles.img".into(),
+                size_bytes: 8192,
+                sha256: "2".repeat(64),
+                kind: FileKind::Archive,
                 signature: FileSignature::Gta4ImgV3,
             },
         ]));
@@ -2907,6 +2914,10 @@ mod tests {
         assert_eq!(report.engines[0].family, EngineFamily::Rage);
         assert!(report.engines[0].confidence >= 85);
         assert!(report.engines[0].evidence.iter().any(|item| item.reason.contains("GTA") || item.reason.contains("RAGE")));
+        assert!(report.components.iter().any(|item| {
+            item.family == EngineFamily::Rage
+                && item.component == EngineComponentKind::RageRpfArchive
+        }));
         assert!(report.components.iter().any(|item| {
             item.family == EngineFamily::Rage
                 && item.component == EngineComponentKind::RageImgArchive
