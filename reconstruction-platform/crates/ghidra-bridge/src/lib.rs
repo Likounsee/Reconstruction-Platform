@@ -160,18 +160,23 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
 
     #[cfg(windows)]
     if is_batch {
-        // Use a generated PowerShell wrapper rather than concatenating user paths
-        // into a cmd.exe command string. Single-quoted PowerShell literals are escaped.
-        let wrapper = script_dir.join("run-ghidra.ps1");
-        let mut source = format!("& {}", ps_quote(&executable.to_string_lossy()));
+        // Batch files must be invoked through cmd.exe. PowerShell's call operator
+        // does not provide reliable .bat semantics for nested CALL/launch scripts.
+        // Delayed expansion is disabled so exclamation marks in paths stay literal.
+        let wrapper = script_dir.join("run-ghidra.cmd");
+        let mut source = String::from("@echo off\r\nsetlocal DisableDelayedExpansion\r\ncall ");
+        source.push_str(&cmd_batch_quote(&executable.to_string_lossy()));
         for arg in args {
-            source.push_str(&format!(" {}", ps_quote(arg)));
+            source.push(' ');
+            source.push_str(&cmd_batch_quote(arg));
         }
-        source.push_str("\nexit $LASTEXITCODE\n");
+        source.push_str("\r\nexit /b %ERRORLEVEL%\r\n");
         fs::write(&wrapper, source)?;
-        return Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(wrapper)
+
+        let command = format!("\\"{}\\"", wrapper.to_string_lossy());
+        return Command::new("cmd.exe")
+            .args(["/d", "/s", "/c"])
+            .arg(command)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .stdin(Stdio::null())
@@ -190,8 +195,10 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
 }
 
 #[cfg(windows)]
-fn ps_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+fn cmd_batch_quote(value: &str) -> String {
+    // Percent signs are doubled because this text is written into a batch file.
+    // The surrounding quotes protect spaces and cmd metacharacters.
+    format!("\\"{}\\"", value.replace('%', "%%").replace('"', "\\""))
 }
 
 fn wait_with_timeout(child: &mut Child, timeout_seconds: u64) -> Result<ExitStatus, GhidraBridgeError> {
