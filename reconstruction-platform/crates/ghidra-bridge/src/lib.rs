@@ -173,7 +173,7 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
         source.push_str("\r\nexit /b %ERRORLEVEL%\r\n");
         fs::write(&wrapper, source)?;
 
-        let command = format!("\\"{}\\"", wrapper.to_string_lossy());
+        let command = format!("\\"\\"{}\\"\\"", wrapper.to_string_lossy());
         return Command::new("cmd.exe")
             .args(["/d", "/s", "/c"])
             .arg(command)
