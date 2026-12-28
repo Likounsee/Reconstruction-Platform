@@ -32,7 +32,18 @@ Run commands from this directory.
 
 ### Rockstar RAGE / GTA IV detection
 
-The scanner recognizes Rockstar RPF2/RPF3 (GTA IV family) and RPF7 signatures, plus the GTA IV IMG V3 magic, independently of file extensions. It classifies `.rpf` and `.img` files as archives. Installation analysis maps these signatures and known GTA/RAGE executable names into the shared `Rage` engine family, with separate RPF and IMG component evidence. An archive extension by itself is deliberately insufficient. This is identification only: archive table-of-contents parsing, filename recovery, and resource extraction are separate implementation steps.
+The scanner recognizes Rockstar RPF2/RPF3 (GTA IV family) and RPF7 signatures, plus the GTA IV IMG V3 magic, independently of file extensions. It classifies `.rpf` and `.img` files as archives. Installation analysis maps these signatures and known GTA/RAGE executable names into the shared `Rage` engine family, with separate RPF and IMG component evidence. An archive extension by itself is deliberately insufficient. The `inspect-rockstar-archive` command now validates the supported GTA IV IMG V3 and RPF2/RPF3 headers and TOC bounds, and reports encrypted TOCs without attempting decryption. RPF7 is recognized by the scanner but is deliberately not parsed by this GTA IV-focused inspector. Entry decoding, filename recovery, and payload extraction remain future work.
+
+### Rockstar archive inspection
+
+Inspect a local GTA IV-era archive without modifying it or extracting game data:
+
+```bash
+cargo run -p reconstruction-cli -- inspect-rockstar-archive --path "/path/to/game/pc/models/cdimages/vehicles.img"
+cargo run -p reconstruction-cli -- inspect-rockstar-archive --path "/path/to/game/pc/data/maps/props.rpf"
+```
+
+The report validates the IMG V3 or RPF2/RPF3 header, entry-array size, TOC offset, and file bounds. Encrypted TOCs are identified and left untouched. This is a structural header check, not yet a file listing or extractor.
 
 ### Inventory snapshots
 
