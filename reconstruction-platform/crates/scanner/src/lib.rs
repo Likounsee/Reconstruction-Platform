@@ -33,7 +33,7 @@ impl Default for ScanOptions {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileSignature {
-    UnityFs, GodotPck, ValveVpk, BethesdaBsa, BethesdaBa2, QuakePack, Wad,
+    UnityFs, GodotPck, RageRpf, ValveVpk, BethesdaBsa, BethesdaBa2, QuakePack, Wad,
     Zip, SevenZip, Rar, Gzip, Zstandard, Sqlite, Pe, Elf, MachO, JavaClass,
     WebAssembly, Png, Jpeg, Gif, Bmp, Tiff, Dds, Glb, Mp4, Flac, Fsb, Ogg, Riff,
     Unknown,
@@ -44,6 +44,8 @@ fn detect_signature(header: &[u8]) -> FileSignature {
         FileSignature::UnityFs
     } else if header.starts_with(b"GDPC") {
         FileSignature::GodotPck
+    } else if header.starts_with(b"RPF7") {
+        FileSignature::RageRpf
     } else if header.starts_with(&[0x34, 0x12, 0xAA, 0x55]) {
         FileSignature::ValveVpk
     } else if header.starts_with(b"BSA\0") {
@@ -161,7 +163,7 @@ fn classify(path: &Path) -> FileKind {
     let extension = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
     match extension.as_str() {
         "exe" | "dll" | "so" | "dylib" | "bin" => FileKind::Executable,
-        "zip" | "7z" | "rar" | "pak" | "pck" | "bundle" | "assets" | "arc" | "dat" | "wad" | "vpk" | "ba2" | "bsa" => FileKind::Archive,
+        "zip" | "7z" | "rar" | "pak" | "pck" | "rpf" | "bundle" | "assets" | "arc" | "dat" | "wad" | "vpk" | "ba2" | "bsa" => FileKind::Archive,
         "png" | "jpg" | "jpeg" | "dds" | "ktx" | "ktx2" | "tga" | "bmp" | "webp" | "fbx" | "obj" | "gltf" | "glb" | "mesh" | "wav" | "ogg" | "mp3" | "bank" | "wem" => FileKind::Asset,
         "lua" | "py" | "js" | "ts" | "cs" | "cpp" | "c" | "h" | "rs" | "nut" | "as" => FileKind::Script,
         "ini" | "cfg" | "conf" | "toml" | "json" | "xml" | "yaml" | "yml" | "vdf" => FileKind::Configuration,
@@ -415,6 +417,7 @@ mod tests {
         let cases: &[(&[u8], FileSignature)] = &[
             (b"UnityFS\0", FileSignature::UnityFs),
             (b"GDPC\0", FileSignature::GodotPck),
+            (b"RPF7", FileSignature::RageRpf),
             (&[0x34, 0x12, 0xAA, 0x55], FileSignature::ValveVpk),
             (b"BSA\0", FileSignature::BethesdaBsa),
             (b"BTDX", FileSignature::BethesdaBa2),
