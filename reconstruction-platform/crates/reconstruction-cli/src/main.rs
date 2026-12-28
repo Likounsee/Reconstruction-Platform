@@ -5,7 +5,7 @@ use reconstruction_gta4_profile::identify_gta4_executable;
 use reconstruction_ghidra_bridge::{decompile_with_ghidra, GhidraConfig};
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
-use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, read_unreal_zen_export_payload, read_unreal_zen_cell_export_payload, inspect_rockstar_archive, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
+use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, read_unreal_zen_export_payload, read_unreal_zen_cell_export_payload, extract_gta4_img, inspect_rockstar_archive, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
 use reconstruction_scanner::{discover_installations, scan_installation, FileSignature, InventoryReport, ScanOptions};
 use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, process::ExitCode};
 
@@ -84,6 +84,14 @@ enum Command {
     InspectRockstarArchive {
         #[arg(long)]
         path: PathBuf,
+    },
+    /// Extract ordinary, non-RSC files from an unencrypted GTA IV IMG V3 archive.
+    /// The output directory must not already exist.
+    ExtractGta4Img {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Inspect and validate the common footer metadata of an Unreal Engine PAK.
     InspectUnrealPak {
@@ -1588,6 +1596,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::InspectRockstarArchive { path } => {
             let report = inspect_rockstar_archive(path)?;
+            print_json(&report)?;
+        }
+        Command::ExtractGta4Img { path, output } => {
+            let report = extract_gta4_img(path, output)?;
             print_json(&report)?;
         }
         Command::InspectUnrealPak { path } => {
