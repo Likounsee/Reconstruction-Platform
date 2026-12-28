@@ -59,21 +59,34 @@ pub enum GhidraBridgeError {
     InvalidReport(#[from] serde_json::Error),
 }
 
-pub fn decompile_with_ghidra(config: GhidraConfig) -> Result<DecompilationRunReport, GhidraBridgeError> {
+pub fn decompile_with_ghidra(mut config: GhidraConfig) -> Result<DecompilationRunReport, GhidraBridgeError> {
     validate_config(&config)?;
+
+    // Ghidra's ProjectLocator rejects relative project paths (and path elements
+    // beginning with '.'). Resolve every path before invoking analyzeHeadless,
+    // whose working directory may differ from the caller's directory.
     if !config.binary.is_file() {
         return Err(GhidraBridgeError::MissingBinary(config.binary));
     }
+    config.binary = fs::canonicalize(&config.binary)?;
     if !config.analyze_headless.is_file() {
         return Err(GhidraBridgeError::MissingGhidra(config.analyze_headless));
     }
-    if config.output.exists() {
-        return Err(GhidraBridgeError::OutputExists(config.output));
-    }
+    config.analyze_headless = fs::canonicalize(&config.analyze_headless)?;
 
     fs::create_dir_all(&config.project_dir)?;
-    if let Some(parent) = config.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+    config.project_dir = fs::canonicalize(&config.project_dir)?;
+
+    let output_parent = config.output.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(output_parent)?;
+    let output_name = config.output.file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "output path must include a file name"))?
+        .to_os_string();
+    config.output = fs::canonicalize(output_parent)?.join(output_name);
+
+    if config.output.exists() {
+        return Err(GhidraBridgeError::OutputExists(config.output));
     }
 
     let script_dir = config.project_dir.join(format!(".reconstruction-ghidra-{}", std::process::id()));
