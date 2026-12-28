@@ -33,7 +33,7 @@ impl Default for ScanOptions {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileSignature {
-    UnityFs, GodotPck, RageRpf2, RageRpf3, RageRpf7, ValveVpk, BethesdaBsa, BethesdaBa2, QuakePack, Wad,
+    UnityFs, GodotPck, RageRpf2, RageRpf3, RageRpf7, Gta4ImgV3, ValveVpk, BethesdaBsa, BethesdaBa2, QuakePack, Wad,
     Zip, SevenZip, Rar, Gzip, Zstandard, Sqlite, Pe, Elf, MachO, JavaClass,
     WebAssembly, Png, Jpeg, Gif, Bmp, Tiff, Dds, Glb, Mp4, Flac, Fsb, Ogg, Riff,
     Unknown,
@@ -50,6 +50,8 @@ fn detect_signature(header: &[u8]) -> FileSignature {
         FileSignature::RageRpf3
     } else if header.starts_with(b"RPF7") {
         FileSignature::RageRpf7
+    } else if header.starts_with(&[0x52, 0x2A, 0x4E, 0xA9]) {
+        FileSignature::Gta4ImgV3
     } else if header.starts_with(&[0x34, 0x12, 0xAA, 0x55]) {
         FileSignature::ValveVpk
     } else if header.starts_with(b"BSA\0") {
@@ -167,7 +169,7 @@ fn classify(path: &Path) -> FileKind {
     let extension = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
     match extension.as_str() {
         "exe" | "dll" | "so" | "dylib" | "bin" => FileKind::Executable,
-        "zip" | "7z" | "rar" | "pak" | "pck" | "rpf" | "bundle" | "assets" | "arc" | "dat" | "wad" | "vpk" | "ba2" | "bsa" => FileKind::Archive,
+        "zip" | "7z" | "rar" | "pak" | "pck" | "rpf" | "img" | "bundle" | "assets" | "arc" | "dat" | "wad" | "vpk" | "ba2" | "bsa" => FileKind::Archive,
         "png" | "jpg" | "jpeg" | "dds" | "ktx" | "ktx2" | "tga" | "bmp" | "webp" | "fbx" | "obj" | "gltf" | "glb" | "mesh" | "wav" | "ogg" | "mp3" | "bank" | "wem" => FileKind::Asset,
         "lua" | "py" | "js" | "ts" | "cs" | "cpp" | "c" | "h" | "rs" | "nut" | "as" => FileKind::Script,
         "ini" | "cfg" | "conf" | "toml" | "json" | "xml" | "yaml" | "yml" | "vdf" => FileKind::Configuration,
@@ -461,6 +463,8 @@ mod tests {
         assert_eq!(detect_signature(b"RPF2"), FileSignature::RageRpf2);
         assert_eq!(detect_signature(b"RPF3"), FileSignature::RageRpf3);
         assert_eq!(detect_signature(b"RPF7"), FileSignature::RageRpf7);
+        assert_eq!(detect_signature(&[0x52, 0x2A, 0x4E, 0xA9]), FileSignature::Gta4ImgV3);
+        assert_eq!(classify(Path::new("pc/models/cdimages/vehicles.img")), FileKind::Archive);
         assert_eq!(detect_signature(b"not an rpf archive"), FileSignature::Unknown);
         assert_eq!(classify(Path::new("data/common.rpf")), FileKind::Archive);
     }
