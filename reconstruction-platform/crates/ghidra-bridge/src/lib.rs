@@ -72,7 +72,7 @@ pub fn decompile_with_ghidra(config: GhidraConfig) -> Result<DecompilationRunRep
     }
 
     fs::create_dir_all(&config.project_dir)?;
-    if let Some(parent) = config.output.parent() {
+    if let Some(parent) = config.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
 
@@ -81,7 +81,7 @@ pub fn decompile_with_ghidra(config: GhidraConfig) -> Result<DecompilationRunRep
     let script_path = script_dir.join("ExportDecompiled.java");
     fs::write(&script_path, GHIDRA_SCRIPT)?;
 
-    let mut args = vec![
+    let args = vec![
         config.project_dir.to_string_lossy().into_owned(),
         config.project_name.clone(),
         "-import".to_owned(),
@@ -96,9 +96,9 @@ pub fn decompile_with_ghidra(config: GhidraConfig) -> Result<DecompilationRunRep
 
     let started = Instant::now();
     let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir)?;
-    let status = wait_with_timeout(&mut child, config.timeout_seconds)?;
+    let wait_result = wait_with_timeout(&mut child, config.timeout_seconds);
     let _ = fs::remove_dir_all(&script_dir);
-    args.clear();
+    let status = wait_result?;
 
     if !status.success() {
         return Err(GhidraBridgeError::ProcessFailed(status.code().unwrap_or(-1)));
@@ -150,11 +150,11 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
         // Use a generated PowerShell wrapper rather than concatenating user paths
         // into a cmd.exe command string. Single-quoted PowerShell literals are escaped.
         let wrapper = script_dir.join("run-ghidra.ps1");
-        let mut source = format!("& {}\n", ps_quote(&executable.to_string_lossy()));
+        let mut source = format!("& {}", ps_quote(&executable.to_string_lossy()));
         for arg in args {
-            source.push_str(&format!(" {}\n", ps_quote(arg)));
+            source.push_str(&format!(" {}", ps_quote(arg)));
         }
-        source.push_str("exit $LASTEXITCODE\n");
+        source.push_str("\nexit $LASTEXITCODE\n");
         fs::write(&wrapper, source)?;
         return Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
