@@ -22,6 +22,7 @@ pub struct GhidraConfig {
     pub function_timeout_seconds: u32,
 }
 
+/// Imports several executables in one headless process and exports one JSON per program.
 #[derive(Debug, Clone)]
 pub struct GhidraBatchConfig {
     pub binaries: Vec<PathBuf>,
