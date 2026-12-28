@@ -80,6 +80,11 @@ enum Command {
         #[arg(long)]
         path: PathBuf,
     },
+    /// Inspect GTA IV-era IMG V3 and Rockstar RPF archive headers with strict bounds checks.
+    InspectRockstarArchive {
+        #[arg(long)]
+        path: PathBuf,
+    },
     /// Inspect and validate the common footer metadata of an Unreal Engine PAK.
     InspectUnrealPak {
         #[arg(long)]
@@ -1580,6 +1585,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InspectFormat { path } => {
             let inspection = inspect_container(path)?;
             print_json(&inspection)?;
+        }
+        Command::InspectRockstarArchive { path } => {
+            let report = inspect_rockstar_archive(path)?;
+            print_json(&report)?;
         }
         Command::InspectUnrealPak { path } => {
             let footer = inspect_unreal_pak_footer(path)?;
