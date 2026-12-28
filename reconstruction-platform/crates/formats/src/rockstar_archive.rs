@@ -260,6 +260,32 @@ mod tests {
     }
 
     #[test]
+    fn inspects_empty_rpf2_header() {
+        let mut bytes = vec![0; 0x800];
+        bytes[..4].copy_from_slice(b"RPF2");
+        put_u32(&mut bytes, 4, 0);
+        put_u32(&mut bytes, 8, 0);
+        let path = temp_file(&bytes);
+        let report = inspect_rockstar_archive(&path).unwrap();
+        assert_eq!(report.kind, RockstarArchiveKind::Rpf2);
+        assert_eq!(report.entry_count, 0);
+        assert_eq!(report.toc_offset, 0x800);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recognizes_but_does_not_parse_rpf7() {
+        let mut bytes = vec![0; 20];
+        bytes[..4].copy_from_slice(b"RPF7");
+        let path = temp_file(&bytes);
+        assert!(matches!(
+            inspect_rockstar_archive(&path),
+            Err(RockstarArchiveError::UnsupportedVersion { format: "RPF7" })
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn rejects_rpf_toc_outside_file() {
         let mut bytes = vec![0; 20];
         bytes[..4].copy_from_slice(b"RPF2");
