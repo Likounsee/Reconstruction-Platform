@@ -2,6 +2,8 @@
 //! This crate never executes game data or attempts to defeat encryption/DRM.
 
 mod gltf;
+mod rockstar_archive;
+pub use rockstar_archive::{inspect_rockstar_archive, RockstarArchiveError, RockstarArchiveKind, RockstarArchiveReport};
 pub use gltf::{inspect_gltf_external_references, GltfDependencyKind, GltfExternalReference, GltfInspectionError};
 
 mod godot_text;
