@@ -11,6 +11,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path};
 #[serde(rename_all = "snake_case")]
 pub enum EngineFamily {
     Unreal,
+    Rage,
     Unity,
     Godot,
     Source,
@@ -54,6 +55,7 @@ pub enum EngineComponentKind {
     UnityIl2Cpp,
     UnrealIoStore,
     UnrealPak,
+    RageRpfArchive,
     GodotGdScript,
     GodotGdExtension,
     SourceVpk,
@@ -179,6 +181,7 @@ fn is_under_data_dir(path: &str, marker: &str) -> bool {
 
 fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
     let mut unreal = Candidate::default();
+    let mut rage = Candidate::default();
     let mut unity = Candidate::default();
     let mut godot = Candidate::default();
     let mut source = Candidate::default();
@@ -198,8 +201,17 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
         match entry.signature {
             FileSignature::UnityFs => unity.add(&entry.relative_path, "UnityFS binary container signature", 85),
             FileSignature::GodotPck => godot.add(&entry.relative_path, "Godot PCK binary signature", 85),
+            FileSignature::RageRpf => rage.add(&entry.relative_path, "Rockstar RPF7 archive signature", 85),
             FileSignature::ValveVpk => source.add(&entry.relative_path, "Valve VPK binary signature (engine family needs corroboration)", 30),
             _ => {}
+        }
+
+        // Rockstar RAGE: executable names are corroborating markers; RPF7 magic is the strong archive signature.
+        if matches!(name, "gtaiv.exe" | "launchgtaiv.exe" | "gta5.exe" | "rdr2.exe" | "maxpayne3.exe") {
+            rage.add(&entry.relative_path, "Rockstar RAGE game executable name", 85);
+        }
+        if name == "common.rpf" {
+            rage.add(&entry.relative_path, "Rockstar common RPF archive layout", 55);
         }
 
         // Unreal Engine: combine explicit runtime, project, package and IoStore
@@ -302,6 +314,7 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
 
     let mut matches = [
         unreal.finish(EngineFamily::Unreal),
+        rage.finish(EngineFamily::Rage),
         unity.finish(EngineFamily::Unity),
         godot.finish(EngineFamily::Godot),
         source.finish(EngineFamily::Source),
@@ -1997,6 +2010,12 @@ fn detect_components(entries: &[InventoryEntry]) -> Vec<EngineComponentMatch> {
             candidates.entry((family, component)).or_default()
                 .add(&entry.relative_path, reason, weight);
         };
+
+        // Rockstar RPF7 archives are recognized by their binary signature, not extension alone.
+        if entry.signature == FileSignature::RageRpf {
+            add(EngineFamily::Rage, EngineComponentKind::RageRpfArchive,
+                "Rockstar RPF7 archive signature", 85);
+        }
 
         // These are presence fingerprints only. A binary may ship optional or
         // unused runtimes, so no component is described as active or loaded.
