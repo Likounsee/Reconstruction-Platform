@@ -33,7 +33,7 @@ impl Default for ScanOptions {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileSignature {
-    UnityFs, GodotPck, RageRpf, ValveVpk, BethesdaBsa, BethesdaBa2, QuakePack, Wad,
+    UnityFs, GodotPck, RageRpf2, RageRpf3, RageRpf7, ValveVpk, BethesdaBsa, BethesdaBa2, QuakePack, Wad,
     Zip, SevenZip, Rar, Gzip, Zstandard, Sqlite, Pe, Elf, MachO, JavaClass,
     WebAssembly, Png, Jpeg, Gif, Bmp, Tiff, Dds, Glb, Mp4, Flac, Fsb, Ogg, Riff,
     Unknown,
@@ -44,8 +44,12 @@ fn detect_signature(header: &[u8]) -> FileSignature {
         FileSignature::UnityFs
     } else if header.starts_with(b"GDPC") {
         FileSignature::GodotPck
+    } else if header.starts_with(b"RPF2") {
+        FileSignature::RageRpf2
+    } else if header.starts_with(b"RPF3") {
+        FileSignature::RageRpf3
     } else if header.starts_with(b"RPF7") {
-        FileSignature::RageRpf
+        FileSignature::RageRpf7
     } else if header.starts_with(&[0x34, 0x12, 0xAA, 0x55]) {
         FileSignature::ValveVpk
     } else if header.starts_with(b"BSA\0") {
@@ -454,7 +458,9 @@ mod tests {
 
     #[test]
     fn detects_rockstar_rpf7_signature_independently_of_extension() {
-        assert_eq!(detect_signature(b"RPF7"), FileSignature::RageRpf);
+        assert_eq!(detect_signature(b"RPF2"), FileSignature::RageRpf2);
+        assert_eq!(detect_signature(b"RPF3"), FileSignature::RageRpf3);
+        assert_eq!(detect_signature(b"RPF7"), FileSignature::RageRpf7);
         assert_eq!(detect_signature(b"not an rpf archive"), FileSignature::Unknown);
         assert_eq!(classify(Path::new("data/common.rpf")), FileKind::Archive);
     }
