@@ -181,6 +181,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_is_excluded_from_the_visual_asset_pipeline() {
+        for name in ["radio.awc", "speech.wav", "music.ogg", "sound.wem"] {
+            assert!(classify(Path::new(name)).2, "{name}");
+        }
+    }
+
+    #[test]
+    fn classifies_gta4_visual_and_collision_assets() {
+        assert_eq!(classify(Path::new("car.wtd")).0, "rockstar_texture_dictionary");
+        assert_eq!(classify(Path::new("car.wdr")).0, "model");
+        assert_eq!(classify(Path::new("road.col")).0, "collision");
+        assert_eq!(classify(Path::new("building.png")).0, "texture");
+    }
+
+    #[test]
+    fn unknown_formats_are_not_guessed() {
+        let (kind, suggestion, audio) = classify(Path::new("mystery.payload"));
+        assert_eq!(kind, "unknown");
+        assert_eq!(suggestion, "identify-before-conversion");
+        assert!(!audio);
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
