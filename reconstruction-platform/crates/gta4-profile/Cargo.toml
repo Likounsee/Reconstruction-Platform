@@ -1,0 +1,15 @@
+[package]
+name = "reconstruction-gta4-profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reconstruction-binary-inspection = { path = "../binary-inspection" }
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
