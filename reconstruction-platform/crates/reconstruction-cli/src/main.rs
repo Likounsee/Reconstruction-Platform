@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BINARY_SIZE};
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
+use reconstruction_gta4_profile::identify_gta4_executable;
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, inspect_container, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
@@ -25,7 +26,7 @@ enum Command {
         #[arg(long)]
         path: PathBuf,
     },
-    /// Disassemble x86/x86-64 functions from a PE, ELF or Mach-O executable.
+    /// Identify a known GTA IV executable build and emit a read-only PE inspection report.\n    IdentifyGta4 {\n        #[arg(long)]\n        path: PathBuf,\n    },\n    /// Disassemble x86/x86-64 functions from a PE, ELF or Mach-O executable.
     DisassembleBinary {
         #[arg(long)]
         path: PathBuf,
@@ -272,7 +273,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let inspection = inspect_binary(path)?;
             print_json(&inspection)?;
         }
-        Command::DisassembleBinary { path, dwarf_companion, dwarf_supplementary, max_instructions } => {
+        Command::IdentifyGta4 { path } => {\n            let report = identify_gta4_executable(path)?;\n            print_json(&report)?;\n        }\n        Command::DisassembleBinary { path, dwarf_companion, dwarf_supplementary, max_instructions } => {
             let report = disassemble_binary_with_dwarf_files(
                 path,
                 dwarf_companion.as_deref(),
