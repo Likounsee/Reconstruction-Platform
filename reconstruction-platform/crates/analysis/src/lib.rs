@@ -56,6 +56,7 @@ pub enum EngineComponentKind {
     UnrealIoStore,
     UnrealPak,
     RageRpfArchive,
+    RageImgArchive,
     GodotGdScript,
     GodotGdExtension,
     SourceVpk,
@@ -204,6 +205,7 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
             FileSignature::RageRpf2 => rage.add(&entry.relative_path, "Rockstar RPF2 archive signature (GTA IV family)", 85),
             FileSignature::RageRpf3 => rage.add(&entry.relative_path, "Rockstar RPF3 archive signature (GTA IV audio family)", 85),
             FileSignature::RageRpf7 => rage.add(&entry.relative_path, "Rockstar RPF7 archive signature", 85),
+            FileSignature::Gta4ImgV3 => rage.add(&entry.relative_path, "GTA IV IMG V3 archive signature", 90),
             FileSignature::ValveVpk => source.add(&entry.relative_path, "Valve VPK binary signature (engine family needs corroboration)", 30),
             _ => {}
         }
@@ -2019,6 +2021,11 @@ fn detect_components(entries: &[InventoryEntry]) -> Vec<EngineComponentMatch> {
                 "Rockstar RPF archive signature", 85);
         }
 
+        if entry.signature == FileSignature::Gta4ImgV3 {
+            add(EngineFamily::Rage, EngineComponentKind::RageImgArchive,
+                "GTA IV IMG V3 archive signature", 90);
+        }
+
         // These are presence fingerprints only. A binary may ship optional or
         // unused runtimes, so no component is described as active or loaded.
         if name == "gameassembly.dll" || name == "gameassembly.so" {
@@ -2892,7 +2899,7 @@ mod tests {
                 size_bytes: 4096,
                 sha256: "1".repeat(64),
                 kind: FileKind::Archive,
-                signature: FileSignature::RageRpf2,
+                signature: FileSignature::Gta4ImgV3,
             },
         ]));
 
@@ -2902,7 +2909,7 @@ mod tests {
         assert!(report.engines[0].evidence.iter().any(|item| item.reason.contains("GTA") || item.reason.contains("RAGE")));
         assert!(report.components.iter().any(|item| {
             item.family == EngineFamily::Rage
-                && item.component == EngineComponentKind::RageRpfArchive
+                && item.component == EngineComponentKind::RageImgArchive
         }));
     }
 
