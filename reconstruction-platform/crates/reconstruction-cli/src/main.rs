@@ -316,7 +316,7 @@ struct BinaryInspectionResult {
     error: Option<String>,
 }
 
-const MAX_BINARIES_PER_INSTALLATION: usize = 64;
+const MAX_BINARIES_PER_INSTALLATION: usize = 128;
 const MAX_TOTAL_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn inspect_installation_binaries(inventory: &InventoryReport) -> Vec<BinaryInspectionResult> {
@@ -416,9 +416,35 @@ fn decompile_installation(
     let inventory = scan_installation(root, &ScanOptions { max_files, max_depth })?;
     let analysis = analyze_installation(&inventory);
     let binary_inspections = inspect_installation_binaries(&inventory);
-    let binaries = inventory.entries.iter()
+    let mut binaries = inventory.entries.iter()
         .filter(|entry| matches!(entry.signature, FileSignature::Pe | FileSignature::Elf | FileSignature::MachO))
         .collect::<Vec<_>>();
+    // Prioritize the game's own executable and root-level modules. Hidden
+    // vendor runtimes (for example RTX Remix's .trex directory) come last.
+    binaries.sort_by_key(|entry| {
+        let path = Path::new(&entry.relative_path);
+        let name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
+        let lower_name = name.to_ascii_lowercase();
+        let depth = path.components().count();
+        let is_trex = path.components().any(|component|
+            component.as_os_str().to_string_lossy().eq_ignore_ascii_case(".trex"));
+        let rank = if lower_name == "gtaiv.exe" {
+            0_u8
+        } else if lower_name == "launchgtaiv.exe" {
+            1
+        } else if depth <= 1 && lower_name.ends_with(".exe") {
+            2
+        } else if depth <= 1 && lower_name.ends_with(".dll") {
+            3
+        } else if depth <= 1 && lower_name.ends_with(".asi") {
+            4
+        } else if is_trex {
+            6
+        } else {
+            5
+        };
+        (rank, depth, entry.relative_path.to_ascii_lowercase())
+    });
 
     fs::create_dir_all(output)?;
     let decompiled_dir = output.join("decompiled");
@@ -536,6 +562,7 @@ fn decompile_installation(
         "binary_inspections": binary_inspections,
         "decompilation": {
             "backend": "Ghidra headless (batched imports)",
+            "binary_priority": "GTAIV.exe, root executables and modules first; nested vendor runtimes last",
             "batch_size": GHIDRA_BATCH_SIZE,
             "batch_count": eligible.len().div_ceil(GHIDRA_BATCH_SIZE),
             "diagnostic_logs": (0..eligible.len().div_ceil(GHIDRA_BATCH_SIZE)).map(|index| format!("decompiled/ghidra-batch-{index:03}.log")).collect::<Vec<_>>(),
