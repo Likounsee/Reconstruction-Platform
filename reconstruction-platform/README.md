@@ -102,6 +102,25 @@ guessed.
 - `cargo run -p reconstruction-cli -- export-unity-materials --path "/path/to/game" --output "/path/to/materials"` — export saved Material properties, derive approximate PBR values, resolve texture references, and write a glTF 2.0 material library. Supported external textures are converted to PNG. Inline textures, unsupported formats, and ShaderLab/HLSL translation are not implemented.
 - `cargo run -p reconstruction-cli -- export-unity-scenes --path "/path/to/game" --output "/path/to/scenes"` — export a scene-reconstruction manifest for detected `levelN` files, including SceneRoots, GameObjects, transforms, components, renderer/material references, PrefabInstances, and SkinnedMeshRenderer bone relationships. This is a manifest, not a playable scene serializer.
 
+### Whole-installation executable decompilation
+
+For a complete local pass over a game installation, use one command instead of manually selecting only the main EXE. This inventories the installation, identifies the engine family, inspects recognized PE/ELF/Mach-O executables and their imports/exports (including graphics API evidence), then submits each discovered executable or DLL/shared library to Ghidra headless:
+
+```bash
+cargo run --release -p reconstruction-cli -- decompile-installation \
+  --path "/path/to/Grand Theft Auto IV" \
+  --ghidra "/path/to/ghidra/support/analyzeHeadless" \
+  --output "./remakers-output/gta4"
+```
+
+On Windows, pass `analyzeHeadless.bat` for `--ghidra`. Ghidra and a supported Java runtime must already be installed locally. The output directory must be new. The command creates:
+
+- `report.json`: full file inventory, detected engine analysis, executable metadata, imported libraries/symbols and graphics/runtime technology evidence, plus per-binary decompilation status.
+- `decompiled/*.json`: Ghidra C-like pseudocode for every function it can decompile in each submitted executable/library.
+- `ghidra-projects/`: local Ghidra project databases for the imported binaries.
+
+The pass processes PE, ELF and Mach-O files found under the game directory, including DLLs and shared libraries, not just the main game executable. Individual binary failures are recorded in the report and do not stop the remaining binaries. Safety limits currently cap the pass at 64 binaries and 1 GiB of aggregate executable data; files beyond those limits are reported as skipped. Ghidra's output is reconstructed pseudocode, not the original source code. Game data archives and asset payloads are not machine code and are handled by the separate format extractors.
+
 ### Ghidra analysis
 
 After exporting a Ghidra JSON file locally:
