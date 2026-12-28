@@ -1556,7 +1556,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 function_timeout_seconds,
             })?;
             print_json(&report)?;
-        }\n        Command::DisassembleBinary { path, dwarf_companion, dwarf_supplementary, max_instructions } => {
+        }
+        Command::DisassembleBinary { path, dwarf_companion, dwarf_supplementary, max_instructions } => {
             let report = disassemble_binary_with_dwarf_files(
                 path,
                 dwarf_companion.as_deref(),
