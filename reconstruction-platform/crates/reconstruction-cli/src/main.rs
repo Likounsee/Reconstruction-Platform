@@ -55,6 +55,12 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         function_timeout_seconds: u32,
     },
+    /// Build a local function index, inferred call graph and reconstruction quality report from a Ghidra JSON export.
+    AnalyzeGhidraExport {
+        /// Local Ghidra JSON export; the file is read but never modified or uploaded.
+        #[arg(long)]
+        path: PathBuf,
+    },
     /// Disassemble x86/x86-64 functions from a PE, ELF or Mach-O executable.
     DisassembleBinary {
         #[arg(long)]
@@ -1556,6 +1562,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 timeout_seconds,
                 function_timeout_seconds,
             })?;
+            print_json(&report)?;
+        }
+        Command::AnalyzeGhidraExport { path } => {
+            let report = reconstruction_ghidra_analysis::analyze_ghidra_export(path)?;
             print_json(&report)?;
         }
         Command::DisassembleBinary { path, dwarf_companion, dwarf_supplementary, max_instructions } => {
