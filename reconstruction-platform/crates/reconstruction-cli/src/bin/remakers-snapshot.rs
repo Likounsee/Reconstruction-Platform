@@ -96,8 +96,8 @@ fn compare_snapshots(before: &InventoryReport, after: &InventoryReport) -> Snaps
 
     for path in paths {
         match (old.get(path), new.get(path)) {
-            (None, Some(entry)) => added.push((*entry).clone()),
-            (Some(entry), None) => removed.push((*entry).clone()),
+            (None, Some(entry)) => added.push((**entry).clone()),
+            (Some(entry), None) => removed.push((**entry).clone()),
             (Some(old_entry), Some(new_entry)) if old_entry != new_entry => {
                 modified.push(ModifiedFile {
                     path: path.to_owned(),
