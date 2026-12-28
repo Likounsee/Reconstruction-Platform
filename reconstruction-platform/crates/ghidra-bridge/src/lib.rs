@@ -208,7 +208,7 @@ pub fn decompile_with_ghidra_batch(mut config: GhidraBatchConfig) -> Result<(), 
         config.function_timeout_seconds.to_string(),
     ]);
 
-    let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir, Some(&config.log_file))?
+    let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir, Some(&config.log_file))?;
     let wait_result = wait_with_timeout(&mut child, config.timeout_seconds);
     let _ = fs::remove_dir_all(&script_dir);
     let status = wait_result?;
