@@ -1,101 +1,106 @@
-# Reconstruction Platform
+<!-- RemakeRS logo will be added here when the project logo is ready. -->
 
-**Reconstruction Platform** est un projet open source en Rust dont l'objectif est d'analyser localement des jeux PC et de préparer leur reconstruction technique vers un moteur moderne, sans publier les exécutables, les assets ou les données propriétaires des jeux.
+# RemakeRS
 
-Le projet est encore en développement. Il possède déjà des outils d'inspection et d'extraction partielle de formats, ainsi qu'un premier pipeline d'analyse de décompilation Ghidra. Il ne sait pas encore reconstruire automatiquement un jeu complet ni produire une version jouable équivalente.
+**A Rust-based toolkit for understanding, analyzing, and preparing PC games for modern reconstruction.**
 
-- **Code :** Rust, workspace Cargo.
-- **Traitement :** local, sur la machine de l'utilisateur.
-- **Cible initiale d'étude :** GTA IV, puis d'autres jeux et moteurs.
-- **Documentation technique et commandes disponibles :** [reconstruction-platform/README.md](reconstruction-platform/README.md).
+RemakeRS is an open-source research and engineering project. It analyzes eligible PC game installations locally, inspects executable code and asset formats, and builds the technical foundations for reconstructing game systems in a modern, testable architecture.
 
-## Vision du projet
+> **Development status:** active research and early implementation. RemakeRS does not yet automatically reconstruct a complete game or produce a fully playable equivalent.
 
-L'objectif à long terme est de construire un moteur générique capable de :
+- **Language:** Rust (Cargo workspace)
+- **Execution model:** local-first; analysis runs on the user's machine
+- **Initial research target:** Grand Theft Auto IV
+- **Long-term scope:** multiple games, engines, formats, and CPU architectures
+- **Technical documentation:** [Workspace README](reconstruction-platform/README.md)
 
-1. **Découvrir et inventorier** les fichiers, exécutables, formats et ressources d'un jeu.
-2. **Analyser le programme** : fonctions, appels, données, dépendances et comportements observés pendant l'exécution.
-3. **Comprendre les ressources** et relier autant que possible les assets, scènes, scripts et fonctions qui les utilisent.
-4. **Reconstituer les systèmes du jeu** dans une architecture moderne, avec du code Rust testable plutôt qu'une simple traduction mécanique du pseudocode.
-5. **Compiler pour plusieurs architectures**, en commençant par x86-64 et ARM64 selon les plateformes prises en charge.
-6. **Corriger les défauts historiques** lorsque le comportement attendu peut être établi et testé.
-7. **Préparer plusieurs profils graphiques** : rendu classique fidèle, rendu amélioré et profil normal. Le rendu devra être indépendant du rythme de simulation/physique.
-8. **Optimiser les ressources** : textures, mipmaps, niveaux de détail, mémoire et budget GPU, avec des traitements contrôlés.
+## Project vision
 
-Le moteur doit rester générique : GTA IV est un premier cas d'étude, pas la limite du projet.
+The long-term goal is to build a generic reconstruction toolkit that can:
 
-## État actuel
+1. **Discover and inventory** game files, executables, formats, and resources.
+2. **Analyze program structure**, including functions, references, dependencies, and observed runtime behavior.
+3. **Understand game resources** and connect assets, scenes, scripts, and other data to the systems that use them.
+4. **Reconstruct game systems** in a modern architecture, producing testable Rust implementations rather than mechanically translating pseudocode.
+5. **Target multiple architectures**, starting with x86-64 and ARM64 where supported.
+6. **Validate and improve behavior**, including correcting historical engine defects when expected behavior can be established through tests.
+7. **Support visual profiles**, including a faithful Classic presentation and an Enhanced presentation, while keeping rendering independent from simulation and physics tick rates.
+8. **Manage resource budgets**, including texture variants, mipmaps, levels of detail, memory use, and optional GPU acceleration.
 
-### Déjà présent dans le dépôt
+The core must remain engine-agnostic. GTA IV is the first research target, not the limit of the project.
 
-- Workspace Rust et CLI.
-- Inventaire local de fichiers, empreintes et détection de moteurs/formats.
-- Premiers lecteurs et extracteurs partiels pour des formats Godot, Unity et Unreal.
-- Analyse de structures Unity : objets, références, scènes, meshes, matériaux et certaines ressources.
-- Pont Ghidra pour lancer une décompilation headless et exporter les fonctions en JSON.
-- Module `reconstruction-ghidra-analysis` : index des fonctions, graphe d'appels directs inféré depuis le pseudocode, regroupement lexical par sous-systèmes et indicateurs de qualité.
-- Tests automatisés et workflow GitHub Actions.
+## Current implementation
 
-### En cours / à construire
+### Available in the repository
 
-- Graphe d'appels plus complet : appels indirects, pointeurs de fonction, références croisées et résolution des symboles.
-- Analyse des données globales, structures, classes et systèmes d'événements.
-- Instrumentation dynamique et collecte de traces d'exécution, avec accord et environnement de test adaptés.
-- Corrélation entre fonctions, fichiers, assets et comportements observés.
-- Représentation intermédiaire indépendante du décompilateur.
-- Reconstruction sémantique et génération de Rust vérifiable.
-- Tests de conformité entre le jeu de référence et les systèmes reconstruits.
-- Runtime cible, rendu, physique, audio, scripts et intégration dans le jeu.
-- Profils graphiques classique/amélioré et gestion intelligente des budgets mémoire/GPU.
+- Rust workspace and command-line interface.
+- Bounded local file scanning, SHA-256 inventories, and engine/format detection.
+- Initial readers and partial extractors for selected Godot, Unity, and Unreal formats.
+- Unity serialized-file inspection, object references, scene relationships, and partial resource export.
+- A Ghidra bridge for headless decompilation and JSON export.
+- Ghidra export analysis: function indexing, approximate direct-call graph inference, lexical subsystem hints, and pseudocode quality indicators.
+- Automated tests and GitHub Actions workflows.
 
-**Important :** une fonction marquée « completed » par Ghidra n'est pas nécessairement correcte. Un graphe d'appels extrait du pseudocode ne voit pas tous les appels indirects. Les catégories de sous-systèmes sont des indices, pas des certitudes. Le module d'analyse actuel prépare et priorise le travail ; il ne convertit pas encore les fonctions en code Rust.
+### Work in progress
 
-## Analyse locale d'un export Ghidra
+- More complete call graphs, including indirect calls and function-pointer resolution.
+- Global data, structures, classes, and event-system analysis.
+- Controlled runtime instrumentation and execution traces.
+- Correlation between code, assets, and observed behavior.
+- A decompiler-independent intermediate representation.
+- Semantic reconstruction and verifiable Rust code generation.
+- Differential tests between reference behavior and reconstructed systems.
+- Target runtime systems for rendering, physics, audio, scripting, and in-game integration.
+- Classic/Enhanced presentation profiles and memory/GPU budget management.
 
-Après avoir exporté un exécutable avec Ghidra sur ton PC, lance l'analyse depuis le dossier `reconstruction-platform` :
+**Important limitations:** a function marked as completed by Ghidra is not necessarily correct. A call graph inferred from pseudocode can miss indirect calls and may contain false positives. Subsystem labels are heuristic hints, not semantic proof. The current analysis pipeline helps organize and prioritize research; it does not yet turn decompiled functions into working Rust code.
+
+## Analyze a Ghidra export
+
+After exporting an executable with Ghidra on your own machine, run the analysis from the `reconstruction-platform` directory:
 
 ```powershell
 cargo run -p reconstruction-cli -- analyze-ghidra-export --path "./analysis/gtaiv-decompilation-fixed.json"
 ```
 
-La commande produit un rapport JSON sur les fonctions, les appels directs détectés, les sous-systèmes candidats et les éléments nécessitant une vérification.
+The command creates a JSON report covering functions, inferred direct calls, candidate subsystems, and items that need further review. The source export is not modified or uploaded.
 
-Pour décompiler avec Ghidra (qui doit être installé localement) :
+To run Ghidra headlessly (Ghidra must be installed locally):
 
 ```powershell
 cargo run -p reconstruction-cli -- decompile-ghidra --path "./GTAIV.exe" --ghidra "C:/ghidra/support/analyzeHeadless.bat" --project-dir "./ghidra-project" --output "./analysis/gtaiv-decompiled.json"
 ```
 
-Les autres commandes sont documentées dans [le README technique](reconstruction-platform/README.md).
+See the [technical workspace documentation](reconstruction-platform/README.md) for the other available commands and their limitations.
 
-## Garder le projet léger
+## Lightweight and local by design
 
-Une contrainte importante du projet est de pouvoir avancer avec le moins de matériel et de dépendances possible.
+RemakeRS is intended to remain usable without dedicated GPU hardware.
 
-- Le cœur d'analyse doit fonctionner **sur CPU** ; un GPU n'est pas requis pour les commandes d'inventaire, d'inspection et d'analyse statique.
-- Ghidra est un outil externe facultatif, nécessaire uniquement aux workflows qui s'appuient sur sa décompilation.
-- Les analyses doivent être bornées : tailles maximales, limites de parcours, validation des offsets et refus explicite des formats non pris en charge.
-- Les gros traitements doivent progressivement adopter le streaming, le traitement par lots, la mise en cache et la reprise après interruption.
-- Les fonctions coûteuses (instrumentation dynamique, génération lourde d'assets, rendu amélioré) devront rester optionnelles.
-- L'accélération GPU sera un complément pour les tâches qui en tirent réellement parti, pas une condition pour utiliser la plateforme.
+- Core scanning and static analysis are CPU-based.
+- Ghidra is an optional external dependency, required only for workflows that use its decompiler.
+- Parsers apply explicit limits to file sizes, traversal depth, offsets, and supported structures.
+- Streaming, batching, caching, and resumable processing are design priorities for larger workloads.
+- Expensive tasks such as dynamic instrumentation, large-scale asset generation, and enhanced rendering are intended to remain optional.
+- GPU acceleration should improve suitable workloads, never be a prerequisite for basic analysis.
 
-Les besoins matériels minimaux exacts ne sont pas encore certifiés. Ils devront être mesurés avec des jeux de test représentatifs avant d'annoncer une configuration minimale. L'analyse Ghidra d'un gros exécutable peut demander nettement plus de mémoire et de temps que les commandes ordinaires.
+Exact minimum hardware requirements have not yet been benchmarked and are not advertised. Analyzing a large executable with Ghidra can require significantly more time and memory than ordinary scanning commands.
 
-## Confidentialité et données de jeu
+## Privacy, ownership, and game data
 
-- Les exécutables, exports Ghidra, assets et données de jeu doivent rester dans les répertoires locaux de l'utilisateur.
-- Ne pas committer de jeux, exécutables, assets extraits, dumps mémoire ou pseudocodes propriétaires.
-- Les rapports de test publiables doivent être expurgés des données propriétaires.
-- Le dépôt doit contenir le code, les tests, les formats de rapports et la documentation, pas les fichiers commerciaux analysés.
-- Les opérations doivent respecter les droits applicables, les licences et les conditions des logiciels concernés. L'analyse privée ne donne pas automatiquement le droit de redistribuer un jeu ou un dérivé.
+- Game executables, Ghidra exports, extracted assets, memory dumps, and proprietary pseudocode should remain in local user-controlled directories.
+- Do not commit commercial game files, extracted assets, memory dumps, or proprietary analysis exports.
+- Public test reports must be reviewed and sanitized before publication.
+- The repository should contain source code, tests, report schemas, and documentation—not commercial game data.
+- All analysis and modification workflows must respect applicable law, software licenses, and access restrictions. Private use does not automatically grant permission to redistribute a game or derivative work.
 
-Le projet vise d'abord le développement et les essais privés. Toute transmission de matériel propriétaire ou exploitation publique/commerciale devra être encadrée par les autorisations et accords nécessaires avec les ayants droit.
+The initial goal is private development and testing. Any transfer of proprietary materials or public/commercial use must be handled with the appropriate rights-holder permissions and agreements.
 
-## Construire et tester
+## Build and test
 
-Prérequis : Rust et Cargo (version minimale déclarée dans le workspace : Rust 1.85).
+Requirements: Rust and Cargo. The workspace currently declares Rust 1.85 as its minimum version.
 
-Depuis `reconstruction-platform/` :
+From `reconstruction-platform/`:
 
 ```bash
 cargo fmt --all -- --check
@@ -103,26 +108,26 @@ cargo test --workspace
 cargo build -p reconstruction-cli
 ```
 
-Sous Windows, les mêmes commandes fonctionnent dans PowerShell si la toolchain Rust est installée.
+The same commands can be run in Windows PowerShell when the Rust toolchain is installed.
 
-## Principes de développement
+## Engineering principles
 
-- Rust sûr par défaut ; le workspace interdit le code `unsafe`.
-- Résultats déterministes lorsque possible.
-- Pas de supposition silencieuse : les formats et cas non pris en charge doivent être signalés.
-- Chaque nouveau décodeur ou transformateur doit avoir des tests sur les entrées valides, tronquées, malformées et surdimensionnées.
-- Préserver les données sources ; écrire les sorties dans des répertoires dédiés.
-- Ne jamais confondre pseudocode, hypothèse de reconstruction et comportement vérifié.
+- Safe Rust by default; unsafe code is forbidden at workspace level.
+- Deterministic results wherever practical.
+- No silent assumptions: unsupported or ambiguous formats must be reported.
+- Every parser and transformer should test valid, truncated, malformed, and oversized inputs.
+- Preserve source data and write outputs to dedicated locations.
+- Never confuse decompiler pseudocode, reconstruction hypotheses, and verified behavior.
 
-## Feuille de route proposée
+## Roadmap
 
-1. **Fiabiliser l'analyse statique** : tests, qualité des pseudocodes, symboles, appels directs et indirects.
-2. **Construire un modèle de programme** : fonctions, types, données globales, dépendances et graphe unifié.
-3. **Ajouter l'observation dynamique** : traces contrôlées, appels réels et accès aux ressources.
-4. **Relier code et ressources** : scènes, textures, meshes, audio, scripts et fichiers.
-5. **Définir une représentation intermédiaire** et commencer la reconstruction Rust de petits systèmes isolés.
-6. **Valider par tests différentiels** avant d'élargir à des sous-systèmes complets.
-7. **Développer le runtime cible** : simulation, rendu indépendant, audio, ressources et profils graphiques.
-8. **Étendre progressivement** à d'autres jeux, moteurs et architectures.
+1. **Harden static analysis:** improve tests, pseudocode quality scoring, symbols, and direct/indirect call resolution.
+2. **Build a unified program model:** functions, types, global data, dependencies, and cross-references.
+3. **Add controlled runtime observation:** execution traces, real call paths, and resource access.
+4. **Connect code and resources:** scenes, textures, meshes, audio, scripts, and files.
+5. **Define an intermediate representation** and reconstruct small isolated systems in Rust.
+6. **Validate with differential tests** before expanding to larger subsystems.
+7. **Build the target runtime:** simulation, decoupled rendering, audio, resources, and visual profiles.
+8. **Expand carefully** to additional games, engines, and architectures.
 
-La priorité est la fiabilité et la consommation maîtrisée, pas la quantité de code générée. Une petite partie reconstruite et vérifiée vaut mieux qu'un jeu entier traduit automatiquement mais incorrect.
+Reliability and controlled resource use come before the amount of generated code. A small, verified reconstruction is more valuable than an entire game translated automatically but incorrectly.
