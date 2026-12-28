@@ -102,8 +102,22 @@ fn classify(text: &str) -> &'static str {
     "unclassified"
 }
 
-fn identifier_tokens(source: &str) -> impl Iterator<Item = &str> {
-    source.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty())
+fn call_identifiers(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            let end = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+            if i < bytes.len() && bytes[i] == b'(' { found.push(&source[start..end]); }
+        } else {
+            i += 1;
+        }
+    }
+    found
 }
 
 fn summarize(r: &Record) -> FunctionSummary {
@@ -124,7 +138,6 @@ pub fn analyze_ghidra_export(path: impl AsRef<Path>) -> Result<GhidraReconstruct
 
     let mut records = Vec::with_capacity(functions.len());
     let mut by_name = HashMap::<String, usize>::new();
-    let mut by_entry = HashMap::<String, usize>::new();
     for f in functions {
         let name = string_field(f, &["name"]).to_string();
         let entry = string_field(f, &["entry_point", "entryPoint", "address"]).to_string();
@@ -140,14 +153,13 @@ pub fn analyze_ghidra_export(path: impl AsRef<Path>) -> Result<GhidraReconstruct
         let subsystem = classify(&format!("{name} {pseudocode}"));
         let idx = records.len();
         if !name.is_empty() { by_name.insert(name.clone(), idx); }
-        if !entry.is_empty() { by_entry.insert(entry.to_ascii_lowercase(), idx); }
         records.push(Record { name, entry, status, pseudocode, thunk, flags, subsystem: subsystem.into(), incoming: 0, outgoing: 0 });
     }
 
     let mut edges = BTreeSet::<(usize, usize)>::new();
     for (caller, record) in records.iter().enumerate() {
         if record.status != "completed" { continue; }
-        for token in identifier_tokens(&record.pseudocode) {
+        for token in call_identifiers(&record.pseudocode) {
             if let Some(&callee) = by_name.get(token) {
                 if caller != callee { edges.insert((caller, callee)); }
             }
