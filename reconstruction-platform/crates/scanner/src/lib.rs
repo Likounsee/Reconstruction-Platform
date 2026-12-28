@@ -452,6 +452,13 @@ mod tests {
         assert_eq!(detect_signature(b"not a known file format"), FileSignature::Unknown);
     }
 
+    #[test]
+    fn detects_rockstar_rpf7_signature_independently_of_extension() {
+        assert_eq!(detect_signature(b"RPF7\\0\\0\\0\\0"), FileSignature::RageRpf);
+        assert_eq!(detect_signature(b"not an rpf archive"), FileSignature::Unknown);
+        assert_eq!(classify(Path::new("data/common.rpf")), FileKind::Archive);
+    }
+
     #[test] fn relative_paths_use_forward_slashes() {
         let root = Path::new("C:/Games/Test");
         let file = Path::new("C:/Games/Test/Data/file.pak");
