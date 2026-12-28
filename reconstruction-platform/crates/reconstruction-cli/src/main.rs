@@ -464,18 +464,20 @@ fn decompile_installation(
         let batch_timeout = timeout_seconds
             .saturating_mul(batch.len() as u64)
             .clamp(1, 86_400);
+        let log_path = decompiled_dir.join(format!("ghidra-batch-{batch_index:03}.log"));
         let result = decompile_with_ghidra_batch(GhidraBatchConfig {
             binaries: batch_paths,
             analyze_headless: ghidra.to_path_buf(),
             project_dir: project_dir.clone(),
             project_name: format!("remakers_batch_{batch_index:03}"),
             output_dir: decompiled_dir.clone(),
+            log_file: log_path.clone(),
             timeout_seconds: batch_timeout,
             function_timeout_seconds,
         });
         if let Err(error) = result {
             for (index, _) in batch {
-                batch_errors.insert(*index, error.to_string());
+                batch_errors.insert(*index, format!("{error}; Ghidra log: {}", log_path.display()));
             }
         }
     }
@@ -536,6 +538,7 @@ fn decompile_installation(
             "backend": "Ghidra headless (batched imports)",
             "batch_size": GHIDRA_BATCH_SIZE,
             "batch_count": eligible.len().div_ceil(GHIDRA_BATCH_SIZE),
+            "diagnostic_logs": (0..eligible.len().div_ceil(GHIDRA_BATCH_SIZE)).map(|index| format!("decompiled/ghidra-batch-{index:03}.log")).collect::<Vec<_>>(),
             "binary_count_discovered": binaries.len(),
             "binary_count_attempted": eligible.len(),
             "binary_count_succeeded": successful,

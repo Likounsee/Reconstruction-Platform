@@ -29,6 +29,7 @@ pub struct GhidraBatchConfig {
     pub project_dir: PathBuf,
     pub project_name: String,
     pub output_dir: PathBuf,
+    pub log_file: PathBuf,
     pub timeout_seconds: u64,
     pub function_timeout_seconds: u32,
 }
@@ -124,7 +125,7 @@ pub fn decompile_with_ghidra(mut config: GhidraConfig) -> Result<DecompilationRu
     ];
 
     let started = Instant::now();
-    let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir)?;
+    let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir, None)?;
     let wait_result = wait_with_timeout(&mut child, config.timeout_seconds);
     let _ = fs::remove_dir_all(&script_dir);
     let status = wait_result?;
@@ -206,7 +207,7 @@ pub fn decompile_with_ghidra_batch(mut config: GhidraBatchConfig) -> Result<(), 
         config.function_timeout_seconds.to_string(),
     ]);
 
-    let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir)?;
+    let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir, Some(&config.log_file))?
     let wait_result = wait_with_timeout(&mut child, config.timeout_seconds);
     let _ = fs::remove_dir_all(&script_dir);
     let status = wait_result?;
@@ -230,7 +231,13 @@ fn validate_config(config: &GhidraConfig) -> Result<(), GhidraBridgeError> {
     Ok(())
 }
 
-fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result<Child, std::io::Error> {
+fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path, log_file: Option<&Path>) -> Result<Child, std::io::Error> {
+    let (stdout, stderr) = if let Some(path) = log_file {
+        let output = fs::File::create(path)?;
+        (Stdio::from(output.try_clone()?), Stdio::from(output))
+    } else {
+        (Stdio::inherit(), Stdio::inherit())
+    };
     let is_batch = executable.extension().is_some_and(|ext| {
         ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
     });
@@ -260,8 +267,8 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
         let command_line = format!(r#"/d /s /c ""{}"" "#, wrapper_path);
         return Command::new("cmd.exe")
             .raw_arg(command_line)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stdout(stdout)
+            .stderr(stderr)
             .stdin(Stdio::null())
             .spawn();
     }
@@ -271,8 +278,8 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
 
     Command::new(executable)
         .args(args)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stdout(stdout)
+        .stderr(stderr)
         .stdin(Stdio::null())
         .spawn()
 }
