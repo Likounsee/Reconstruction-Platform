@@ -3,7 +3,7 @@
 
 mod gltf;
 mod rockstar_archive;
-pub use rockstar_archive::{inspect_rockstar_archive, RockstarArchiveError, RockstarArchiveKind, RockstarArchiveReport};
+pub use rockstar_archive::{extract_gta4_img, inspect_rockstar_archive, RockstarArchiveEntry, RockstarArchiveError, RockstarArchiveKind, RockstarArchiveReport, RockstarImgExtractionReport};
 pub use gltf::{inspect_gltf_external_references, GltfDependencyKind, GltfExternalReference, GltfInspectionError};
 
 mod godot_text;
