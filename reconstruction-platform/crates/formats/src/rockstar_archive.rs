@@ -25,7 +25,6 @@ pub enum RockstarArchiveKind {
     ImgV3,
     Rpf2,
     Rpf3,
-    Rpf7,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -50,6 +49,8 @@ pub enum RockstarArchiveError {
     TooLarge { actual: u64, limit: u64 },
     #[error("unrecognized Rockstar archive header")]
     UnknownFormat,
+    #[error("unsupported Rockstar archive generation: {format}")]
+    UnsupportedVersion { format: &'static str },
     #[error("invalid {format} archive: {reason}")]
     InvalidHeader { format: &'static str, reason: String },
 }
@@ -145,7 +146,7 @@ pub fn inspect_rockstar_archive(path: impl AsRef<Path>) -> Result<RockstarArchiv
     let kind = match &prefix[..4] {
         b"RPF2" => RockstarArchiveKind::Rpf2,
         b"RPF3" => RockstarArchiveKind::Rpf3,
-        b"RPF7" => RockstarArchiveKind::Rpf7,
+        b"RPF7" => return Err(RockstarArchiveError::UnsupportedVersion { format: "RPF7" }),
         _ => return Err(RockstarArchiveError::UnknownFormat),
     };
     if file_size < 20 {
