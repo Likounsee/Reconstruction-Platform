@@ -43,7 +43,13 @@ cargo run -p reconstruction-cli -- inspect-rockstar-archive --path "/path/to/gam
 cargo run -p reconstruction-cli -- inspect-rockstar-archive --path "/path/to/game/pc/data/maps/props.rpf"
 ```
 
-The report validates the IMG V3 or RPF2/RPF3 header, entry-array size, TOC offset, and file bounds. RPF encryption markers are reported and left untouched; encrypted IMG headers are not yet recognized by this parser. This is a structural header check, not yet a file listing or extractor.
+The report validates the IMG V3 or RPF2/RPF3 header, entry-array size, TOC offset, and file bounds. For unencrypted IMG V3 files it also decodes the descriptor table and filename list. You can extract ordinary (non-RSC) files into a new directory:
+
+```bash
+cargo run -p reconstruction-cli -- extract-gta4-img --path "/path/to/vehicles.img" --output "./vehicles-extracted"
+```
+
+The output directory must not already exist. Existing files are never overwritten. The extractor validates every block range, limits individual files and total output size, and rejects unsafe archive paths. RSC resources are listed but skipped because their resource headers are not decoded yet. Encrypted IMG headers and encrypted RPF TOCs are left untouched; RPF2/RPF3 entry decoding is still pending.
 
 ### Inventory snapshots
 
