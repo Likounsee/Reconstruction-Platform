@@ -9,6 +9,7 @@ use std::{
 use thiserror::Error;
 
 const GHIDRA_SCRIPT: &str = include_str!("../scripts/ExportDecompiled.java");
+const GHIDRA_PRESCRIPT: &str = include_str!("../scripts/DisableAddressTableAnalyzer.java");
 
 #[derive(Debug, Clone)]
 pub struct GhidraConfig {
@@ -93,6 +94,8 @@ pub fn decompile_with_ghidra(mut config: GhidraConfig) -> Result<DecompilationRu
     fs::create_dir_all(&script_dir)?;
     let script_path = script_dir.join("ExportDecompiled.java");
     fs::write(&script_path, GHIDRA_SCRIPT)?;
+    let prescript_path = script_dir.join("DisableAddressTableAnalyzer.java");
+    fs::write(&prescript_path, GHIDRA_PRESCRIPT)?;
 
     let args = vec![
         config.project_dir.to_string_lossy().into_owned(),
@@ -101,6 +104,8 @@ pub fn decompile_with_ghidra(mut config: GhidraConfig) -> Result<DecompilationRu
         config.binary.to_string_lossy().into_owned(),
         "-scriptPath".to_owned(),
         script_dir.to_string_lossy().into_owned(),
+        "-preScript".to_owned(),
+        "DisableAddressTableAnalyzer.java".to_owned(),
         "-postScript".to_owned(),
         "ExportDecompiled.java".to_owned(),
         config.output.to_string_lossy().into_owned(),
@@ -273,5 +278,7 @@ mod tests {
         assert!(GHIDRA_SCRIPT.contains("decompileFunction"));
         assert!(GHIDRA_SCRIPT.contains("entry_point"));
         assert!(GHIDRA_SCRIPT.contains("pseudocode"));
+        assert!(GHIDRA_PRESCRIPT.contains("Create Address Tables"));
+        assert!(GHIDRA_PRESCRIPT.contains("setAnalysisOption"));
     }
 }
