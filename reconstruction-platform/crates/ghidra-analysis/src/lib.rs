@@ -208,8 +208,11 @@ pub fn analyze_ghidra_export(path: impl AsRef<Path>) -> Result<GhidraReconstruct
     ranked.sort_by(|a,b| b.incoming.cmp(&a.incoming).then_with(|| a.entry.cmp(&b.entry)));
     let most_called_functions = ranked.iter().take(MAX_REPORTED_FUNCTIONS).map(|r| summarize(r)).collect();
     ranked.sort_by(|a,b| {
-        let score = |r: &&Record| r.flags.len() * 1000 + if r.status == "completed" { 0 } else { 500 };
-        score(b).cmp(&score(a)).then_with(|| a.entry.cmp(&b.entry))
+        let a_failed = a.status != "completed";
+        let b_failed = b.status != "completed";
+        b_failed.cmp(&a_failed)
+            .then_with(|| b.flags.len().cmp(&a.flags.len()))
+            .then_with(|| a.entry.cmp(&b.entry))
     });
     let lowest_confidence_functions = ranked.iter().filter(|r| !r.flags.is_empty()).take(MAX_REPORTED_FUNCTIONS).map(|r| summarize(r)).collect();
     let failed_function_samples = records.iter().filter(|r| r.status != "completed").take(MAX_REPORTED_FUNCTIONS).map(|r| summarize(r)).collect();
