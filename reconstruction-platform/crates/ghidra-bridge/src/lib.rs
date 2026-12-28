@@ -174,10 +174,15 @@ fn spawn_ghidra(executable: &Path, args: &[String], script_dir: &Path) -> Result
         fs::write(&wrapper, source)?;
 
         let wrapper_path = cmd_compatible_path(&wrapper.to_string_lossy());
-        let command = format!("\"\"{}\"\"", wrapper_path);
+
+        // cmd.exe parses its /c tail using cmd syntax, not the Windows CRT
+        // argv rules. Command::arg() applies CRT quoting and turns the quotes
+        // into literal backslash-quote sequences, which cmd then tries to run
+        // as part of the filename. raw_arg() is required for this one boundary.
+        use std::os::windows::process::CommandExt;
+        let command_line = format!(r#"/d /s /c ""{}"" "#, wrapper_path);
         return Command::new("cmd.exe")
-            .args(["/d", "/s", "/c"])
-            .arg(command)
+            .raw_arg(command_line)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .stdin(Stdio::null())
