@@ -22,6 +22,17 @@ pub struct GhidraConfig {
     pub function_timeout_seconds: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct GhidraBatchConfig {
+    pub binaries: Vec<PathBuf>,
+    pub analyze_headless: PathBuf,
+    pub project_dir: PathBuf,
+    pub project_name: String,
+    pub output_dir: PathBuf,
+    pub timeout_seconds: u64,
+    pub function_timeout_seconds: u32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DecompilationRunReport {
     pub binary: String,
@@ -142,6 +153,67 @@ pub fn decompile_with_ghidra(mut config: GhidraConfig) -> Result<DecompilationRu
         engine: "Ghidra Decompiler",
         note: "Pseudocode is an approximation, not the original source code. The input binary is imported for analysis and is not patched.",
     })
+}
+
+pub fn decompile_with_ghidra_batch(mut config: GhidraBatchConfig) -> Result<(), GhidraBridgeError> {
+    if config.binaries.is_empty() { return Ok(()); }
+    let validation = GhidraConfig {
+        binary: config.binaries[0].clone(),
+        analyze_headless: config.analyze_headless.clone(),
+        project_dir: config.project_dir.clone(),
+        project_name: config.project_name.clone(),
+        output: config.output_dir.join("batch-validation.json"),
+        timeout_seconds: config.timeout_seconds,
+        function_timeout_seconds: config.function_timeout_seconds,
+    };
+    validate_config(&validation)?;
+
+    if !config.analyze_headless.is_file() {
+        return Err(GhidraBridgeError::MissingGhidra(config.analyze_headless));
+    }
+    config.analyze_headless = fs::canonicalize(&config.analyze_headless)?;
+    for binary in &mut config.binaries {
+        if !binary.is_file() { return Err(GhidraBridgeError::MissingBinary(binary.clone())); }
+        *binary = fs::canonicalize(binary)?;
+    }
+
+    fs::create_dir_all(&config.project_dir)?;
+    config.project_dir = fs::canonicalize(&config.project_dir)?;
+    fs::create_dir_all(&config.output_dir)?;
+    config.output_dir = fs::canonicalize(&config.output_dir)?;
+
+    let script_dir = config.project_dir.join(format!(".reconstruction-ghidra-batch-{}", std::process::id()));
+    fs::create_dir_all(&script_dir)?;
+    let script_path = script_dir.join("ExportDecompiled.java");
+    fs::write(&script_path, GHIDRA_SCRIPT)?;
+    let prescript_path = script_dir.join("DisableAddressTableAnalyzer.java");
+    fs::write(&prescript_path, GHIDRA_PRESCRIPT)?;
+
+    let mut args = vec![
+        config.project_dir.to_string_lossy().into_owned(),
+        config.project_name,
+        "-import".to_owned(),
+    ];
+    args.extend(config.binaries.iter().map(|path| path.to_string_lossy().into_owned()));
+    args.extend([
+        "-scriptPath".to_owned(),
+        script_dir.to_string_lossy().into_owned(),
+        "-preScript".to_owned(),
+        "DisableAddressTableAnalyzer.java".to_owned(),
+        "-postScript".to_owned(),
+        "ExportDecompiled.java".to_owned(),
+        config.output_dir.to_string_lossy().into_owned(),
+        config.function_timeout_seconds.to_string(),
+    ]);
+
+    let mut child = spawn_ghidra(&config.analyze_headless, &args, &script_dir)?;
+    let wait_result = wait_with_timeout(&mut child, config.timeout_seconds);
+    let _ = fs::remove_dir_all(&script_dir);
+    let status = wait_result?;
+    if !status.success() {
+        return Err(GhidraBridgeError::ProcessFailed(status.code().unwrap_or(-1)));
+    }
+    Ok(())
 }
 
 fn validate_config(config: &GhidraConfig) -> Result<(), GhidraBridgeError> {
@@ -278,6 +350,8 @@ mod tests {
         assert!(GHIDRA_SCRIPT.contains("decompileFunction"));
         assert!(GHIDRA_SCRIPT.contains("entry_point"));
         assert!(GHIDRA_SCRIPT.contains("pseudocode"));
+        assert!(GHIDRA_SCRIPT.contains("source_path"));
+        assert!(GHIDRA_SCRIPT.contains("getExecutablePath"));
         assert!(GHIDRA_PRESCRIPT.contains("Create Address Tables"));
         assert!(GHIDRA_PRESCRIPT.contains("setAnalysisOption"));
     }

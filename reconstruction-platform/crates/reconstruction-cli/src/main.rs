@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use reconstruction_binary_inspection::{inspect_binary, BinaryInspection, MAX_BINARY_SIZE};
 use reconstruction_disassembly::disassemble_binary_with_dwarf_files;
 use reconstruction_gta4_profile::identify_gta4_executable;
-use reconstruction_ghidra_bridge::{decompile_with_ghidra, GhidraConfig};
+use reconstruction_ghidra_bridge::{decompile_with_ghidra, decompile_with_ghidra_batch, GhidraBatchConfig, GhidraConfig};
 use reconstruction_analysis::{analyze_installation, build_unity_asset_graph, AnalysisReport, UnityResourceNode};
 use reconstruction_footprints::{decode_playbook, SourceFootprint, TargetFootprint};
 use reconstruction_formats::{decode_unity_mesh_serialized_object_with_vertex_data, encode_unity_mesh_gltf, encode_unity_mesh_gltf_with_skin, extract_godot_pck, extract_unityfs, extract_unreal_pak, inspect_container, inspect_unreal_pak_footer, inspect_unreal_pak_index, inspect_unreal_iostore_toc, extract_unreal_iostore_chunk, extract_unreal_iostore_chunk_from_report, inspect_unreal_iostore_container_header, inspect_unreal_zen_package_summary, read_unreal_zen_export_payload, read_unreal_zen_cell_export_payload, extract_gta4_img, inspect_rockstar_archive, inspect_unreal_script_objects, inspect_unity_serialized_file, read_unity_serialized_objects, read_unity_serialized_object_payload, scan_unity_object_references, ExtractionOptions, FormatInspection, UnityGltfJoint, UnityGltfNodeTransform, UnityGltfSkin};
@@ -405,6 +405,7 @@ fn decompile_installation(
     max_files: usize,
     max_depth: usize,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    const GHIDRA_BATCH_SIZE: usize = 4;
     if output.exists() {
         return Err(format!("output directory already exists: {}", output.display()).into());
     }
@@ -425,16 +426,19 @@ fn decompile_installation(
     fs::create_dir(&decompiled_dir)?;
     fs::create_dir(&project_dir)?;
 
-    let mut items = Vec::new();
+    let mut items: Vec<Option<InstallationDecompilationItem>> =
+        std::iter::repeat_with(|| None).take(binaries.len()).collect();
+    let mut eligible = Vec::new();
     let mut total_bytes = 0_u64;
     let mut skipped_by_count = 0_usize;
+
     for (index, entry) in binaries.iter().enumerate() {
         if index >= MAX_BINARIES_PER_INSTALLATION {
             skipped_by_count = binaries.len().saturating_sub(index);
             break;
         }
         if entry.size_bytes > MAX_BINARY_SIZE {
-            items.push(InstallationDecompilationItem {
+            items[index] = Some(InstallationDecompilationItem {
                 relative_path: entry.relative_path.clone(), pseudocode_file: None,
                 functions_decompiled: 0, functions_failed: 0, elapsed_ms: None,
                 error: Some(format!("binary exceeds per-file limit ({MAX_BINARY_SIZE} bytes)")),
@@ -442,7 +446,7 @@ fn decompile_installation(
             continue;
         }
         if total_bytes.saturating_add(entry.size_bytes) > MAX_TOTAL_BINARY_BYTES {
-            items.push(InstallationDecompilationItem {
+            items[index] = Some(InstallationDecompilationItem {
                 relative_path: entry.relative_path.clone(), pseudocode_file: None,
                 functions_decompiled: 0, functions_failed: 0, elapsed_ms: None,
                 error: Some(format!("aggregate binary-analysis budget ({MAX_TOTAL_BINARY_BYTES} bytes) reached")),
@@ -451,39 +455,76 @@ fn decompile_installation(
             break;
         }
         total_bytes = total_bytes.saturating_add(entry.size_bytes);
-        let binary_path = inventory.root.join(&entry.relative_path);
-        let stem = Path::new(&entry.relative_path).file_name()
-            .and_then(|name| name.to_str()).unwrap_or("binary");
-        let safe_stem = stem.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' { ch } else { '_' })
-            .take(80).collect::<String>();
-        let output_name = format!("{index:03}-{safe_stem}.json");
-        let pseudocode_path = decompiled_dir.join(&output_name);
-        let project_name = format!("remakers_{index:03}");
-        match decompile_with_ghidra(GhidraConfig {
-            binary: binary_path,
+        eligible.push((index, inventory.root.join(&entry.relative_path)));
+    }
+
+    let mut batch_errors = HashMap::<usize, String>::new();
+    for (batch_index, batch) in eligible.chunks(GHIDRA_BATCH_SIZE).enumerate() {
+        let batch_paths = batch.iter().map(|(_, path)| path.clone()).collect::<Vec<_>>();
+        let batch_timeout = timeout_seconds
+            .saturating_mul(batch.len() as u64)
+            .clamp(1, 86_400);
+        let result = decompile_with_ghidra_batch(GhidraBatchConfig {
+            binaries: batch_paths,
             analyze_headless: ghidra.to_path_buf(),
             project_dir: project_dir.clone(),
-            project_name,
-            output: pseudocode_path.clone(),
-            timeout_seconds,
+            project_name: format!("remakers_batch_{batch_index:03}"),
+            output_dir: decompiled_dir.clone(),
+            timeout_seconds: batch_timeout,
             function_timeout_seconds,
-        }) {
-            Ok(report) => items.push(InstallationDecompilationItem {
-                relative_path: entry.relative_path.clone(),
-                pseudocode_file: Some(format!("decompiled/{output_name}")),
-                functions_decompiled: report.functions_decompiled,
-                functions_failed: report.functions_failed,
-                elapsed_ms: Some(report.elapsed_ms),
-                error: None,
-            }),
-            Err(error) => items.push(InstallationDecompilationItem {
-                relative_path: entry.relative_path.clone(), pseudocode_file: None,
-                functions_decompiled: 0, functions_failed: 0, elapsed_ms: None,
-                error: Some(error.to_string()),
-            }),
+        });
+        if let Err(error) = result {
+            for (index, _) in batch {
+                batch_errors.insert(*index, error.to_string());
+            }
         }
     }
 
+    // The post-script writes one JSON per imported program. Resolve the original
+    // input path from the JSON rather than guessing from a potentially duplicate
+    // executable filename.
+    let mut exported = HashMap::<String, (String, usize, usize, Option<u128>)>::new();
+    for entry in fs::read_dir(&decompiled_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") { continue; }
+        let file = match fs::File::open(&path) { Ok(file) => file, Err(_) => continue };
+        let report: serde_json::Value = match serde_json::from_reader(file) { Ok(value) => value, Err(_) => continue };
+        let source_path = match report.get("source_path").and_then(serde_json::Value::as_str) {
+            Some(value) => value,
+            None => continue,
+        };
+        let source_key = fs::canonicalize(source_path).unwrap_or_else(|_| PathBuf::from(source_path))
+            .to_string_lossy().to_string();
+        let function_count = report.get("function_count").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+        let failed_count = report.get("failed_functions").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+        let elapsed = report.get("elapsed_ms").and_then(serde_json::Value::as_u64).map(u128::from);
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+        exported.insert(source_key, (file_name, function_count, failed_count, elapsed));
+    }
+
+    for (index, binary_path) in &eligible {
+        let source_key = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.clone())
+            .to_string_lossy().to_string();
+        if let Some((file_name, function_count, failed_count, elapsed_ms)) = exported.get(&source_key) {
+            items[*index] = Some(InstallationDecompilationItem {
+                relative_path: binaries[*index].relative_path.clone(),
+                pseudocode_file: Some(format!("decompiled/{file_name}")),
+                functions_decompiled: function_count.saturating_sub(*failed_count),
+                functions_failed: *failed_count,
+                elapsed_ms: *elapsed_ms,
+                error: None,
+            });
+        } else {
+            items[*index] = Some(InstallationDecompilationItem {
+                relative_path: binaries[*index].relative_path.clone(), pseudocode_file: None,
+                functions_decompiled: 0, functions_failed: 0, elapsed_ms: None,
+                error: Some(batch_errors.get(index).cloned().unwrap_or_else(||
+                    "Ghidra finished without exporting a JSON report for this binary".to_owned())),
+            });
+        }
+    }
+
+    let items = items.into_iter().flatten().collect::<Vec<_>>();
     let successful = items.iter().filter(|item| item.pseudocode_file.is_some()).count();
     let report = serde_json::json!({
         "schema_version": 1,
@@ -492,9 +533,11 @@ fn decompile_installation(
         "inventory": inventory,
         "binary_inspections": binary_inspections,
         "decompilation": {
-            "backend": "Ghidra headless",
+            "backend": "Ghidra headless (batched imports)",
+            "batch_size": GHIDRA_BATCH_SIZE,
+            "batch_count": eligible.len().div_ceil(GHIDRA_BATCH_SIZE),
             "binary_count_discovered": binaries.len(),
-            "binary_count_attempted": items.len(),
+            "binary_count_attempted": eligible.len(),
             "binary_count_succeeded": successful,
             "binary_count_skipped_by_safety_caps": skipped_by_count,
             "total_binary_bytes_submitted": total_bytes,
@@ -504,7 +547,8 @@ fn decompile_installation(
                 "Ghidra emits approximate C-like pseudocode, not the original source code.",
                 "Stripped symbols, optimized code, indirect calls and compiler transformations can prevent exact recovery.",
                 "Encrypted, packed, unsupported or malformed binaries may not decompile successfully.",
-                "Only executable files recognized as PE, ELF or Mach-O are submitted; game data archives are not source code."
+                "Only executable files recognized as PE, ELF or Mach-O are submitted; game data archives are not source code.",
+                "Ghidra diagnostics from malformed or unsupported instructions may still appear; per-function failures are isolated and recorded."
             ]
         }
     });
@@ -515,7 +559,6 @@ fn decompile_installation(
     file.flush()?;
     Ok(report)
 }
-
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::Error>> {
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
