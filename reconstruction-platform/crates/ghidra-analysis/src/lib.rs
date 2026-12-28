@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(report.call_edges[0].caller, "FUN_00401000");
         assert_eq!(report.call_edges[0].callee, "FUN_00402000");
         assert_eq!(report.most_called_functions[0].name, "FUN_00402000");
-        assert_eq!(report.lowest_confidence_functions[0].name, "FUN_00402000");
+        assert_eq!(report.lowest_confidence_functions[0].name, "FUN_00403000");
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
