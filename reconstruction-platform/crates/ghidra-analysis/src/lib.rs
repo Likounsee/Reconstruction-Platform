@@ -38,6 +38,14 @@ pub struct FunctionSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallEdge {
+    pub caller: String,
+    pub caller_entry_point: String,
+    pub callee: String,
+    pub callee_entry_point: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubsystemSummary {
     pub subsystem: String,
     pub functions: usize,
@@ -59,6 +67,7 @@ pub struct GhidraReconstructionReport {
     pub functions_with_bad_data: usize,
     pub very_short_pseudocode: usize,
     pub call_graph_edges: usize,
+    pub call_edges: Vec<CallEdge>,
     pub functions_without_known_call_edges: usize,
     pub subsystem_summaries: Vec<SubsystemSummary>,
     pub most_called_functions: Vec<FunctionSummary>,
@@ -188,12 +197,19 @@ pub fn analyze_ghidra_export(path: impl AsRef<Path>) -> Result<GhidraReconstruct
     let subsystem_summaries = groups.into_iter().map(|(subsystem, (functions, completed, failed, warning_functions))|
         SubsystemSummary { subsystem, functions, completed, failed, warning_functions }).collect();
 
+    let call_edges = edges.iter().map(|(caller, callee)| CallEdge {
+        caller: records[*caller].name.clone(),
+        caller_entry_point: records[*caller].entry.clone(),
+        callee: records[*callee].name.clone(),
+        callee_entry_point: records[*callee].entry.clone(),
+    }).collect::<Vec<_>>();
+
     let mut ranked = records.iter().collect::<Vec<_>>();
     ranked.sort_by(|a,b| b.incoming.cmp(&a.incoming).then_with(|| a.entry.cmp(&b.entry)));
     let most_called_functions = ranked.iter().take(MAX_REPORTED_FUNCTIONS).map(|r| summarize(r)).collect();
     ranked.sort_by(|a,b| {
         let score = |r: &&Record| r.flags.len() * 1000 + if r.status == "completed" { 0 } else { 500 };
-        score(a).cmp(&score(b)).then_with(|| a.entry.cmp(&b.entry))
+        score(b).cmp(&score(a)).then_with(|| a.entry.cmp(&b.entry))
     });
     let lowest_confidence_functions = ranked.iter().filter(|r| !r.flags.is_empty()).take(MAX_REPORTED_FUNCTIONS).map(|r| summarize(r)).collect();
     let failed_function_samples = records.iter().filter(|r| r.status != "completed").take(MAX_REPORTED_FUNCTIONS).map(|r| summarize(r)).collect();
@@ -204,7 +220,7 @@ pub fn analyze_ghidra_export(path: impl AsRef<Path>) -> Result<GhidraReconstruct
         source_language: root.get("language_id").and_then(Value::as_str).map(str::to_string),
         total_functions: records.len(), completed_functions: completed, failed_functions: failed,
         thunk_functions: thunks, functions_with_warnings: warning_count, functions_with_bad_data: bad_data,
-        very_short_pseudocode: short, call_graph_edges: edges.len(), functions_without_known_call_edges: no_edges,
+        very_short_pseudocode: short, call_graph_edges: edges.len(), call_edges, functions_without_known_call_edges: no_edges,
         subsystem_summaries, most_called_functions, lowest_confidence_functions, failed_function_samples,
         limitations: vec![
             "Call edges are inferred from function identifiers present in pseudocode; indirect calls and unresolved pointers are not represented.".into(),
@@ -236,7 +252,10 @@ mod tests {
         assert_eq!(report.failed_functions, 1);
         assert_eq!(report.call_graph_edges, 1);
         assert_eq!(report.functions_with_warnings, 1);
+        assert_eq!(report.call_edges[0].caller, "FUN_00401000");
+        assert_eq!(report.call_edges[0].callee, "FUN_00402000");
         assert_eq!(report.most_called_functions[0].name, "FUN_00402000");
+        assert_eq!(report.lowest_confidence_functions[0].name, "FUN_00402000");
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
