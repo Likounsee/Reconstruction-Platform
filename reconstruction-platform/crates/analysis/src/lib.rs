@@ -201,7 +201,9 @@ fn detect(entries: &[InventoryEntry]) -> Vec<EngineMatch> {
         match entry.signature {
             FileSignature::UnityFs => unity.add(&entry.relative_path, "UnityFS binary container signature", 85),
             FileSignature::GodotPck => godot.add(&entry.relative_path, "Godot PCK binary signature", 85),
-            FileSignature::RageRpf => rage.add(&entry.relative_path, "Rockstar RPF7 archive signature", 85),
+            FileSignature::RageRpf2 => rage.add(&entry.relative_path, "Rockstar RPF2 archive signature (GTA IV family)", 85),
+            FileSignature::RageRpf3 => rage.add(&entry.relative_path, "Rockstar RPF3 archive signature (GTA IV audio family)", 85),
+            FileSignature::RageRpf7 => rage.add(&entry.relative_path, "Rockstar RPF7 archive signature", 85),
             FileSignature::ValveVpk => source.add(&entry.relative_path, "Valve VPK binary signature (engine family needs corroboration)", 30),
             _ => {}
         }
@@ -2012,9 +2014,9 @@ fn detect_components(entries: &[InventoryEntry]) -> Vec<EngineComponentMatch> {
         };
 
         // Rockstar RPF7 archives are recognized by their binary signature, not extension alone.
-        if entry.signature == FileSignature::RageRpf {
+        if matches!(entry.signature, FileSignature::RageRpf2 | FileSignature::RageRpf3 | FileSignature::RageRpf7) {
             add(EngineFamily::Rage, EngineComponentKind::RageRpfArchive,
-                "Rockstar RPF7 archive signature", 85);
+                "Rockstar RPF archive signature", 85);
         }
 
         // These are presence fingerprints only. A binary may ship optional or
@@ -2890,7 +2892,7 @@ mod tests {
                 size_bytes: 4096,
                 sha256: "1".repeat(64),
                 kind: FileKind::Archive,
-                signature: FileSignature::RageRpf,
+                signature: FileSignature::RageRpf2,
             },
         ]));
 
