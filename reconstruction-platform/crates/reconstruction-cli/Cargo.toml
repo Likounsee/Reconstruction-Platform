@@ -18,6 +18,6 @@ reconstruction-disassembly = { path = "../disassembly" }
 reconstruction-gta4-profile = { path = "../gta4-profile" }
 serde.workspace = true
 serde_json.workspace = true
+reconstruction-ghidra-bridge = { path = "../ghidra-bridge" }
 [lints]
 workspace = true
-reconstruction-ghidra-bridge = { path = "../ghidra-bridge" }
